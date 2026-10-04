@@ -1,4 +1,10 @@
 pub mod activity;
+pub mod browser_history;
+pub mod clipboard;
+pub mod decoy;
+pub mod dns;
+pub mod driver_monitor;
+pub mod email;
 pub mod file_integrity;
 pub mod keystroke_biometrics;
 pub mod logon;
@@ -6,6 +12,7 @@ pub mod lsass;
 pub mod memory_scanner;
 pub mod named_pipe;
 pub mod network;
+pub mod persistence;
 pub mod process_watcher;
 pub mod semantics;
 pub mod short_term_edr;
