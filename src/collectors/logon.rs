@@ -1,8 +1,6 @@
 use super::Collector;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use windows::core::PCWSTR;
 use windows::Win32::System::EventLog::{
     CloseEventLog, OpenEventLogW, ReadEventLogW,
@@ -13,11 +11,44 @@ use windows::Win32::System::EventLog::{
 // EVENTLOG_BACKWARDS_READ = 0x04 (not exported by windows 0.58, use raw value)
 const EVENTLOG_BACKWARDS_READ: READ_EVENT_LOG_READ_FLAGS = READ_EVENT_LOG_READ_FLAGS(4u32);
 
-
 // Windows Security Event IDs
 const EVENT_LOGON_SUCCESS: u32 = 4624;
 const EVENT_LOGON_FAILURE: u32 = 4625;
 const MAX_RECORDS_TO_SCAN: usize = 5_000;  // cap to avoid blocking long
+
+/// Safely extracts all null-terminated UTF-16 strings from an EVENTLOGRECORD
+/// with strict bounds checking against the slice limit.
+pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVENTLOGRECORD, max_bytes: usize) -> Vec<String> {
+    let str_offset = rec.StringOffset as usize;
+    let rec_len = rec.Length as usize;
+    let start = rec_offset + str_offset;
+    let end = (rec_offset + rec_len).min(max_bytes);
+    if start >= end || end > buffer.len() {
+        return Vec::new();
+    }
+    let slice = &buffer[start..end];
+    let u16_count = slice.len() / 2;
+    if u16_count == 0 {
+        return Vec::new();
+    }
+    let u16_slice = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr() as *const u16, u16_count)
+    };
+    let mut strings = Vec::new();
+    let mut s_start = 0;
+    for (i, &ch) in u16_slice.iter().enumerate() {
+        if ch == 0 {
+            if i > s_start {
+                let s = String::from_utf16_lossy(&u16_slice[s_start..i]).trim().to_lowercase();
+                strings.push(s);
+            } else {
+                strings.push(String::new());
+            }
+            s_start = i + 1;
+        }
+    }
+    strings
+}
 
 pub struct LogonCollector;
 
@@ -70,8 +101,8 @@ impl LogonCollector {
                 while offset + std::mem::size_of::<EVENTLOGRECORD>() <= bytes_read as usize {
                     let rec = &*(buffer.as_ptr().add(offset) as *const EVENTLOGRECORD);
 
-                    // Convert Windows FILETIME (100-ns intervals since 1601-01-01) to Unix seconds
-                    let event_unix_secs = rec.TimeGenerated as i64 - 11_644_473_600_i64;
+                    // rec.TimeGenerated is DWORD containing Unix seconds since 1970-01-01 00:00:00 UTC
+                    let event_unix_secs = i64::from(rec.TimeGenerated);
                     // Skip events older than 24h
                     if event_unix_secs < cutoff.timestamp() {
                         // Since we're reading backwards (newest first), all further events are older
@@ -82,8 +113,19 @@ impl LogonCollector {
                     if rec.EventID & 0xFFFF == EVENT_LOGON_SUCCESS {
                         stats.successful_logons += 1;
 
-                        // After-hours check (before 07:00 or after 19:00 local time)
-                        let event_local_hour = (event_unix_secs % 86400) / 3600;
+                        // After-hours & weekend check using local timezone
+                        use chrono::{Datelike, Timelike};
+                        let (event_local_hour, is_weekend) = if let Some(dt_utc) = chrono::DateTime::from_timestamp(event_unix_secs, 0) {
+                            let dt_local = dt_utc.with_timezone(&chrono::Local);
+                            let h = dt_local.hour() as i64;
+                            let weekend = dt_local.weekday() == chrono::Weekday::Sat || dt_local.weekday() == chrono::Weekday::Sun;
+                            (h, weekend)
+                        } else {
+                            let h = (event_unix_secs.rem_euclid(86400)) / 3600;
+                            let dow = (event_unix_secs.div_euclid(86400) + 4).rem_euclid(7);
+                            (h, dow == 0 || dow == 6)
+                        };
+
                         if event_local_hour < 7 || event_local_hour >= 19 {
                             stats.after_hours_logon += 1;
                         }
@@ -94,31 +136,19 @@ impl LogonCollector {
                             stats.last_logon_hour_option = Some(event_local_hour as u32);
                         }
 
-                        // Weekend check (0 = Sunday, 6 = Saturday)
-                        let day_of_week = ((event_unix_secs / 86400) + 4) % 7; // 1970-01-01 = Thursday
-                        if day_of_week == 0 || day_of_week == 6 {
+                        if is_weekend {
                             stats.weekend_logon += 1;
                         }
 
-                        // Extract source machine name from event strings
-                        // Strings start right after the fixed-size record header
-                        let str_offset = rec.StringOffset as usize;
-                        if str_offset + offset + 4 < bytes_read as usize {
-                            let str_ptr = buffer.as_ptr().add(offset + str_offset) as *const u16;
-                            // String index 5 is Workstation Name in event 4624
-                            let mut s_offset = 0usize;
-                            for _si in 0..5 {
-                                while *(str_ptr.add(s_offset)) != 0 { s_offset += 1; }
-                                s_offset += 1; // skip null
-                            }
-                            let mut len = 0;
-                            while *(str_ptr.add(s_offset + len)) != 0 { len += 1; }
-                            let ws_name = OsString::from_wide(
-                                std::slice::from_raw_parts(str_ptr.add(s_offset), len)
-                            ).to_string_lossy().to_lowercase();
-                            if !ws_name.is_empty() && ws_name != "-" {
-                                stats.unique_pcs.insert(ws_name);
-                            }
+                        // Extract source machine name from event strings (bounds-checked)
+                        let strings = extract_event_strings(&buffer, offset, rec, bytes_read as usize);
+                        // In Event 4624:
+                        // String index 11 is WorkstationName in modern Windows; index 5 in legacy
+                        let candidate = strings.get(11)
+                            .filter(|s| !s.is_empty() && *s != "-")
+                            .or_else(|| strings.get(5).filter(|s| !s.is_empty() && *s != "-"));
+                        if let Some(ws) = candidate {
+                            stats.unique_pcs.insert(ws.clone());
                         }
                     } else if rec.EventID & 0xFFFF == EVENT_LOGON_FAILURE {
                         stats.failed_logons += 1;

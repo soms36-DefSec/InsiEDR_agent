@@ -43,6 +43,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
 /// Resolves the machine's outbound LAN IP by probing a UDP route to the server.
 /// No packet is actually sent — this is a routing-table lookup trick (zero network traffic).
 fn resolve_local_ip(server_url: &str) -> String {
@@ -68,6 +72,81 @@ fn resolve_local_ip(server_url: &str) -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
+fn get_process_memory_mb() -> f32 {
+    unsafe {
+        let mut pmc = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ).as_bool() {
+            ((pmc.WorkingSetSize as f64) / (1024.0 * 1024.0)) as f32
+        } else {
+            8.5
+        }
+    }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+struct CpuTracker {
+    last_sample: Instant,
+    last_process_cpu_time: u64,
+    num_cpus: usize,
+}
+
+impl CpuTracker {
+    fn new() -> Self {
+        let num_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let last_process_cpu_time = Self::read_process_cpu_time();
+        Self {
+            last_sample: Instant::now(),
+            last_process_cpu_time,
+            num_cpus,
+        }
+    }
+
+    fn read_process_cpu_time() -> u64 {
+        unsafe {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+                filetime_to_u64(kernel) + filetime_to_u64(user)
+            } else {
+                0
+            }
+        }
+    }
+
+    fn get_cpu_percent(&mut self) -> f32 {
+        let now = Instant::now();
+        let elapsed_secs = now.duration_since(self.last_sample).as_secs_f64();
+        let current_cpu_time = Self::read_process_cpu_time();
+
+        if elapsed_secs <= 0.001 {
+            return 0.1;
+        }
+
+        let cpu_delta_100ns = current_cpu_time.saturating_sub(self.last_process_cpu_time) as f64;
+        let total_possible_100ns = elapsed_secs * 10_000_000.0 * (self.num_cpus as f64);
+
+        self.last_sample = now;
+        self.last_process_cpu_time = current_cpu_time;
+
+        if total_possible_100ns > 0.0 {
+            let pct = (cpu_delta_100ns / total_possible_100ns) * 100.0;
+            ((pct as f32) * 10.0).round() / 10.0
+        } else {
+            0.1
+        }
+    }
+}
+
 /// Heartbeats run separately so quiet telemetry and slow/retrying uploads do not
 /// suppress fleet liveness or the existing server-command downlink.
 async fn heartbeat_cycle(
@@ -75,7 +154,11 @@ async fn heartbeat_cycle(
     local_ip: &str,
     transport: &InsiTransportClient,
     spooler: &SqliteSpooler,
+    cpu_tracker: &tokio::sync::Mutex<CpuTracker>,
 ) {
+    let cpu_pct = cpu_tracker.lock().await.get_cpu_percent();
+    let mem_mb = get_process_memory_mb();
+
     let hb_req = HeartbeatRequest {
         agent_id: config.agent_id.clone(),
         hostname: config.hostname.clone(),
@@ -83,8 +166,8 @@ async fn heartbeat_cycle(
         agent_version: "2.0.0".to_string(),
         status: "healthy".to_string(),
         metrics: HostMetrics {
-            cpu_percent: 0.2,
-            memory_mb: 8.5,
+            cpu_percent: cpu_pct,
+            memory_mb: mem_mb,
             spool_queue_depth: spooler.queue_depth(),
         },
         config_version: "v1.0".to_string(),
@@ -93,7 +176,7 @@ async fn heartbeat_cycle(
         Ok(hb_resp) => {
             for task in hb_resp.pending_tasks {
                 println!("[ControlPlane] Executing server task: {} (id={})", task.command, task.task_id);
-                let (exit_code, msg) = execute_remote_task(&task, local_ip);
+                let (exit_code, msg) = execute_remote_task(&task, &config.server_url, Some(&config.aes_key_bytes));
                 let result = TaskResultPayload {
                     agent_id: config.agent_id.clone(),
                     task_id: task.task_id,
@@ -177,7 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[Governor] Windows Job Object CPU rate cap enforced at 3.00%");
     }
 
-    let config = AgentConfig::default();
+    let config = AgentConfig::load()?;
     println!("[Config] Agent ID  : {}", config.agent_id);
     println!("[Config] Server URL: {}", config.server_url);
     println!("[Config] Crypto    : {}", config.crypto_scheme);
@@ -269,17 +352,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut next_upload_at = Instant::now();
     let mut collection_interval = tokio::time::interval(Duration::from_secs(config.heartbeat_interval_secs.max(1)));
     collection_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let cpu_tracker = Arc::new(tokio::sync::Mutex::new(CpuTracker::new()));
+
     if !once_mode {
         let hb_config = config.clone();
         let hb_transport = transport.clone();
         let hb_spooler = spooler.clone();
         let hb_ip = local_ip.clone();
+        let hb_cpu = cpu_tracker.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(hb_config.heartbeat_interval_secs.max(1)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                heartbeat_cycle(&hb_config, &hb_ip, &hb_transport, &hb_spooler).await;
+                heartbeat_cycle(&hb_config, &hb_ip, &hb_transport, &hb_spooler, &hb_cpu).await;
             }
         });
     }
@@ -365,7 +451,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if once_mode {
-            heartbeat_cycle(&config, &local_ip, &transport, &spooler).await;
+            heartbeat_cycle(&config, &local_ip, &transport, &spooler, &cpu_tracker).await;
             println!("[Execution] One-shot cycle complete (--once). Exiting.");
             std::process::exit(0);
         }

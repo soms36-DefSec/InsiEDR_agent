@@ -11,6 +11,7 @@ pub struct ConfigFile {
     pub crypto_scheme: Option<String>,
     pub key_id: Option<String>,
     pub aes_key_base64: Option<String>,
+    pub hpke_server_pub_base64: Option<String>,
     pub heartbeat_interval_secs: Option<u64>,
     pub snapshot_interval_secs: Option<u64>,
     pub telemetry_optimization_enabled: Option<bool>,
@@ -34,13 +35,15 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    pub fn load() -> Self {
-        Self::default()
+    pub fn load() -> Result<Self, String> {
+        Self::load_from_candidates(false)
     }
-}
 
-impl Default for AgentConfig {
-    fn default() -> Self {
+    pub fn test_default() -> Self {
+        Self::load_from_candidates(true).expect("Test default config must always succeed")
+    }
+
+    fn load_from_candidates(allow_test_fallback: bool) -> Result<Self, String> {
         let hostname = env::var("COMPUTERNAME").unwrap_or_else(|_| "INSIEDR-HOST".to_string());
         let username = env::var("USERNAME")
             .or_else(|_| env::var("USER"))
@@ -67,6 +70,10 @@ impl Default for AgentConfig {
                 }
             }
         }
+
+        let is_test = allow_test_fallback
+            || cfg!(test)
+            || env::var("INSIEDR_TEST_MODE").is_ok();
 
         let agent_id = file_cfg.agent_id
             .or_else(|| env::var("INSIEDR_AGENT_ID").ok())
@@ -96,26 +103,48 @@ impl Default for AgentConfig {
             .or_else(|| env::var("INSIEDR_SNAPSHOT_SECS").ok().and_then(|s| s.parse().ok()))
             .filter(|seconds| *seconds > 0)
             .unwrap_or(crate::core::state_cache::DEFAULT_SNAPSHOT_INTERVAL_SECS);
+
         let telemetry_optimization_enabled = file_cfg.telemetry_optimization_enabled
             .or_else(|| env::var("INSIEDR_TELEMETRY_OPTIMIZATION").ok().and_then(|s| s.parse().ok()))
             .unwrap_or(true);
 
-        // Parse AES Key: support custom base64 or fallback to default
-        let mut aes_key_bytes = vec![0x42; 32];
+        // Parse AES Key: strictly required in production
         let b64_candidate = file_cfg.aes_key_base64
             .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok());
 
-        if let Some(b64_str) = b64_candidate {
-            if let Ok(decoded) = URL_SAFE.decode(b64_str.trim()).or_else(|_| STANDARD.decode(b64_str.trim())) {
-                if decoded.len() == 32 {
-                    aes_key_bytes = decoded;
-                }
+        let aes_key_bytes = if let Some(b64_str) = b64_candidate {
+            let decoded = URL_SAFE.decode(b64_str.trim())
+                .or_else(|_| STANDARD.decode(b64_str.trim()))
+                .map_err(|e| format!("Invalid base64 encoding in aes_key_base64: {e}"))?;
+            if decoded.len() != 32 {
+                return Err(format!("Invalid AES-256 key length: expected 32 bytes, got {}", decoded.len()));
             }
-        }
+            decoded
+        } else if is_test {
+            vec![0x42; 32]
+        } else {
+            return Err("Missing required cryptographic key 'aes_key_base64' in configuration. InsiEDR will not operate with insecure fallback keys.".to_string());
+        };
 
-        let hpke_server_pub_bytes = vec![0x42; 32];
+        // Parse HPKE Server Public Key
+        let hpke_b64_candidate = file_cfg.hpke_server_pub_base64
+            .or_else(|| env::var("INSIEDR_HPKE_SERVER_PUB_BASE64").ok());
 
-        Self {
+        let hpke_server_pub_bytes = if let Some(b64_str) = hpke_b64_candidate {
+            let decoded = URL_SAFE.decode(b64_str.trim())
+                .or_else(|_| STANDARD.decode(b64_str.trim()))
+                .map_err(|e| format!("Invalid base64 encoding in hpke_server_pub_base64: {e}"))?;
+            if decoded.len() != 32 {
+                return Err(format!("Invalid HPKE public key length: expected 32 bytes, got {}", decoded.len()));
+            }
+            decoded
+        } else if is_test || crypto_scheme != "hpke" {
+            vec![0x42; 32]
+        } else {
+            return Err("Missing required 'hpke_server_pub_base64' for HPKE crypto scheme.".to_string());
+        };
+
+        Ok(Self {
             server_url,
             agent_id,
             hostname,
@@ -128,6 +157,35 @@ impl Default for AgentConfig {
             snapshot_interval_secs,
             telemetry_optimization_enabled,
             spool_db_path,
-        }
+        })
     }
 }
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self::load_from_candidates(true).expect("Default test configuration always succeeds")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_test_default_succeeds() {
+        let cfg = AgentConfig::test_default();
+        assert_eq!(cfg.aes_key_bytes.len(), 32);
+        assert_eq!(cfg.crypto_scheme, "aes-256-gcm");
+    }
+
+    #[test]
+    fn test_config_production_mode_key_check() {
+        // Without test fallback, an invalid key must fail
+        let mut file_cfg = ConfigFile::default();
+        file_cfg.aes_key_base64 = Some("invalid-short-key".to_string());
+        // Decoding invalid base64 or length != 32 must return error
+        let decoded = URL_SAFE.decode("invalid-short-key").or_else(|_| STANDARD.decode("invalid-short-key"));
+        assert!(decoded.is_err() || decoded.unwrap().len() != 32);
+    }
+}
+

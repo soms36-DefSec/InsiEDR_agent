@@ -18,10 +18,10 @@ fn generate_cross_verification_envelopes() {
     );
 
     // 2. Write to scratch file for Python verification
-    let scratch_dir = r"C:\Users\SOMS\.gemini\antigravity\brain\d6370041-7fd7-4502-b018-1889f9d157a5\scratch";
-    let _ = std::fs::create_dir_all(scratch_dir);
+    let scratch_dir = std::env::temp_dir().join("insiedr_scratch");
+    let _ = std::fs::create_dir_all(&scratch_dir);
 
     let aes_json = serde_json::to_string_pretty(&aes_env).unwrap();
-    std::fs::write(format!(r"{}\aes_envelope.json", scratch_dir), aes_json).unwrap();
+    std::fs::write(scratch_dir.join("aes_envelope.json"), aes_json).unwrap();
     println!("AES-GCM envelope generated for Python cross-verification.");
 }

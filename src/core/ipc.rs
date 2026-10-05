@@ -26,9 +26,9 @@ impl NamedPipeServer {
     pub fn create(pipe_name: &str) -> Result<Self, String> {
         let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
         unsafe {
-            // DACL: Allow Everyone read/write, Administrators/SYSTEM full access
+            // DACL: Allow Authenticated Users (AU) read/write, Administrators (BA) and SYSTEM (SY) full access
             let mut p_sd = PSECURITY_DESCRIPTOR::default();
-            let sddl = windows::core::w!("D:(A;;GRGW;;;WD)(A;;GA;;;BA)(A;;GA;;;SY)");
+            let sddl = windows::core::w!("D:(A;;GRGW;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)");
             let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl,
                 SDDL_REVISION_1,
@@ -87,6 +87,7 @@ impl NamedPipeServer {
     }
 
     pub fn read_message(&self) -> Result<Vec<u8>, String> {
+        const MAX_IPC_MESSAGE_SIZE: usize = 10 * 1024 * 1024; // 10 MB ceiling to prevent memory DOS
         unsafe {
             let mut message = Vec::new();
             let mut chunk = vec![0u8; 65536];
@@ -101,6 +102,9 @@ impl NamedPipeServer {
                 );
 
                 if bytes_read > 0 {
+                    if message.len() + (bytes_read as usize) > MAX_IPC_MESSAGE_SIZE {
+                        return Err("IPC message exceeds maximum allowed buffer size of 10 MB".into());
+                    }
                     message.extend_from_slice(&chunk[..bytes_read as usize]);
                 }
 

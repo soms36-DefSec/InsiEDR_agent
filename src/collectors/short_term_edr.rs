@@ -49,7 +49,7 @@ impl ShortTermEdrCollector {
             let mut fail_300  = 0u32;
             let mut fail_3600 = 0u32;
             let mut off_hours = 0u32;
-            let mut unique_ws_300: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut unique_ws_300: std::collections::HashSet<String> = std::collections::HashSet::new();
 
             loop {
                 if scanned >= MAX_SCAN { break; }
@@ -76,7 +76,7 @@ impl ShortTermEdrCollector {
                 while offset + std::mem::size_of::<EVENTLOGRECORD>() <= bytes_read as usize {
                     let rec = &*(buffer.as_ptr().add(offset) as *const EVENTLOGRECORD);
 
-                    let event_unix = rec.TimeGenerated as i64 - 11_644_473_600_i64;
+                    let event_unix = i64::from(rec.TimeGenerated);
                     if event_unix < cutoff {
                         let _ = CloseEventLog(h_log);
                         stats.auth_300  = auth_300;
@@ -95,10 +95,23 @@ impl ShortTermEdrCollector {
                         if age_secs <= WINDOW_3600S { auth_3600 += 1; }
                         if age_secs <= WINDOW_300S  {
                             auth_300 += 1;
-                            // Use EventRecordID as a proxy for workstation identity within window
-                            unique_ws_300.insert(rec.RecordNumber);
+                            // Extract actual workstation name from event strings
+                            let strings = super::logon::extract_event_strings(&buffer, offset, rec, bytes_read as usize);
+                            let candidate = strings.get(11)
+                                .filter(|s| !s.is_empty() && *s != "-")
+                                .or_else(|| strings.get(5).filter(|s| !s.is_empty() && *s != "-"));
+                            if let Some(ws) = candidate {
+                                unique_ws_300.insert(ws.clone());
+                            } else {
+                                unique_ws_300.insert("local".to_string());
+                            }
                         }
-                        let hour = (event_unix % 86400) / 3600;
+                        use chrono::Timelike;
+                        let hour = if let Some(dt_utc) = chrono::DateTime::from_timestamp(event_unix, 0) {
+                            dt_utc.with_timezone(&chrono::Local).hour() as i64
+                        } else {
+                            (event_unix.rem_euclid(86400)) / 3600
+                        };
                         if hour < 7 || hour >= 19 { off_hours += 1; }
                     } else if event_id == EVENT_LOGON_FAILURE {
                         if age_secs <= WINDOW_3600S { fail_3600 += 1; }

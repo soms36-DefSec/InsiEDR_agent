@@ -143,6 +143,7 @@ unsafe extern "system" fn cf_create_instance(_this: *mut c_void, pUnkOuter: *mut
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
+    ACTIVE_INSTANCES.fetch_add(1, Ordering::SeqCst);
     let prov = Box::new(InsiAntimalwareProvider {
         lpVtbl: &ANTIMALWARE_PROVIDER_VTBL,
         ref_count: AtomicU32::new(1),
@@ -383,6 +384,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
+    ACTIVE_INSTANCES.fetch_add(1, Ordering::SeqCst);
     let factory = Box::new(InsiAmsiClassFactory {
         lpVtbl: &CLASS_FACTORY_VTBL,
         ref_count: AtomicU32::new(1),
@@ -638,6 +640,11 @@ mod tests {
             let threat_hr4 = prov_scan(prov_ppv, &mock_threat4 as *const MockStreamWrapper as *mut IAmsiStream, &mut result4);
             assert_eq!(threat_hr4, S_OK);
             assert_eq!(result4, AMSI_RESULT_DETECTED);
+
+            // 8. Verify symmetric lifetime deallocation and DllCanUnloadNow
+            prov_release(prov_ppv);
+            cf_release(ppv);
+            assert_eq!(DllCanUnloadNow(), S_OK);
         }
     }
 }

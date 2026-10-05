@@ -211,7 +211,7 @@ pub fn rollback_directory(dir_path: &str, explicit_snapshot: Option<&str>) -> Re
                             let lower = path_str.to_lowercase();
                             let is_ransom_ext = ransomware_extensions.iter().any(|&ext| lower.ends_with(ext));
 
-                            if is_ransom_ext || entry_path.extension().is_some() {
+                            if is_ransom_ext {
                                 if let Some(parent) = entry_path.parent() {
                                     if let Some(stem) = entry_path.file_stem() {
                                         let original_candidate = parent.join(stem);

@@ -1,5 +1,5 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, LUID};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, LUID, ERROR_NOT_ALL_ASSIGNED};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -48,9 +48,13 @@ pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
             None,
         );
 
+        let last_err = GetLastError();
         let _ = CloseHandle(token);
 
         adjust_res.map_err(|e| format!("AdjustTokenPrivileges failed for {privilege_name}: {e}"))?;
+        if last_err == ERROR_NOT_ALL_ASSIGNED {
+            return Err(format!("Privilege {privilege_name} not assigned to calling process token"));
+        }
         Ok(())
     }
 }
