@@ -86,15 +86,28 @@ impl Collector for PersistenceCollector {
             (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
         ];
 
+        let mut current_set = std::collections::HashSet::new();
         for (hroot, subkey) in points {
             let found = Self::check_key(hroot, subkey);
             for (name, cmd) in found {
+                current_set.insert((subkey.to_string(), name.clone(), cmd.clone()));
                 all_entries.push(json!({
                     "path": subkey,
                     "name": name,
                     "command": cmd
                 }));
             }
+        }
+
+        static PREV_ENTRIES: std::sync::Mutex<Option<std::collections::HashSet<(String, String, String)>>> = std::sync::Mutex::new(None);
+        let mut modifications_detected = false;
+        if let Ok(mut lock) = PREV_ENTRIES.lock() {
+            if let Some(ref prev) = *lock {
+                if prev != &current_set {
+                    modifications_detected = true;
+                }
+            }
+            *lock = Some(current_set);
         }
 
         let count = all_entries.len();
@@ -105,7 +118,7 @@ impl Collector for PersistenceCollector {
                 "total_monitored_keys": count,
                 "entry_count": count,
                 "persistence_entries": all_entries,
-                "modifications_detected": false
+                "modifications_detected": modifications_detected
             }),
             QualityFlags {
                 exact: true,

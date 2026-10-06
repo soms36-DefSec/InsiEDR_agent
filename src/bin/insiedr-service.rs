@@ -270,17 +270,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_ip = resolve_local_ip(&config.server_url);
     println!("[Config] Local IP  : {local_ip}");
 
-    // 2. Initialize ETW Session — DATA ENRICHMENT ONLY, no autonomous containment.
-    //    ETW buffers process/DNS events into EtwCollectorHub so collectors can read
-    //    richer data. The agent NEVER kills processes or blocks networks based on ETW.
-    //    All response actions are server-commanded via heartbeat task downlink (Step D).
+    // 2. Initialize Real-Time Kernel ETW & Autonomous IOA Detection Engine
+    let autonomous_engine = Arc::new(insiedr_core::engine::evaluator::AutonomousEngine::new(local_ip.clone()));
     let _etw_session = insiedr_core::etw::initialize_etw();
     if let Some(ref session) = _etw_session {
-        println!("[ETW] Real-time Kernel ETW Session active (data enrichment — no auto-containment)");
+        println!("[ETW] Real-time Kernel ETW Session active with Autonomous IOA Engine");
         let mut rx = session.subscribe();
+        let engine_clone = autonomous_engine.clone();
         tokio::spawn(async move {
-            // Passively drain events into hub buffer for collectors to consume each cycle.
-            while let Ok(_event) = rx.recv().await {}
+            while let Ok(event) = rx.recv().await {
+                if let insiedr_core::etw::EtwEvent::ProcessStart(ref ps) = event {
+                    if let Some(alert) = engine_clone.evaluate_process_start(ps) {
+                        println!("[IOA-ALERT] Autonomous engine detected threat: {} (Rule {})", alert.rule_name, alert.rule_id);
+                    }
+                }
+            }
         });
     } else {
         println!("[ETW] Running in user-mode snapshot baseline mode");
@@ -315,9 +319,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     println!("[AMSI-IPC] Named Pipe Server active ({})", insiedr_core::core::ipc::IPC_PIPE_NAME);
 
-    // 4. Initialize SQLite WAL Spooler (offline-resilient buffering)
+    // 4. Initialize SQLite WAL Spooler & Durable Command Ledger
+    insiedr_core::control::set_task_ledger_db(&config.spool_db_path);
     let spooler = Arc::new(SqliteSpooler::new(&config.spool_db_path, 50_000)?);
-    println!("[Spool] SQLite WAL queue initialized ({})", config.spool_db_path);
+    println!("[Spool] SQLite WAL queue & task ledger initialized ({})", config.spool_db_path);
 
     // 5. Initialize Transport Client
     let transport = Arc::new(InsiTransportClient::new(&config.server_url));

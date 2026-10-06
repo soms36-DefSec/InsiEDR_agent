@@ -1,0 +1,65 @@
+========================================================================
+   INSIEDR NATIVE AGENT - QUICK EXECUTION INSTRUCTIONS (STEP-BY-STEP)
+========================================================================
+
+STEP 1: EXTRACT THE ARCHIVE (.ZIP / .RAR)
+-----------------------------------------
+1. Right-click the downloaded archive (InsiEDR-Package.rar or .zip).
+2. Click "Extract All..." (or "Extract to InsiEDR-Package\" with WinRAR / 7-Zip).
+3. Open the extracted folder: "InsiEDR-Package".
+
+
+STEP 2: RUN INSTALLATION (ONE-CLICK SETUP)
+-----------------------------------------
+1. Locate the file named "install.bat".
+2. RIGHT-CLICK on "install.bat".
+3. Select "Run as administrator".
+4. When prompted by Windows User Account Control (UAC), click "Yes".
+
+The installer will automatically:
+  • Deploy all native binaries to "C:\Program Files\InsiEDR\".
+  • Register automatic background startup (runs on every Windows boot).
+  • Register the InsiEDR AMSI Security Provider DLL.
+  • Automatically assign a unique Endpoint ID based on your PC name:
+      AGENT-%COMPUTERNAME% (e.g. AGENT-DATASL-173)
+  • Launch the agent immediately in silent background mode.
+  • You will NOT see any persistent black console windows.
+
+
+STEP 3: VERIFY THAT THE AGENT IS RUNNING
+----------------------------------------
+You can verify the agent using either method:
+
+METHOD A (Quick Check Script):
+  • Double-click "status.bat" in the package folder.
+  • It will display: "[RUNNING] insiedr-service.exe is active".
+
+METHOD B (Windows Task Manager):
+  • Press Ctrl + Shift + Esc to open Task Manager.
+  • Check the "Details" tab or "Background processes".
+  • You will see "insiedr-service.exe" running quietly with ~8 MB RAM and < 1% CPU.
+
+
+STEP 4: MANAGEMENT COMMANDS
+---------------------------
+• To STOP the agent:
+    Right-click "stop.bat" -> Select "Run as administrator".
+
+• To START the agent again:
+    Right-click "start.bat" -> Select "Run as administrator".
+
+• To COMPLETELY UNINSTALL:
+    Right-click "uninstall.bat" -> Select "Run as administrator".
+
+
+CONFIGURATION DETAILS:
+----------------------
+• Configuration file : agent_config.json
+• Server URL         : http://172.16.22.198
+• Log Interval       : 30 seconds (Upscaled production batching)
+• Agent Identity     : AUTO (Automatically names each PC, e.g. AGENT-LAB-PC01)
+• Anti-Desync Sweep  : Every 300 seconds (5 minutes)
+
+The agent is now fully active, streaming telemetry, biometrics, and threat 
+monitoring to the server dashboard without interrupting user work.
+========================================================================

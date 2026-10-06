@@ -50,6 +50,11 @@ copy /Y "%~dp0insiedr-service.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0insiedr-broker.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0insiedr-watchdog.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0agent_config.json" "%INSTALL_DIR%\" >nul
+if exist "%~dp0insiedr_amsi.dll" (
+    copy /Y "%~dp0insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
+    regsvr32 /s "%INSTALL_DIR%\insiedr_amsi.dll" >nul 2>&1
+    echo [✓] InsiEDR AMSI Security Provider registered.
+)
 
 if not exist "%INSTALL_DIR%\insiedr-service.exe" (
     echo [-] ERROR: Failed to copy insiedr-service.exe to %INSTALL_DIR%.
@@ -79,6 +84,7 @@ if %errorlevel% equ 0 (
     echo ==========================================================
     echo  [✓] SUCCESS: InsiEDR Sensor is ACTIVE and RUNNING!
     echo ==========================================================
+    echo  • Endpoint ID:       AGENT-%COMPUTERNAME% (Auto-Assigned)
     echo  • Mode:              Silent Background Process (Hidden Window)
     echo  • Startup:           Automatic on every boot / login
     echo  • CPU Limit:         Hardware-capped at 3.00%%

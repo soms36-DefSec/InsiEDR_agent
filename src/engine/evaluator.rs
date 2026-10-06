@@ -28,13 +28,21 @@ pub struct SecurityAlert {
 pub struct AutonomousEngine {
     server_ip: String,
     alert_history: Arc<Mutex<Vec<SecurityAlert>>>,
+    dry_run: bool,
 }
 
 impl AutonomousEngine {
     pub fn new(server_ip: String) -> Self {
+        let is_dry_run = cfg!(test)
+            || std::env::var("INSIEDR_CONTAINMENT_DRY_RUN").map(|v| v != "0" && v != "false").unwrap_or(false);
+        Self::with_dry_run(server_ip, is_dry_run)
+    }
+
+    pub fn with_dry_run(server_ip: String, dry_run: bool) -> Self {
         Self {
             server_ip,
             alert_history: Arc::new(Mutex::new(Vec::new())),
+            dry_run,
         }
     }
 
@@ -89,62 +97,68 @@ impl AutonomousEngine {
 
         let current_pid = std::process::id();
 
-        match rule.action {
-            ContainmentAction::AlertOnly => {
-                action_taken = "Audit Alert Logged".to_string();
-            }
-            ContainmentAction::KillProcess => {
-                if pid > 4 && pid != current_pid {
-                    match terminate_process_by_pid(pid) {
-                        Ok(_) => {
-                            action_taken = format!("Sub-ms Process PID {} terminated", pid);
-                            info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
+        if self.dry_run {
+            action_taken = format!("[DRY RUN] Containment action {:?} simulated for PID {} (rule: {})", rule.action, pid, rule.id);
+            info!("[AUTONOMOUS SIMULATION] {}", action_taken);
+            containment_success = true;
+        } else {
+            match rule.action {
+                ContainmentAction::AlertOnly => {
+                    action_taken = "Audit Alert Logged".to_string();
+                }
+                ContainmentAction::KillProcess => {
+                    if pid > 4 && pid != current_pid {
+                        match terminate_process_by_pid(pid) {
+                            Ok(_) => {
+                                action_taken = format!("Sub-ms Process PID {} terminated", pid);
+                                info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
+                            }
+                            Err(e) => {
+                                action_taken = format!("Failed to terminate PID {}: {}", pid, e);
+                                error!("[AUTONOMOUS ERROR] {}", action_taken);
+                                containment_success = false;
+                            }
                         }
+                    } else if pid == current_pid {
+                        action_taken = "Self-termination prevented by defensive policy".to_string();
+                    }
+                }
+                ContainmentAction::KillProcessAndIsolate => {
+                    let mut actions = Vec::new();
+                    if pid > 4 && pid != current_pid {
+                        match terminate_process_by_pid(pid) {
+                            Ok(_) => actions.push(format!("PID {} killed", pid)),
+                            Err(e) => {
+                                actions.push(format!("PID kill failed ({})", e));
+                                containment_success = false;
+                            }
+                        }
+                    } else if pid == current_pid {
+                        actions.push("Self-kill skipped".to_string());
+                    }
+                    match isolate_host(&self.server_ip) {
+                        Ok(_) => actions.push("Host network quarantined via Windows Firewall".to_string()),
                         Err(e) => {
-                            action_taken = format!("Failed to terminate PID {}: {}", pid, e);
-                            error!("[AUTONOMOUS ERROR] {}", action_taken);
+                            actions.push(format!("Host isolation failed ({})", e));
                             containment_success = false;
                         }
                     }
-                } else if pid == current_pid {
-                    action_taken = "Self-termination prevented by defensive policy".to_string();
+                    action_taken = actions.join("; ");
+                    info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
                 }
-            }
-            ContainmentAction::KillProcessAndIsolate => {
-                let mut actions = Vec::new();
-                if pid > 4 && pid != current_pid {
-                    match terminate_process_by_pid(pid) {
-                        Ok(_) => actions.push(format!("PID {} killed", pid)),
-                        Err(e) => {
-                            actions.push(format!("PID kill failed ({})", e));
-                            containment_success = false;
-                        }
+                ContainmentAction::KillProcessAndLockWorkstation => {
+                    let mut actions = Vec::new();
+                    if pid > 4 && pid != current_pid {
+                        let _ = terminate_process_by_pid(pid);
+                        actions.push(format!("PID {} killed", pid));
+                    } else if pid == current_pid {
+                        actions.push("Self-kill skipped".to_string());
                     }
-                } else if pid == current_pid {
-                    actions.push("Self-kill skipped".to_string());
+                    let _ = lock_workstation();
+                    actions.push("Workstation locked".to_string());
+                    action_taken = actions.join("; ");
+                    info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
                 }
-                match isolate_host(&self.server_ip) {
-                    Ok(_) => actions.push("Host network quarantined via Windows Firewall".to_string()),
-                    Err(e) => {
-                        actions.push(format!("Host isolation failed ({})", e));
-                        containment_success = false;
-                    }
-                }
-                action_taken = actions.join("; ");
-                info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
-            }
-            ContainmentAction::KillProcessAndLockWorkstation => {
-                let mut actions = Vec::new();
-                if pid > 4 && pid != current_pid {
-                    let _ = terminate_process_by_pid(pid);
-                    actions.push(format!("PID {} killed", pid));
-                } else if pid == current_pid {
-                    actions.push("Self-kill skipped".to_string());
-                }
-                let _ = lock_workstation();
-                actions.push("Workstation locked".to_string());
-                action_taken = actions.join("; ");
-                info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
             }
         }
 
@@ -188,7 +202,7 @@ mod tests {
 
     #[test]
     fn test_autonomous_evaluation_and_rules() {
-        let engine = AutonomousEngine::new("127.0.0.1".to_string());
+        let engine = AutonomousEngine::with_dry_run("127.0.0.1".to_string(), true);
 
         // 1. Test Benign Command -> No Alert
         let benign = EtwProcessStart {

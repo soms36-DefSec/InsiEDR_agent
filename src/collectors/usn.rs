@@ -78,7 +78,7 @@ impl Collector for UsnCollector {
                             }),
                             QualityFlags {
                                 exact: true,
-                                partial: false,
+                                partial: true,
                                 elevated: true,
                                 heuristic: false,
                             },

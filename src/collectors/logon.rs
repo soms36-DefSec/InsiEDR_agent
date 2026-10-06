@@ -16,9 +16,13 @@ const EVENT_LOGON_SUCCESS: u32 = 4624;
 const EVENT_LOGON_FAILURE: u32 = 4625;
 const MAX_RECORDS_TO_SCAN: usize = 5_000;  // cap to avoid blocking long
 
-/// Safely extracts all null-terminated UTF-16 strings from an EVENTLOGRECORD
-/// with strict bounds checking against the slice limit.
+/// Safely extracts all null-terminated UTF-16LE strings from an EVENTLOGRECORD
+/// without raw pointer casts, respecting rec.NumStrings and slice bounds.
 pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVENTLOGRECORD, max_bytes: usize) -> Vec<String> {
+    let num_strings = rec.NumStrings as usize;
+    if num_strings == 0 {
+        return Vec::new();
+    }
     let str_offset = rec.StringOffset as usize;
     let rec_len = rec.Length as usize;
     let start = rec_offset + str_offset;
@@ -27,25 +31,24 @@ pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVEN
         return Vec::new();
     }
     let slice = &buffer[start..end];
-    let u16_count = slice.len() / 2;
-    if u16_count == 0 {
-        return Vec::new();
-    }
-    let u16_slice = unsafe {
-        std::slice::from_raw_parts(slice.as_ptr() as *const u16, u16_count)
-    };
-    let mut strings = Vec::new();
-    let mut s_start = 0;
-    for (i, &ch) in u16_slice.iter().enumerate() {
-        if ch == 0 {
-            if i > s_start {
-                let s = String::from_utf16_lossy(&u16_slice[s_start..i]).trim().to_lowercase();
-                strings.push(s);
-            } else {
-                strings.push(String::new());
-            }
-            s_start = i + 1;
+    let mut strings = Vec::with_capacity(num_strings);
+    let mut current_chars = Vec::new();
+
+    for chunk in slice.chunks_exact(2) {
+        if strings.len() >= num_strings {
+            break;
         }
+        let code_unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if code_unit == 0 {
+            let s = String::from_utf16_lossy(&current_chars).trim().to_lowercase();
+            strings.push(s);
+            current_chars.clear();
+        } else {
+            current_chars.push(code_unit);
+        }
+    }
+    if !current_chars.is_empty() && strings.len() < num_strings {
+        strings.push(String::from_utf16_lossy(&current_chars).trim().to_lowercase());
     }
     strings
 }
@@ -143,10 +146,12 @@ impl LogonCollector {
                         // Extract source machine name from event strings (bounds-checked)
                         let strings = extract_event_strings(&buffer, offset, rec, bytes_read as usize);
                         // In Event 4624:
-                        // String index 11 is WorkstationName in modern Windows; index 5 in legacy
+                        // String index 11 is WorkstationName.
+                        // String index 18 is IpAddress (network origin).
+                        // Note: index 5 is TargetUserName, not a machine name.
                         let candidate = strings.get(11)
                             .filter(|s| !s.is_empty() && *s != "-")
-                            .or_else(|| strings.get(5).filter(|s| !s.is_empty() && *s != "-"));
+                            .or_else(|| strings.get(18).filter(|s| !s.is_empty() && *s != "-" && *s != "127.0.0.1" && *s != "::1"));
                         if let Some(ws) = candidate {
                             stats.unique_pcs.insert(ws.clone());
                         }
@@ -249,5 +254,33 @@ mod tests {
         assert!(res.success);
         assert!(res.metrics.get("logon_count").is_some());
         println!("Logon events: {:?}", res.metrics.get("successful_logons"));
+    }
+
+    #[test]
+    fn test_extract_event_strings_safe_bounds_and_alignment() {
+        // Construct a synthetic buffer with unaligned offset and 2 strings
+        let mut buffer = vec![0xFF; 7]; // intentional unaligned offset
+        let str1: Vec<u8> = "Admin\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let str2: Vec<u8> = "CORP-PC\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let trailing_junk: Vec<u8> = vec![0xEE; 16]; // binary SID/data that should not be parsed
+
+        let str_offset = 12u32;
+        let mut rec_bytes = vec![0u8; 12];
+        rec_bytes.extend_from_slice(&str1);
+        rec_bytes.extend_from_slice(&str2);
+        rec_bytes.extend_from_slice(&trailing_junk);
+
+        let rec_len = rec_bytes.len() as u32;
+        buffer.extend_from_slice(&rec_bytes);
+
+        let mut rec = EVENTLOGRECORD::default();
+        rec.Length = rec_len;
+        rec.StringOffset = str_offset;
+        rec.NumStrings = 2; // strictly limit to 2 strings
+
+        let strings = extract_event_strings(&buffer, 7, &rec, buffer.len());
+        assert_eq!(strings.len(), 2);
+        assert_eq!(strings[0], "admin");
+        assert_eq!(strings[1], "corp-pc");
     }
 }

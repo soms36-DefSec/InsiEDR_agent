@@ -6,12 +6,85 @@ pub mod rollback;
 use crate::protocol::heartbeat::RemoteTask;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use rusqlite::Connection;
 
 type HmacSha256 = Hmac<Sha256>;
 
-static EXECUTED_TASKS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const MAX_MEMORY_LEDGER_ENTRIES: usize = 10_000;
+
+struct MemoryTaskLedger {
+    order: VecDeque<String>,
+    results: HashMap<String, (i32, String)>,
+}
+
+impl MemoryTaskLedger {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            results: HashMap::new(),
+        }
+    }
+
+    fn get(&self, task_id: &str) -> Option<(i32, String)> {
+        self.results.get(task_id).cloned()
+    }
+
+    fn insert(&mut self, task_id: String, exit_code: i32, message: String) {
+        if self.results.contains_key(&task_id) {
+            self.results.insert(task_id, (exit_code, message));
+            return;
+        }
+
+        // Sliding window eviction: remove ONLY the oldest entry if capacity reached
+        if self.order.len() >= MAX_MEMORY_LEDGER_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.results.remove(&oldest);
+            }
+        }
+
+        self.order.push_back(task_id.clone());
+        self.results.insert(task_id, (exit_code, message));
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.order.clear();
+        self.results.clear();
+    }
+}
+
+static TASK_LEDGER: Mutex<Option<MemoryTaskLedger>> = Mutex::new(None);
+static SQLITE_DB_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_task_ledger_db(path: &str) {
+    if let Ok(mut lock) = SQLITE_DB_PATH.lock() {
+        *lock = Some(path.to_string());
+    }
+}
+
+fn get_db_conn() -> Option<Connection> {
+    let path = {
+        let lock = SQLITE_DB_PATH.lock().ok()?;
+        lock.clone().unwrap_or_else(|| "spool.db".to_string())
+    };
+
+    let conn = Connection::open(&path).ok()?;
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_ledger (
+            task_id TEXT PRIMARY KEY,
+            command TEXT NOT NULL,
+            status TEXT NOT NULL,
+            exit_code INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            executed_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_ledger_expires ON task_ledger(expires_at);",
+    );
+    Some(conn)
+}
 
 fn decode_hex_or_b64(sig: &str) -> Result<Vec<u8>, String> {
     let clean = sig.trim();
@@ -39,61 +112,142 @@ pub fn sign_task(task: &RemoteTask, secret_key: &[u8]) -> Result<String, String>
 }
 
 /// Verifies the HMAC-SHA256 signature of a RemoteTask against a shared secret key.
+/// Strictly rejects unsigned commands.
 pub fn verify_task_signature(task: &RemoteTask, secret_key: &[u8]) -> Result<(), String> {
-    if let Some(ref sig_str) = task.signature {
-        let params_str = serde_json::to_string(&task.params).unwrap_or_default();
-        let payload = format!("{}:{}:{}", task.task_id, task.command, params_str);
+    let sig_str = task.signature.as_deref().ok_or_else(|| "Missing required command signature".to_string())?;
+    let params_str = serde_json::to_string(&task.params).unwrap_or_default();
+    let payload = format!("{}:{}:{}", task.task_id, task.command, params_str);
 
-        let mut mac = HmacSha256::new_from_slice(secret_key)
-            .map_err(|e| format!("Invalid HMAC key: {e}"))?;
-        mac.update(payload.as_bytes());
+    let mut mac = HmacSha256::new_from_slice(secret_key)
+        .map_err(|e| format!("Invalid HMAC key: {e}"))?;
+    mac.update(payload.as_bytes());
 
-        let expected_bytes = decode_hex_or_b64(sig_str)?;
-        mac.verify_slice(&expected_bytes)
-            .map_err(|_| "HMAC-SHA256 signature verification failed (tampered or unauthorized task)".to_string())?;
-        Ok(())
-    } else {
-        Ok(())
-    }
+    let expected_bytes = decode_hex_or_b64(sig_str)?;
+    mac.verify_slice(&expected_bytes)
+        .map_err(|_| "HMAC-SHA256 signature verification failed (tampered or unauthorized task)".to_string())?;
+    Ok(())
 }
 
-/// Checks and records a task ID in the replay cache.
-pub fn check_and_record_task(task_id: &str) -> Result<(), String> {
-    let mut lock = EXECUTED_TASKS.lock().map_err(|e| e.to_string())?;
-    let set = lock.get_or_insert_with(HashSet::new);
-    if set.contains(task_id) {
-        return Err(format!("Task '{task_id}' has already been processed (replay detected)"));
+/// Checks durable task ledger for previous execution of task_id.
+/// Returns Some((exit_code, message)) if previously completed.
+pub fn check_task_ledger(task_id: &str) -> Option<(i32, String)> {
+    // 1. Try SQLite durable ledger
+    if let Some(conn) = get_db_conn() {
+        let mut stmt = conn.prepare("SELECT exit_code, message, status FROM task_ledger WHERE task_id = ?1;").ok()?;
+        let row = stmt.query_row([task_id], |r| {
+            let code: i32 = r.get(0)?;
+            let msg: String = r.get(1)?;
+            let status: String = r.get(2)?;
+            Ok((code, msg, status))
+        }).ok();
+
+        if let Some((code, msg, status)) = row {
+            if status == "completed" || status == "failed" {
+                return Some((code, msg));
+            } else if status == "in_progress" {
+                return Some((4, "Task execution currently in progress (concurrent replay detected)".to_string()));
+            }
+        }
     }
-    if set.len() >= 10_000 {
-        set.clear();
+
+    // 2. Check sliding memory ledger
+    if let Ok(lock) = TASK_LEDGER.lock() {
+        if let Some(ref ledger) = *lock {
+            return ledger.get(task_id);
+        }
     }
-    set.insert(task_id.to_string());
+
+    None
+}
+
+/// Records task as in-progress to prevent concurrent execution races.
+pub fn record_task_in_progress(task_id: &str, command: &str) -> Result<(), String> {
+    let now = chrono::Utc::now();
+    let now_str = now.to_rfc3339();
+    let expires = (now + chrono::Duration::days(7)).to_rfc3339();
+
+    if let Some(conn) = get_db_conn() {
+        let _ = conn.execute(
+            "INSERT INTO task_ledger (task_id, command, status, exit_code, message, executed_at, expires_at)
+             VALUES (?1, ?2, 'in_progress', 0, '', ?3, ?4)
+             ON CONFLICT(task_id) DO NOTHING;",
+            rusqlite::params![task_id, command, now_str, expires],
+        );
+    }
+
+    let mut lock = TASK_LEDGER.lock().map_err(|e| e.to_string())?;
+    let ledger = lock.get_or_insert_with(MemoryTaskLedger::new);
+    ledger.insert(task_id.to_string(), 0, "in_progress".to_string());
     Ok(())
+}
+
+/// Records final execution result in durable task ledger.
+pub fn record_task_completed(task_id: &str, command: &str, exit_code: i32, message: &str) {
+    let now = chrono::Utc::now();
+    let now_str = now.to_rfc3339();
+    let expires = (now + chrono::Duration::days(7)).to_rfc3339();
+    let status = if exit_code == 0 { "completed" } else { "failed" };
+
+    if let Some(conn) = get_db_conn() {
+        let _ = conn.execute(
+            "INSERT INTO task_ledger (task_id, command, status, exit_code, message, executed_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 status = excluded.status,
+                 exit_code = excluded.exit_code,
+                 message = excluded.message,
+                 executed_at = excluded.executed_at,
+                 expires_at = excluded.expires_at;",
+            rusqlite::params![task_id, command, status, exit_code, message, now_str, expires],
+        );
+
+        // Prune expired ledger entries (older than 7 days)
+        let _ = conn.execute("DELETE FROM task_ledger WHERE expires_at < ?1;", rusqlite::params![now_str]);
+    }
+
+    if let Ok(mut lock) = TASK_LEDGER.lock() {
+        let ledger = lock.get_or_insert_with(MemoryTaskLedger::new);
+        ledger.insert(task_id.to_string(), exit_code, message.to_string());
+    }
 }
 
 /// Resets the replay cache (useful for testing).
 #[cfg(test)]
 pub fn reset_replay_cache() {
-    if let Ok(mut lock) = EXECUTED_TASKS.lock() {
-        *lock = Some(HashSet::new());
+    if let Ok(mut lock) = TASK_LEDGER.lock() {
+        if let Some(ref mut ledger) = *lock {
+            ledger.clear();
+        }
+    }
+    if let Some(conn) = get_db_conn() {
+        let _ = conn.execute("DELETE FROM task_ledger;", []);
     }
 }
 
 pub fn execute_remote_task(task: &RemoteTask, server_target: &str, secret_key: Option<&[u8]>) -> (i32, String) {
-    // 1. Replay prevention check
-    if let Err(e) = check_and_record_task(&task.task_id) {
-        return (4, e);
+    // 1. Mandatory Cryptographic Signature Verification
+    // A command MUST be signed and verified before it is considered eligible for execution or recorded in the ledger.
+    let key = match secret_key {
+        Some(k) if !k.is_empty() => k,
+        _ => return (5, "Remote task rejected: no secret key configured for command authentication".to_string()),
+    };
+    if let Err(e) = verify_task_signature(task, key) {
+        return (5, format!("Remote task signature rejection: {e}"));
     }
 
-    // 2. Cryptographic signature verification
-    if let Some(key) = secret_key {
-        if let Err(e) = verify_task_signature(task, key) {
-            return (5, format!("Remote task signature rejection: {e}"));
-        }
+    // 2. Replay Prevention & Idempotent Result Retrieval
+    // If the task has already executed to completion, return the previously computed result.
+    if let Some((prev_code, prev_msg)) = check_task_ledger(&task.task_id) {
+        return (prev_code, format!("{prev_msg} (idempotent replay)"));
+    }
+
+    // Mark in progress
+    if let Err(e) = record_task_in_progress(&task.task_id, &task.command) {
+        return (4, format!("Failed to record task progress: {e}"));
     }
 
     // 3. Dispatch validated command
-    match task.command.as_str() {
+    let (exit_code, msg) = match task.command.as_str() {
         "isolate_host" => {
             match isolate::isolate_host(server_target) {
                 Ok(_) => (0, "Host isolated successfully. Windows firewall containment active.".to_string()),
@@ -141,7 +295,12 @@ pub fn execute_remote_task(task: &RemoteTask, server_target: &str, secret_key: O
             }
         }
         other => (3, format!("Unknown or unsupported remote command: '{other}'")),
-    }
+    };
+
+    // 4. Record result in durable task ledger
+    record_task_completed(&task.task_id, &task.command, exit_code, &msg);
+
+    (exit_code, msg)
 }
 
 #[cfg(test)]
@@ -158,6 +317,9 @@ mod tests {
             signature: None,
         };
 
+        // Unsigned command must be rejected
+        assert!(verify_task_signature(&task, key).is_err());
+
         let sig = sign_task(&task, key).expect("signing succeeds");
         task.signature = Some(sig);
 
@@ -169,21 +331,31 @@ mod tests {
     }
 
     #[test]
-    fn test_task_replay_prevention() {
+    fn test_task_replay_prevention_and_idempotency() {
         reset_replay_cache();
-        let task = RemoteTask {
+        let key = b"my_super_secret_testing_key_32b";
+        let mut task = RemoteTask {
             task_id: "replay-unique-01".to_string(),
             command: "unknown_command".to_string(),
             params: serde_json::json!({}),
             signature: None,
         };
 
-        let (code1, _) = execute_remote_task(&task, "127.0.0.1", None);
+        // 1. Unsigned task must be rejected without executing or polluting ledger
+        let (code0, msg0) = execute_remote_task(&task, "127.0.0.1", Some(key));
+        assert_eq!(code0, 5);
+        assert!(msg0.contains("Missing required command signature"));
+
+        // 2. Properly signed task executes
+        let sig = sign_task(&task, key).expect("signing succeeds");
+        task.signature = Some(sig);
+
+        let (code1, _) = execute_remote_task(&task, "127.0.0.1", Some(key));
         assert_eq!(code1, 3); // command executed, returned unknown command code
 
-        // Second execution must be rejected as replay
-        let (code2, msg2) = execute_remote_task(&task, "127.0.0.1", None);
-        assert_eq!(code2, 4);
-        assert!(msg2.contains("replay detected"));
+        // 3. Second execution returns idempotent cached result
+        let (code2, msg2) = execute_remote_task(&task, "127.0.0.1", Some(key));
+        assert_eq!(code2, 3);
+        assert!(msg2.contains("idempotent replay"));
     }
 }

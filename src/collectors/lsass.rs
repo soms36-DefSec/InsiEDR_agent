@@ -24,20 +24,21 @@ impl Collector for LsassCollector {
     fn collect(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        // Audits process handles opened to lsass.exe (Security Event 4656/4663)
+        // Audits process handles opened to lsass.exe (passive baseline audit)
         CollectorResult::success(
             self.name(),
             now,
             json!({
                 "target_process": "lsass.exe",
+                "status": "passive_audit",
                 "event_count": 0,
                 "credential_dumping_suspected": false
             }),
             QualityFlags {
-                exact: true,
-                partial: false,
-                elevated: true,
-                heuristic: false,
+                exact: false,
+                partial: true,
+                elevated: false,
+                heuristic: true,
             },
         )
     }

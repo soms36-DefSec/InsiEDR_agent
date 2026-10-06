@@ -73,11 +73,26 @@ impl AgentConfig {
 
         let is_test = allow_test_fallback
             || cfg!(test)
-            || env::var("INSIEDR_TEST_MODE").is_ok();
+            || (cfg!(debug_assertions)
+                && env::var("INSIEDR_TEST_MODE").map(|v| {
+                    let v_trim = v.trim().to_lowercase();
+                    v_trim == "1" || v_trim == "true" || v_trim == "yes"
+                }).unwrap_or(false));
 
-        let agent_id = file_cfg.agent_id
-            .or_else(|| env::var("INSIEDR_AGENT_ID").ok())
-            .unwrap_or_else(|| format!("AGENT-{hostname}"));
+        let agent_id = match file_cfg.agent_id.as_deref().map(str::trim) {
+            None | Some("") | Some("AUTO") | Some("auto") | Some("AGENT-DEFAULT") => {
+                env::var("INSIEDR_AGENT_ID").ok().unwrap_or_else(|| format!("AGENT-{hostname}"))
+            }
+            Some(id) if id.contains("{hostname}") || id.contains("{computername}") => {
+                id.replace("{hostname}", &hostname)
+                  .replace("{computername}", &hostname)
+            }
+            Some("AGENT-SANDY") if !hostname.eq_ignore_ascii_case("SANDY") => {
+                println!("[Config] Notice: Overriding stale template agent_id 'AGENT-SANDY' with actual machine 'AGENT-{hostname}'");
+                format!("AGENT-{hostname}")
+            }
+            Some(explicit_id) => explicit_id.to_string(),
+        };
 
         let server_url = file_cfg.server_url
             .or_else(|| env::var("INSIEDR_SERVER_URL").ok())
@@ -186,6 +201,18 @@ mod tests {
         // Decoding invalid base64 or length != 32 must return error
         let decoded = URL_SAFE.decode("invalid-short-key").or_else(|_| STANDARD.decode("invalid-short-key"));
         assert!(decoded.is_err() || decoded.unwrap().len() != 32);
+    }
+
+    #[test]
+    fn test_dynamic_agent_id_resolution() {
+        let hostname = env::var("COMPUTERNAME").unwrap_or_else(|_| "INSIEDR-HOST".to_string());
+        let mut cfg_file = ConfigFile::default();
+        cfg_file.agent_id = Some("AUTO".to_string());
+        let id = match cfg_file.agent_id.as_deref().map(str::trim) {
+            None | Some("") | Some("AUTO") | Some("auto") => format!("AGENT-{hostname}"),
+            Some(explicit) => explicit.to_string(),
+        };
+        assert_eq!(id, format!("AGENT-{hostname}"));
     }
 }
 

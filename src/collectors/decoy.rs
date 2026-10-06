@@ -40,14 +40,21 @@ impl Collector for DecoyCollector {
         let mut size = 0u64;
 
         if path.exists() {
-            if let Ok(content) = fs::read(path) {
-                size = content.len() as u64;
-                // Detects truncation, tampering, and in-place ransomware encryption
-                if content != DECOY_CONTENT_V1 && content != DECOY_CONTENT_V2 {
+            if let Ok(meta) = path.metadata() {
+                size = meta.len();
+                if size > 64 * 1024 {
+                    // Oversized file replacing decoy is definite tampering (prevents DOS reading large files)
+                    triggered = true;
+                } else if let Ok(content) = fs::read(path) {
+                    // Detects truncation, tampering, and in-place ransomware encryption
+                    if content != DECOY_CONTENT_V1 && content != DECOY_CONTENT_V2 {
+                        triggered = true;
+                    }
+                } else {
+                    // File exists but is locked exclusively (active ransomware write/encryption)
                     triggered = true;
                 }
             } else {
-                // File exists but is locked exclusively (active ransomware write/encryption)
                 triggered = true;
             }
         }

@@ -29,14 +29,15 @@ impl Collector for WmiActivityCollector {
             now,
             json!({
                 "channel": "Microsoft-Windows-WMI-Activity/Operational",
+                "status": "passive_listener",
                 "total_queries_captured": 0,
                 "lateral_movement_suspected": false
             }),
             QualityFlags {
-                exact: true,
-                partial: false,
-                elevated: true,
-                heuristic: false,
+                exact: false,
+                partial: true,
+                elevated: false,
+                heuristic: true,
             },
         )
     }

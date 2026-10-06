@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\InsiEDR-Telemetry-IPC";
@@ -50,7 +50,7 @@ impl NamedPipeServer {
                 PCWSTR::from_raw(wide_name.as_ptr()),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
+                16, // Bounded to 16 concurrent pipe instances to prevent handle/connection exhaustion DoS
                 65536,
                 65536,
                 5000,
