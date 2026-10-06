@@ -376,6 +376,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Stagger startup telemetry uploads across 0..45s to avoid thunder-herd on server
+    if !once_mode && !cfg!(test) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&config.agent_id, &mut hasher);
+        std::hash::Hash::hash(&std::time::SystemTime::now(), &mut hasher);
+        let jitter_secs = (std::hash::Hasher::finish(&hasher) % 45) as u64;
+        if jitter_secs > 0 {
+            println!("[Jitter] Staggering initial collection start by {}s to distribute fleet traffic", jitter_secs);
+            tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
+        }
+    }
+
+    // Tiered scheduling timestamps (initialized in past so first cycle collects complete baseline)
+    let mut last_inventory_run = Instant::now() - Duration::from_secs(3600);
+    let mut last_memory_run = Instant::now() - Duration::from_secs(3600);
+
     // ─── Main Collection Loop ────────────────────────────────────────────────
     // DESIGN PRINCIPLE: This loop ONLY observes and transmits.
     // It NEVER takes autonomous action against the host system.
@@ -388,6 +404,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut pending = state_cache.begin_batch(Instant::now());
 
+        let now_instant = Instant::now();
+        // Tier C (Inventory: Browser history, Persistence, USB) runs every 15 minutes (900s)
+        let run_inventory = once_mode || now_instant.duration_since(last_inventory_run) >= Duration::from_secs(900);
+        // Tier D (Heavy memory scanning) runs every 30 minutes (1800s)
+        let run_memory = once_mode || now_instant.duration_since(last_memory_run) >= Duration::from_secs(1800);
+
+        if run_inventory {
+            last_inventory_run = now_instant;
+        }
+        if run_memory {
+            last_memory_run = now_instant;
+        }
+
         // Step A: Collect Telemetry — pure passive observation, zero host interference
         let mut telemetry = TelemetryPayload::with_username(
             config.agent_id.clone(),
@@ -398,6 +427,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         for c in &collectors {
+            let name = c.name();
+            if (name == "browser-history" || name == "persistence" || name == "usb-devices") && !run_inventory {
+                continue;
+            }
+            if name == "memory-scanner" && !run_memory {
+                continue;
+            }
+
             let mut res = c.collect();
             res.prune_null_fields();
             if res.hostname.is_empty() { res.hostname = config.hostname.clone(); }

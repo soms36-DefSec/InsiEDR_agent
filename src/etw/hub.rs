@@ -53,23 +53,23 @@ impl EtwCollectorHub {
                             if let Ok(mut buf) = buffers_clone.lock() {
                                 match event {
                                     EtwEvent::ProcessStart(ps) => {
-                                        // Bound buffer size to 5000 to prevent runaway memory
-                                        if buf.process_starts.len() < 5000 {
+                                        // Bound buffer size to 20,000 to prevent runaway memory while accommodating bursts
+                                        if buf.process_starts.len() < 20_000 {
                                             buf.process_starts.push(ps);
                                         }
                                     }
                                     EtwEvent::ProcessStop(ps) => {
-                                        if buf.process_stops.len() < 5000 {
+                                        if buf.process_stops.len() < 20_000 {
                                             buf.process_stops.push(ps);
                                         }
                                     }
                                     EtwEvent::ImageLoad(il) => {
-                                        if buf.image_loads.len() < 5000 {
+                                        if buf.image_loads.len() < 20_000 {
                                             buf.image_loads.push(il);
                                         }
                                     }
                                     EtwEvent::DnsQuery(dq) => {
-                                        if buf.dns_queries.len() < 5000 {
+                                        if buf.dns_queries.len() < 20_000 {
                                             buf.dns_queries.push(dq);
                                         }
                                     }

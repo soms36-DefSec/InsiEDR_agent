@@ -54,7 +54,7 @@ impl NetworkCollector {
                 let num_entries = table.dwNumEntries as usize;
                 let rows_ptr = table.table.as_ptr();
 
-                for i in 0..num_entries.min(100) {
+                for i in 0..num_entries.min(2000) {
                     let row = &*rows_ptr.add(i);
                     let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
                     let remote_ip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr));

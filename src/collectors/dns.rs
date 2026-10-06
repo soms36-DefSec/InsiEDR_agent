@@ -37,8 +37,8 @@ impl Collector for DnsCollector {
                     suspicious_count += 1;
                 }
 
-                // Keep up to 50 queries in sample payload to prevent log ballooning
-                if captured.len() < 50 {
+                // Capture complete query records (bounded at safety ceiling of 20,000 to prevent OOM)
+                if captured.len() < 20_000 {
                     captured.push(json!({
                         "name": q.query_name,
                         "type": q.query_type,

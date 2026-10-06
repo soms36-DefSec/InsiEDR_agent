@@ -115,10 +115,16 @@ impl Collector for ProcessWatcherCollector {
                     "tunneling_process_count": tunneling_count,
                     "process_count": total,
                     "etw_realtime_active": true,
+                    "processes": processes,
                     "etw_lifecycle_events": {
                         "started_count": starts.len(),
                         "stopped_count": stops.len(),
                         "image_loads_count": images.len()
+                    },
+                    "lifecycle_details": {
+                        "starts": starts,
+                        "stops": stops,
+                        "image_loads": images
                     }
                 }),
                 QualityFlags {
@@ -176,7 +182,8 @@ impl Collector for ProcessWatcherCollector {
                     "admin_process_count": 0,
                     "tunneling_process_count": tunneling_count,
                     "process_count": total,
-                    "etw_realtime_active": false
+                    "etw_realtime_active": false,
+                    "processes": processes
                 }),
                 QualityFlags {
                     exact: true,
