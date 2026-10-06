@@ -50,6 +50,7 @@ copy /Y "%~dp0insiedr-service.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0insiedr-broker.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0insiedr-watchdog.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0agent_config.json" "%INSTALL_DIR%\" >nul
+powershell -NoProfile -Command "$j = (Get-Content '%INSTALL_DIR%\agent_config.json' -Raw) | ConvertFrom-Json; $j.agent_id = 'AGENT-%COMPUTERNAME%'; Set-Content '%INSTALL_DIR%\agent_config.json' ($j | ConvertTo-Json)" >nul 2>&1
 if exist "%~dp0insiedr_amsi.dll" (
     copy /Y "%~dp0insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
     regsvr32 /s "%INSTALL_DIR%\insiedr_amsi.dll" >nul 2>&1

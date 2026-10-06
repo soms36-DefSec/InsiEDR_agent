@@ -13,6 +13,7 @@ pub struct ConfigFile {
     pub aes_key_base64: Option<String>,
     pub hpke_server_pub_base64: Option<String>,
     pub heartbeat_interval_secs: Option<u64>,
+    pub collection_interval_secs: Option<u64>,
     pub snapshot_interval_secs: Option<u64>,
     pub telemetry_optimization_enabled: Option<bool>,
     pub spool_db_path: Option<String>,
@@ -29,6 +30,7 @@ pub struct AgentConfig {
     pub aes_key_bytes: Vec<u8>,
     pub hpke_server_pub_bytes: Vec<u8>,
     pub heartbeat_interval_secs: u64,
+    pub collection_interval_secs: u64,
     pub snapshot_interval_secs: u64,
     pub telemetry_optimization_enabled: bool,
     pub spool_db_path: String,
@@ -50,13 +52,17 @@ impl AgentConfig {
             .unwrap_or_else(|_| "SYSTEM".to_string());
 
         // Attempt to discover agent_config.json
-        let candidate_paths = vec![
-            env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from),
-            Some(PathBuf::from("agent_config.json")),
-            env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("agent_config.json"))),
-            Some(PathBuf::from(r"C:\Program Files\InsiEDR\agent_config.json")),
-            Some(PathBuf::from(r"C:\ProgramData\InsiEDR\agent_config.json")),
-        ];
+        let candidate_paths = if allow_test_fallback {
+            vec![env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from)]
+        } else {
+            vec![
+                env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from),
+                Some(PathBuf::from("agent_config.json")),
+                env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("agent_config.json"))),
+                Some(PathBuf::from(r"C:\Program Files\InsiEDR\agent_config.json")),
+                Some(PathBuf::from(r"C:\ProgramData\InsiEDR\agent_config.json")),
+            ]
+        };
 
         let mut file_cfg = ConfigFile::default();
         for opt in candidate_paths.into_iter().flatten() {
@@ -79,20 +85,7 @@ impl AgentConfig {
                     v_trim == "1" || v_trim == "true" || v_trim == "yes"
                 }).unwrap_or(false));
 
-        let agent_id = match file_cfg.agent_id.as_deref().map(str::trim) {
-            None | Some("") | Some("AUTO") | Some("auto") | Some("AGENT-DEFAULT") => {
-                env::var("INSIEDR_AGENT_ID").ok().unwrap_or_else(|| format!("AGENT-{hostname}"))
-            }
-            Some(id) if id.contains("{hostname}") || id.contains("{computername}") => {
-                id.replace("{hostname}", &hostname)
-                  .replace("{computername}", &hostname)
-            }
-            Some("AGENT-SANDY") if !hostname.eq_ignore_ascii_case("SANDY") => {
-                println!("[Config] Notice: Overriding stale template agent_id 'AGENT-SANDY' with actual machine 'AGENT-{hostname}'");
-                format!("AGENT-{hostname}")
-            }
-            Some(explicit_id) => explicit_id.to_string(),
-        };
+        let agent_id = resolve_agent_id(file_cfg.agent_id.as_deref(), &hostname);
 
         let server_url = file_cfg.server_url
             .or_else(|| env::var("INSIEDR_SERVER_URL").ok())
@@ -108,7 +101,12 @@ impl AgentConfig {
 
         let heartbeat_interval_secs = file_cfg.heartbeat_interval_secs
             .or_else(|| env::var("INSIEDR_HEARTBEAT_SECS").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(5);
+            .unwrap_or(60);
+
+        let collection_interval_secs = file_cfg.collection_interval_secs
+            .or_else(|| env::var("INSIEDR_COLLECTION_SECS").ok().and_then(|s| s.parse().ok()))
+            .or(file_cfg.heartbeat_interval_secs)
+            .unwrap_or(60);
 
         let spool_db_path = file_cfg.spool_db_path
             .or_else(|| env::var("INSIEDR_SPOOL_DB_PATH").ok())
@@ -169,10 +167,33 @@ impl AgentConfig {
             aes_key_bytes,
             hpke_server_pub_bytes,
             heartbeat_interval_secs,
+            collection_interval_secs,
             snapshot_interval_secs,
             telemetry_optimization_enabled,
             spool_db_path,
         })
+    }
+}
+
+/// Resolves an agent identifier deterministically:
+/// - If None, empty, "AUTO", or "AGENT-DEFAULT", formats "AGENT-{hostname}".
+/// - Replaces `{hostname}` and `{computername}` tokens.
+/// - If a stale template ID ("AGENT-SANDY") is detected on a machine whose actual hostname is not "SANDY",
+///   it automatically corrects to "AGENT-{hostname}".
+pub fn resolve_agent_id(config_agent_id: Option<&str>, hostname: &str) -> String {
+    match config_agent_id.map(str::trim) {
+        None | Some("") | Some("AUTO") | Some("auto") | Some("AGENT-DEFAULT") => {
+            env::var("INSIEDR_AGENT_ID").ok().unwrap_or_else(|| format!("AGENT-{hostname}"))
+        }
+        Some(id) if id.contains("{hostname}") || id.contains("{computername}") => {
+            id.replace("{hostname}", hostname)
+              .replace("{computername}", hostname)
+        }
+        Some(stale) if stale.eq_ignore_ascii_case("AGENT-SANDY") && !hostname.eq_ignore_ascii_case("SANDY") => {
+            println!("[Config] Notice: Overriding stale template agent_id '{stale}' with actual machine 'AGENT-{hostname}'");
+            format!("AGENT-{hostname}")
+        }
+        Some(explicit_id) => explicit_id.to_string(),
     }
 }
 
@@ -205,14 +226,31 @@ mod tests {
 
     #[test]
     fn test_dynamic_agent_id_resolution() {
-        let hostname = env::var("COMPUTERNAME").unwrap_or_else(|_| "INSIEDR-HOST".to_string());
-        let mut cfg_file = ConfigFile::default();
-        cfg_file.agent_id = Some("AUTO".to_string());
-        let id = match cfg_file.agent_id.as_deref().map(str::trim) {
-            None | Some("") | Some("AUTO") | Some("auto") => format!("AGENT-{hostname}"),
-            Some(explicit) => explicit.to_string(),
-        };
-        assert_eq!(id, format!("AGENT-{hostname}"));
+        let hostname = "DATASL-173";
+        // AUTO resolves to AGENT-hostname
+        assert_eq!(resolve_agent_id(Some("AUTO"), hostname), "AGENT-DATASL-173");
+        assert_eq!(resolve_agent_id(Some("auto"), hostname), "AGENT-DATASL-173");
+        assert_eq!(resolve_agent_id(Some(""), hostname), "AGENT-DATASL-173");
+        assert_eq!(resolve_agent_id(None, hostname), "AGENT-DATASL-173");
+
+        // Template replacement resolves
+        assert_eq!(resolve_agent_id(Some("SEC-{hostname}"), hostname), "SEC-DATASL-173");
+        assert_eq!(resolve_agent_id(Some("EDR-{computername}-NODE"), hostname), "EDR-DATASL-173-NODE");
+
+        // Stale AGENT-SANDY template on a non-SANDY host is auto-corrected
+        assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "DATASL-173"), "AGENT-DATASL-173");
+        // But on the actual SANDY host, AGENT-SANDY is preserved
+        assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "SANDY"), "AGENT-SANDY");
+
+        // Explicit custom id is preserved
+        assert_eq!(resolve_agent_id(Some("CUSTOM-ID-42"), hostname), "CUSTOM-ID-42");
+    }
+
+    #[test]
+    fn test_cadence_interval_defaults() {
+        let cfg = AgentConfig::test_default();
+        assert_eq!(cfg.heartbeat_interval_secs, 60);
+        assert_eq!(cfg.collection_interval_secs, 60);
     }
 }
 

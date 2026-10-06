@@ -264,7 +264,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[Config] Agent ID  : {}", config.agent_id);
     println!("[Config] Server URL: {}", config.server_url);
     println!("[Config] Crypto    : {}", config.crypto_scheme);
-    println!("[Config] Interval  : {}s", config.heartbeat_interval_secs);
+    println!("[Config] Heartbeat : {}s", config.heartbeat_interval_secs);
+    println!("[Config] Collection: {}s", config.collection_interval_secs);
 
     // Resolve real LAN IP for fleet-management heartbeat (server-side agent table)
     let local_ip = resolve_local_ip(&config.server_url);
@@ -355,7 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut state_cache = TelemetryStateCache::new(config.snapshot_interval_secs);
     let mut next_upload_at = Instant::now();
-    let mut collection_interval = tokio::time::interval(Duration::from_secs(config.heartbeat_interval_secs.max(1)));
+    let mut collection_interval = tokio::time::interval(Duration::from_secs(config.collection_interval_secs.max(1)));
     collection_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let cpu_tracker = Arc::new(tokio::sync::Mutex::new(CpuTracker::new()));
 

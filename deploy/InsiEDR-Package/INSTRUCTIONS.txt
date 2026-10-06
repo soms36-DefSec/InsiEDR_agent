@@ -56,7 +56,7 @@ CONFIGURATION DETAILS:
 ----------------------
 • Configuration file : agent_config.json
 • Server URL         : http://172.16.22.198
-• Log Interval       : 30 seconds (Upscaled production batching)
+• Log Interval       : 60 seconds (Upscaled production batching)
 • Agent Identity     : AUTO (Automatically names each PC, e.g. AGENT-LAB-PC01)
 • Anti-Desync Sweep  : Every 300 seconds (5 minutes)
 
