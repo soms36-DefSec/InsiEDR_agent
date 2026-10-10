@@ -25,6 +25,8 @@ dist/
 .env.*.local
 !.env.example
 insiedr_agent.ini
+agent_config.json
+!agent_config.json.example
 
 # Agent Local Queue and Logs
 agent_queue/
