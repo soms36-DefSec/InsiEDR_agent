@@ -16,6 +16,7 @@ pub struct ConfigFile {
     pub collection_interval_secs: Option<u64>,
     pub snapshot_interval_secs: Option<u64>,
     pub telemetry_optimization_enabled: Option<bool>,
+    pub autonomous_containment_enabled: Option<bool>,
     pub spool_db_path: Option<String>,
 }
 
@@ -33,6 +34,7 @@ pub struct AgentConfig {
     pub collection_interval_secs: u64,
     pub snapshot_interval_secs: u64,
     pub telemetry_optimization_enabled: bool,
+    pub autonomous_containment_enabled: bool,
     pub spool_db_path: String,
 }
 
@@ -121,6 +123,11 @@ impl AgentConfig {
             .or_else(|| env::var("INSIEDR_TELEMETRY_OPTIMIZATION").ok().and_then(|s| s.parse().ok()))
             .unwrap_or(true);
 
+        // Autonomous containment defaults to false (Audit / Dry-Run Mode) to prevent false-positive lockouts
+        let autonomous_containment_enabled = file_cfg.autonomous_containment_enabled
+            .or_else(|| env::var("INSIEDR_AUTONOMOUS_CONTAINMENT").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(false);
+
         // Parse AES Key: strictly required in production
         let b64_candidate = file_cfg.aes_key_base64
             .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok());
@@ -170,6 +177,7 @@ impl AgentConfig {
             collection_interval_secs,
             snapshot_interval_secs,
             telemetry_optimization_enabled,
+            autonomous_containment_enabled,
             spool_db_path,
         })
     }
@@ -251,6 +259,12 @@ mod tests {
         let cfg = AgentConfig::test_default();
         assert_eq!(cfg.heartbeat_interval_secs, 60);
         assert_eq!(cfg.collection_interval_secs, 60);
+    }
+
+    #[test]
+    fn test_autonomous_containment_default_false() {
+        let cfg = AgentConfig::test_default();
+        assert!(!cfg.autonomous_containment_enabled, "Autonomous containment must default to false (Audit mode)");
     }
 }
 

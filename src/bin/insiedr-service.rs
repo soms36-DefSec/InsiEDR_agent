@@ -29,7 +29,7 @@ use insiedr_core::crypto::aesgcm::AesGcmEngine;
 use insiedr_core::crypto::hpke::HpkeEngine;
 use insiedr_core::protocol::envelope::WireEnvelope;
 use insiedr_core::protocol::heartbeat::{HeartbeatRequest, HostMetrics, TaskResultPayload};
-use insiedr_core::protocol::payload::TelemetryPayload;
+use insiedr_core::protocol::payload::{CollectorResult, QualityFlags, TelemetryPayload};
 use insiedr_core::protocol::{
     HEADER_AGENT_ID, HEADER_CRYPTO_SCHEME, HEADER_ENCAPPED_KEY, HEADER_KEY_ID, HEADER_PAYLOAD_ID,
     HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION,
@@ -266,13 +266,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[Config] Crypto    : {}", config.crypto_scheme);
     println!("[Config] Heartbeat : {}s", config.heartbeat_interval_secs);
     println!("[Config] Collection: {}s", config.collection_interval_secs);
+    println!("[Config] Autonomous: {}", if config.autonomous_containment_enabled { "ACTIVE (Containment Enabled)" } else { "AUDIT ONLY (Dry-Run Mode)" });
+
+    // Enforce Service DACL anti-tamper protection if running as a Windows Service
+    if let Err(e) = insiedr_core::core::defense::harden_service_dacl("InsiEDR") {
+        eprintln!("[Defense] Note: DACL hardening skipped (not running as InsiEDR service or insufficient access): {e}");
+    } else {
+        println!("[Defense] Anti-tamper DACL enforced for InsiEDR Service");
+    }
 
     // Resolve real LAN IP for fleet-management heartbeat (server-side agent table)
     let local_ip = resolve_local_ip(&config.server_url);
     println!("[Config] Local IP  : {local_ip}");
 
     // 2. Initialize Real-Time Kernel ETW & Autonomous IOA Detection Engine
-    let autonomous_engine = Arc::new(insiedr_core::engine::evaluator::AutonomousEngine::new(local_ip.clone()));
+    // Server URL is used so isolation firewall rules properly whitelist the management server IP!
+    let autonomous_engine = Arc::new(insiedr_core::engine::evaluator::AutonomousEngine::new(
+        config.server_url.clone(),
+        config.autonomous_containment_enabled,
+    ));
     let _etw_session = insiedr_core::etw::initialize_etw();
     if let Some(ref session) = _etw_session {
         println!("[ETW] Real-time Kernel ETW Session active with Autonomous IOA Engine");
@@ -445,6 +457,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || c.has_active_threat(&res);
             if state_cache.stage_result(&mut pending, &res, bypass)? {
                 telemetry.add_collector(res);
+            }
+        }
+
+        // Drain pending IOA detections from AutonomousEngine and forward to SOC telemetry
+        let ioa_alerts = autonomous_engine.drain_alerts();
+        if !ioa_alerts.is_empty() {
+            let alerts_count = ioa_alerts.len();
+            let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
+            let mut alert_res = CollectorResult::success(
+                "ioa-alerts",
+                &now,
+                serde_json::json!({
+                    "alert_count": alerts_count,
+                    "threats_detected": alerts_count,
+                    "alerts": alerts_json,
+                }),
+                QualityFlags {
+                    exact: true,
+                    partial: false,
+                    elevated: true,
+                    heuristic: false,
+                },
+            );
+            alert_res.hostname = config.hostname.clone();
+            println!("[AutonomousEngine] Flushed {} IOA security alert(s) into telemetry batch", alerts_count);
+            // Bypass optimization so IOA alerts are guaranteed never to be dropped by deduplication
+            if state_cache.stage_result(&mut pending, &alert_res, true)? {
+                telemetry.add_collector(alert_res);
             }
         }
 

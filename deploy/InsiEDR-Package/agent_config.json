@@ -8,5 +8,6 @@
   "collection_interval_secs": 60,
   "snapshot_interval_secs": 300,
   "telemetry_optimization_enabled": true,
+  "autonomous_containment_enabled": false,
   "spool_db_path": "C:\\ProgramData\\InsiEDR\\spool.db"
 }

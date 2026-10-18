@@ -77,4 +77,48 @@ fn test_agent_id_auto_binding_and_stale_template_correction() {
     let cfg = AgentConfig::test_default();
     assert_eq!(cfg.heartbeat_interval_secs, 60);
     assert_eq!(cfg.collection_interval_secs, 60);
+    assert!(!cfg.autonomous_containment_enabled);
+}
+
+#[test]
+fn test_autonomous_engine_audit_mode_and_alert_drain() {
+    use insiedr_core::engine::evaluator::AutonomousEngine;
+    use insiedr_core::etw::types::EtwProcessStart;
+    use chrono::Utc;
+
+    // Default autonomous_enabled = false (Audit mode)
+    let engine = AutonomousEngine::new("http://172.16.22.198:8000".to_string(), false);
+
+    let ps = EtwProcessStart {
+        pid: 9999,
+        parent_pid: 1000,
+        image_name: "vssadmin.exe".to_string(),
+        command_line: "vssadmin.exe delete shadows /all /quiet".to_string(),
+        user_sid: None,
+        timestamp: Utc::now(),
+    };
+
+    let alert = engine.evaluate_process_start(&ps);
+    assert!(alert.is_some(), "Threat must be detected");
+    let a = alert.unwrap();
+    assert_eq!(a.rule_id, "IOA-001");
+    // Action taken must be simulated in dry-run mode
+    assert!(a.action_taken.contains("DRY RUN"), "Action must be simulated dry-run: {}", a.action_taken);
+
+    // Drain alerts
+    let drained = engine.drain_alerts();
+    assert_eq!(drained.len(), 1, "Must drain exactly 1 pending alert");
+    assert_eq!(drained[0].rule_id, "IOA-001");
+
+    // Second drain must be empty
+    assert!(engine.drain_alerts().is_empty());
+}
+
+#[test]
+fn test_firewall_server_isolation_ip_resolution() {
+    use insiedr_core::control::isolate::extract_ip_or_host;
+
+    assert_eq!(extract_ip_or_host("http://172.16.22.198:8000"), "172.16.22.198");
+    assert_eq!(extract_ip_or_host("https://edr-c2.corp.internal:443/telemetry"), "edr-c2.corp.internal");
+    assert_eq!(extract_ip_or_host("10.0.0.5:9000"), "10.0.0.5");
 }

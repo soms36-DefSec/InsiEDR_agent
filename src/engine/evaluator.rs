@@ -32,15 +32,16 @@ pub struct AutonomousEngine {
 }
 
 impl AutonomousEngine {
-    pub fn new(server_ip: String) -> Self {
+    pub fn new(server_target: String, autonomous_enabled: bool) -> Self {
         let is_dry_run = cfg!(test)
+            || !autonomous_enabled
             || std::env::var("INSIEDR_CONTAINMENT_DRY_RUN").map(|v| v != "0" && v != "false").unwrap_or(false);
-        Self::with_dry_run(server_ip, is_dry_run)
+        Self::with_dry_run(server_target, is_dry_run)
     }
 
-    pub fn with_dry_run(server_ip: String, dry_run: bool) -> Self {
+    pub fn with_dry_run(server_target: String, dry_run: bool) -> Self {
         Self {
-            server_ip,
+            server_ip: server_target,
             alert_history: Arc::new(Mutex::new(Vec::new())),
             dry_run,
         }

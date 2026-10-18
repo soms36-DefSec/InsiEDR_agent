@@ -114,9 +114,15 @@ pub fn evaluate_command_line(cmd: &str) -> Option<&'static DetectionRule> {
         return Some(&BUILTIN_RULES[4]);
     }
 
-    // Check IOA-006: Tunneling
-    let tunneling_binaries = ["ngrok", "chisel.exe", "frpc.exe", "localtunnel"];
-    if tunneling_binaries.iter().any(|&b| lower.contains(b)) {
+    // Check IOA-006: Tunneling (harden against benign substring matches like git commits or text files)
+    let is_tunnel = lower.split_whitespace().next().map(|cmd_name| {
+        let clean = cmd_name.trim_matches('"').trim_matches('\'');
+        clean.ends_with("ngrok.exe") || clean.ends_with("\\ngrok") || clean == "ngrok"
+            || clean.ends_with("chisel.exe") || clean.ends_with("\\chisel") || clean == "chisel"
+            || clean.ends_with("frpc.exe") || clean.ends_with("\\frpc") || clean == "frpc"
+            || clean.ends_with("localtunnel.exe") || clean == "localtunnel"
+    }).unwrap_or(false) || (lower.contains("ngrok") && (lower.contains(" http ") || lower.contains(" tcp ") || lower.contains(" start ")));
+    if is_tunnel {
         return Some(&BUILTIN_RULES[5]);
     }
 
@@ -145,5 +151,17 @@ mod tests {
             evaluate_command_line("wbadmin delete catalog -quiet").unwrap().id,
             "IOA-001"
         );
+        // Real tunneling binary execution triggers IOA-006
+        assert_eq!(
+            evaluate_command_line("ngrok.exe http 8080").unwrap().id,
+            "IOA-006"
+        );
+        assert_eq!(
+            evaluate_command_line("\"C:\\tools\\chisel.exe\" client 10.0.0.1:8000 R:socks").unwrap().id,
+            "IOA-006"
+        );
+        // Benign substrings (git commit, notepad) must NOT trigger IOA-006
+        assert!(evaluate_command_line("git commit -m \"updated ngrok configuration documentation\"").is_none());
+        assert!(evaluate_command_line("notepad.exe C:\\docs\\chisel_notes.txt").is_none());
     }
 }

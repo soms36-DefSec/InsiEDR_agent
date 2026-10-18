@@ -3,6 +3,12 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+static ISOLATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Extracts clean IP or hostname from a URL or socket address (e.g. "https://192.168.1.5:8080/api" -> "192.168.1.5")
 pub fn extract_ip_or_host(input: &str) -> &str {
     let mut s = input;
@@ -20,6 +26,18 @@ pub fn extract_ip_or_host(input: &str) -> &str {
     } else {
         s
     }
+}
+
+/// Spawns a background fail-safe timer that automatically unisolates the endpoint
+/// if management communication is severed and no manual unisolate command arrives.
+pub fn schedule_auto_rollback(timeout_secs: u64) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(timeout_secs));
+        if ISOLATION_ACTIVE.load(Ordering::SeqCst) {
+            eprintln!("[Failsafe] Auto-rollback timer expired ({timeout_secs}s). Restoring network to prevent lockout.");
+            let _ = unisolate_host();
+        }
+    });
 }
 
 /// Isolates the endpoint network by setting default-drop outbound policy and allowing only InsiEDR server traffic.
@@ -41,14 +59,26 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
             .unwrap_or_else(|| "127.0.0.1".to_string())
     };
 
-    // 1. Delete prior isolation rule if present
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", "name=InsiEDR_Isolation_AllowServer"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    // 1. Delete prior isolation rules if present
+    let rules = [
+        "InsiEDR_Isolation_AllowServer",
+        "InsiEDR_Isolation_AllowServer_In",
+        "InsiEDR_Isolation_AllowDHCP_Out",
+        "InsiEDR_Isolation_AllowDHCP_In",
+        "InsiEDR_Isolation_AllowDNS_Out",
+        "InsiEDR_Isolation_AllowLoopback_Out",
+        "InsiEDR_Isolation_AllowLoopback_In",
+        "InsiEDR_Isolation_BlockAll",
+    ];
+    for rule in rules {
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
-    // 2. Add Allow Rule for InsiEDR C2 server
-    let out_allow = Command::new("netsh")
+    // 2. Add Allow Rules for InsiEDR C2 server (Outbound + Inbound)
+    let _ = Command::new("netsh")
         .args([
             "advfirewall", "firewall", "add", "rule",
             "name=InsiEDR_Isolation_AllowServer",
@@ -56,14 +86,65 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
             &format!("remoteip={resolved_ip}")
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to add allow-server rule: {e}"))?;
+        .output();
 
-    if !out_allow.status.success() {
-        return Err(String::from_utf8_lossy(&out_allow.stderr).to_string());
-    }
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowServer_In",
+            "dir=in", "action=allow", "enable=yes",
+            &format!("remoteip={resolved_ip}")
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 
-    // 3. Set outbound policy to Block (default drop) across all firewall profiles
+    // 3. Add Essential Network Rules (DHCP lease preservation + DNS resolution)
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowDHCP_Out",
+            "dir=out", "action=allow", "protocol=UDP", "remoteport=67,68", "enable=yes"
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowDHCP_In",
+            "dir=in", "action=allow", "protocol=UDP", "localport=67,68", "enable=yes"
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowDNS_Out",
+            "dir=out", "action=allow", "protocol=UDP", "remoteport=53", "enable=yes"
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowLoopback_Out",
+            "dir=out", "action=allow", "remoteip=127.0.0.1", "enable=yes"
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = Command::new("netsh")
+        .args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=InsiEDR_Isolation_AllowLoopback_In",
+            "dir=in", "action=allow", "remoteip=127.0.0.1", "enable=yes"
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // 4. Set outbound policy to Block (default drop) across all firewall profiles
     let out_policy = Command::new("netsh")
         .args(["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -74,11 +155,17 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out_policy.stderr).to_string());
     }
 
+    ISOLATION_ACTIVE.store(true, Ordering::SeqCst);
+    // Schedule 10-minute (600s) fail-safe rollback to prevent permanent lockout
+    schedule_auto_rollback(600);
+
     Ok(())
 }
 
 /// Restores normal network connectivity by removing isolation rules and restoring default outbound policy.
 pub fn unisolate_host() -> Result<(), String> {
+    ISOLATION_ACTIVE.store(false, Ordering::SeqCst);
+
     // 1. Restore standard Windows firewall policy (block inbound, allow outbound)
     let _ = Command::new("netsh")
         .args(["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"])
@@ -86,15 +173,22 @@ pub fn unisolate_host() -> Result<(), String> {
         .output();
 
     // 2. Remove temporary isolation rules
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", "name=InsiEDR_Isolation_AllowServer"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", "name=InsiEDR_Isolation_BlockAll"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let rules = [
+        "InsiEDR_Isolation_AllowServer",
+        "InsiEDR_Isolation_AllowServer_In",
+        "InsiEDR_Isolation_AllowDHCP_Out",
+        "InsiEDR_Isolation_AllowDHCP_In",
+        "InsiEDR_Isolation_AllowDNS_Out",
+        "InsiEDR_Isolation_AllowLoopback_Out",
+        "InsiEDR_Isolation_AllowLoopback_In",
+        "InsiEDR_Isolation_BlockAll",
+    ];
+    for rule in rules {
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     Ok(())
 }

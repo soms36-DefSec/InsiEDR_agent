@@ -24,6 +24,8 @@ taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
 
 echo [*] Removing auto-start entries...
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
 reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /f >nul 2>&1
 sc delete InsiEDR >nul 2>&1
 

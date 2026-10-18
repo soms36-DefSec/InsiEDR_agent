@@ -68,14 +68,18 @@ echo [*] Hardening directory permissions...
 icacls "%INSTALL_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "Users:(OI)(CI)RX" >nul 2>&1
 icacls "%DATA_DIR%" /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "Users:(OI)(CI)M" >nul 2>&1
 
-:: 7. Register Auto-Start Task (Automatic Startup on every Windows Boot & Logon)
-echo [*] Registering InsiEDR automatic startup task...
-schtasks /create /tn "InsiEDR" /tr "\"%INSTALL_DIR%\insiedr-service.exe\"" /sc onlogon /rl HIGHEST /f >nul 2>&1
+:: 7. Register Privileged Boot Services (Automatic Startup on every Boot as NT AUTHORITY\SYSTEM)
+echo [*] Registering InsiEDR privileged boot tasks...
+schtasks /create /tn "InsiEDR" /tr "\"%INSTALL_DIR%\insiedr-service.exe\"" /sc onstart /ru "NT AUTHORITY\SYSTEM" /rl HIGHEST /f >nul 2>&1
+schtasks /create /tn "InsiEDR-Watchdog" /tr "\"%INSTALL_DIR%\insiedr-watchdog.exe\"" /sc onstart /ru "NT AUTHORITY\SYSTEM" /rl HIGHEST /f >nul 2>&1
+schtasks /create /tn "InsiEDR-Broker" /tr "\"%INSTALL_DIR%\insiedr-broker.exe\"" /sc onlogon /rl HIGHEST /f >nul 2>&1
 reg add "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /t REG_SZ /d "\"%INSTALL_DIR%\insiedr-service.exe\"" /f >nul 2>&1
 
 :: 8. Launch InsiEDR Sensor in Background (Hidden Window)
 echo [*] Starting InsiEDR Sensor in background...
-powershell -Command "Start-Process -FilePath '%INSTALL_DIR%\insiedr-service.exe' -WindowStyle Hidden"
+schtasks /run /tn "InsiEDR" >nul 2>&1
+powershell -Command "Start-Process -FilePath '%INSTALL_DIR%\insiedr-service.exe' -WindowStyle Hidden" >nul 2>&1
+powershell -Command "Start-Process -FilePath '%INSTALL_DIR%\insiedr-broker.exe' -WindowStyle Hidden" >nul 2>&1
 timeout /t 3 /nobreak >nul
 
 :: 9. Verify Running State

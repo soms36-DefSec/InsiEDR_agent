@@ -41,7 +41,7 @@ impl Collector for EmailCollector {
                 "email_clients_installed": clients_detected,
                 "outbound_attachment_count": 0,
                 "external_recipient_ratio": 0.0,
-                "monitor_active": true
+                "monitor_active": !clients_detected.is_empty()
             }),
             QualityFlags {
                 exact: true,
