@@ -11,8 +11,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\InsiEDR-Telemetry-IPC";
@@ -83,6 +83,23 @@ impl NamedPipeServer {
                 }
             }
             false
+        }
+    }
+
+    /// Queries the kernel-verified Process ID and Terminal Services Session ID
+    /// of the client process connected to this pipe instance.
+    pub fn get_client_credentials(&self) -> Result<(u32, u32), String> {
+        unsafe {
+            let mut client_pid = 0u32;
+            GetNamedPipeClientProcessId(self.pipe_handle, &mut client_pid)
+                .map_err(|e| format!("GetNamedPipeClientProcessId failed: {}", e))?;
+
+            let mut client_session_id = 0u32;
+            if crate::core::session::get_process_session_id(client_pid, &mut client_session_id) {
+                Ok((client_pid, client_session_id))
+            } else {
+                Err(format!("ProcessIdToSessionId failed for client PID {}", client_pid))
+            }
         }
     }
 

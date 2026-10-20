@@ -313,8 +313,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             while let Ok(msg_bytes) = server.read_message() {
                                 if let Ok(msg_str) = std::str::from_utf8(&msg_bytes) {
                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(msg_str) {
-                                        if val.get("source").and_then(|s| s.as_str()) == Some("insiedr-amsi-provider") {
+                                        let src = val.get("source").and_then(|s| s.as_str());
+                                        if src == Some("insiedr-amsi-provider") {
                                             println!("[AMSI-IPC] AMSI telemetry received: {}", msg_str.trim());
+                                        } else if src == Some("insiedr-broker-keystrokes") {
+                                            // Kernel-level pipe client authentication & session binding
+                                            let (client_pid, verified_sid) = match server.get_client_credentials() {
+                                                Ok(creds) => creds,
+                                                Err(e) => {
+                                                    eprintln!("[Security] Failed to verify pipe client credentials: {e}. Dropping unauthenticated telemetry.");
+                                                    continue;
+                                                }
+                                            };
+
+                                            // Enforce strict kernel-verified interactive session requirements:
+                                            // 1. Client process must run in an interactive user session (verified_sid > 0)
+                                            if verified_sid == 0 {
+                                                eprintln!(
+                                                    "[Security] Rejected keystroke packet from client PID {client_pid}: client is in non-interactive Session 0."
+                                                );
+                                                continue;
+                                            }
+
+                                            // 2. Packet MUST supply a non-zero session_id that exactly matches kernel-verified SID
+                                            let claimed_sid = match val.get("session_id").and_then(|s| s.as_u64()) {
+                                                Some(sid) if sid > 0 => sid as u32,
+                                                _ => {
+                                                    eprintln!(
+                                                        "[Security] Rejected keystroke packet from client PID {client_pid}: missing or zero session_id."
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+
+                                            if claimed_sid != verified_sid {
+                                                eprintln!(
+                                                    "[Security] Keystroke spoof attempt! Claimed session {claimed_sid} does not match verified kernel session {verified_sid} for client PID {client_pid}. Dropping packet."
+                                                );
+                                                continue;
+                                            }
+
+                                            // 3. Resolve verified username strictly from WTS for this verified session.
+                                            // Reject the packet if WTS cannot resolve the session username (no trust in packet claims).
+                                            let verified_user = match insiedr_core::core::session::get_session_username(verified_sid) {
+                                                Some(real_user) if !real_user.trim().is_empty() => real_user,
+                                                _ => {
+                                                    eprintln!(
+                                                        "[Security] Rejected keystroke packet from verified session {verified_sid} (PID {client_pid}): WTS could not resolve session username. Packet dropped."
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+
+                                            // 4. If packet optionally claims a username, it must match the verified user
+                                            if let Some(claimed_user) = val.get("username").and_then(|u| u.as_str()) {
+                                                if !claimed_user.is_empty() && !claimed_user.eq_ignore_ascii_case(&verified_user) {
+                                                    eprintln!(
+                                                        "[Security] Keystroke spoof attempt! Claimed user '{}' does not match verified session {} user '{}'. Dropping packet.",
+                                                        claimed_user, verified_sid, verified_user
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+
+                                            if let Some(pairs_val) = val.get("pairs").and_then(|p| p.as_array()) {
+                                                let backspace_count = val.get("backspace_count").and_then(|b| b.as_u64()).unwrap_or(0) as u32;
+                                                let total_keys = val.get("total_keys").and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+
+                                                let mut pairs = Vec::new();
+                                                for item in pairs_val {
+                                                    if let Some(arr) = item.as_array() {
+                                                        if arr.len() == 2 {
+                                                            if let (Some(d), Some(f)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                                                                pairs.push([d, f]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !pairs.is_empty() {
+                                                    println!(
+                                                        "[Broker-IPC] Ingested {} keystroke pairs from verified session {} for user '{}' (backspaces: {}, total_keys: {})",
+                                                        pairs.len(), verified_sid, verified_user, backspace_count, total_keys
+                                                    );
+                                                    insiedr_core::collectors::keystroke_biometrics::ingest_broker_keystroke_telemetry(
+                                                        verified_sid,
+                                                        verified_user,
+                                                        pairs,
+                                                        backspace_count,
+                                                        total_keys,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -429,11 +518,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_memory_run = now_instant;
         }
 
+        let active_username = insiedr_core::core::session::get_active_console_username()
+            .unwrap_or_else(|| config.username.clone());
+
         // Step A: Collect Telemetry — pure passive observation, zero host interference
         let mut telemetry = TelemetryPayload::with_username(
             config.agent_id.clone(),
             config.hostname.clone(),
-            config.username.clone(),
+            active_username,
             payload_id.clone(),
             now.clone(),
         );

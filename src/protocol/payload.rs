@@ -186,7 +186,9 @@ pub struct TelemetryPayload {
 
 impl TelemetryPayload {
     pub fn new(agent_id: String, hostname: String, payload_id: String, collected_at: String) -> Self {
-        let username = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".to_string());
+        let username = crate::core::session::get_active_console_username()
+            .or_else(|| std::env::var("USERNAME").ok())
+            .unwrap_or_else(|| "SYSTEM".to_string());
         Self::with_username(agent_id, hostname, username, payload_id, collected_at)
     }
 
