@@ -1,156 +1,163 @@
+"""Bounded, per-volume NTFS journal deletion telemetry for the legacy agent."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
 import logging
+import os
+from pathlib import Path
 import platform
 import struct
+from typing import Any, Mapping
+
 try:
+    import win32api
     import win32file
     import pywintypes
-    try:
-        import win32ioctlcon
-    except ImportError:
-        class win32ioctlcon:
-            FSCTL_QUERY_USN_JOURNAL = 0x000900e4
-            FSCTL_READ_USN_JOURNAL = 0x000900bb
     _HAS_WIN32 = True
 except ImportError:
     _HAS_WIN32 = False
-from datetime import datetime, timezone
-from typing import Any, Mapping, List, Dict
 
 from agent.collectors.base import BaseCollector, CollectorResult
-from agent.state import default_state_dir, read_json_file, write_json_file
 
 log = logging.getLogger("usn_monitor")
+FSCTL_QUERY_USN_JOURNAL = 0x000900E4
+FSCTL_READ_USN_JOURNAL = 0x000900BB
+USN_REASON_FILE_DELETE = 0x00000200
+WINDOWS_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
+MAX_READS_PER_VOLUME = 256
 
-# USN Record V2 Structure (Simplified)
-# Ref: https://docs.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-usn_record_v2
-USN_RECORD_V2_MIN_SIZE = 60 
+
+def _fixed_ntfs_volumes() -> list[str]:
+    mask = win32file.GetLogicalDrives()
+    volumes = []
+    for index in range(26):
+        if not mask & (1 << index):
+            continue
+        root = f"{chr(65 + index)}:\\"
+        if win32file.GetDriveType(root) != win32file.DRIVE_FIXED:
+            continue
+        if win32api.GetVolumeInformation(root)[4].upper() == "NTFS":
+            volumes.append(root[:2])
+    if not volumes:
+        raise RuntimeError("No local fixed NTFS volume found")
+    return volumes
+
+
+def _parse_records(buffer: bytes, counts: Counter[str]) -> int:
+    offset = 8
+    records = 0
+    while offset < len(buffer):
+        if len(buffer) - offset < 60:
+            raise ValueError("Truncated USN record")
+        length, major = struct.unpack_from("<IH", buffer, offset)
+        if length > len(buffer) - offset or major not in (2, 3):
+            raise ValueError("Invalid or unsupported USN record")
+        minimum, timestamp_offset = (60, 32) if major == 2 else (76, 48)
+        if length < minimum:
+            raise ValueError("Short USN record")
+        filetime, reason = struct.unpack_from("<qI", buffer, offset + timestamp_offset)
+        if reason & USN_REASON_FILE_DELETE:
+            day = (WINDOWS_EPOCH + timedelta(microseconds=filetime // 10)).date().isoformat()
+            counts[day] += 1
+        records += 1
+        offset += length
+    return records
+
 
 class USNJournalMonitorCollector(BaseCollector):
-    """
-    Audits the NTFS USN (Update Sequence Number) Change Journal.
-    Provides true zero-loss file monitoring by catching changes that occurred while the agent was offline.
-    """
     name = "usn-monitor"
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.state_file = default_state_dir() / "usn_journal_state.json"
+        program_data = os.environ.get("PROGRAMDATA")
+        self.state_file = Path(program_data) / "InsiEDR" / "usn_bookmarks_python.json" if program_data else None
 
-    def _load_state(self) -> Dict[str, Any]:
+    def _read_volume(self, volume: str, prior: dict[str, int] | None) -> tuple[dict[str, int], bool, Counter[str], int]:
+        handle = win32file.CreateFile(
+            rf"\\.\{volume}", win32file.GENERIC_READ,
+            win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE,
+            None, win32file.OPEN_EXISTING, 0, None,
+        )
         try:
-            if self.state_file.exists():
-                return read_json_file(self.state_file)
-        except Exception:
-            pass
-        return {"last_usn": 0, "journal_id": 0}
-
-    def _save_state(self, usn: int, journal_id: int):
-        try:
-            write_json_file(self.state_file, {"last_usn": usn, "journal_id": journal_id})
-        except Exception:
-            pass
+            info = win32file.DeviceIoControl(handle, FSCTL_QUERY_USN_JOURNAL, None, 80)
+            if len(info) < 32:
+                raise ValueError("Short USN journal metadata")
+            journal_id, _, end_usn, lowest_valid_usn = struct.unpack_from("<Qqqq", info)
+            gap = prior is None or prior["journal_id"] != journal_id or not lowest_valid_usn <= prior["next_usn"] <= end_usn
+            cursor = end_usn if gap else prior["next_usn"]
+            counts: Counter[str] = Counter()
+            records = 0
+            for _ in range(MAX_READS_PER_VOLUME):
+                if cursor >= end_usn:
+                    break
+                request = struct.pack("<qIIQQQ", cursor, 0xFFFFFFFF, 0, 0, 0, journal_id)
+                data = win32file.DeviceIoControl(handle, FSCTL_READ_USN_JOURNAL, request, 65536)
+                if len(data) < 8:
+                    raise ValueError("Short USN read")
+                next_usn = struct.unpack_from("<q", data)[0]
+                if next_usn <= cursor:
+                    raise ValueError("USN read made no progress")
+                records += _parse_records(data, counts)
+                cursor = next_usn
+            if cursor < end_usn:
+                raise ValueError("USN backlog exceeded bounded read")
+            return {"journal_id": journal_id, "next_usn": cursor,
+                    "last_collected_unix": int(datetime.now(timezone.utc).timestamp())}, gap, counts, records
+        finally:
+            win32file.CloseHandle(handle)
 
     def collect(self, context: Mapping[str, Any] | None = None) -> CollectorResult:
         if platform.system() != "Windows" or not _HAS_WIN32:
-            return self.unsupported("USN monitor requires Windows and pywin32.")
-
-        handle = None
-        try:
-            # Open the volume handle (C: drive)
-            volume_path = r"\\.\C:"
-            handle = win32file.CreateFile(
-                volume_path,
-                win32file.GENERIC_READ,
-                win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE,
-                None,
-                win32file.OPEN_EXISTING,
-                0,
-                None
-            )
-
-            # 1. Query Journal Info
-            # USN_JOURNAL_DATA structure
-            query_buf = win32file.DeviceIoControl(
-                handle,
-                win32ioctlcon.FSCTL_QUERY_USN_JOURNAL,
-                None,
-                64
-            )
-            journal_id, first_usn, next_usn = struct.unpack("QQQ", query_buf[:24])
-
-            state = self._load_state()
-            # If journal ID changed (e.g. journal re-created), reset bookmark
-            start_usn = state.get("last_usn", 0) if state.get("journal_id") == journal_id else first_usn
-            
-            # Ensure start_usn is within current journal bounds
-            if start_usn < first_usn:
-                start_usn = first_usn
-
-            # 2. Read Records
-            # READ_USN_JOURNAL_DATA_V0
-            read_data = struct.pack("QQIIIIQ", start_usn, 0xFFFFFFFF, 0, 0, 0, 0, journal_id)
-            
-            records = []
+            return self.unsupported("USN monitor requires Windows and pywin32")
+        prior: dict[str, dict[str, int]] = {}
+        if self.state_file and self.state_file.exists():
             try:
-                # We only read a small buffer per cycle to keep it fast
-                record_buf = win32file.DeviceIoControl(
-                    handle,
-                    win32ioctlcon.FSCTL_READ_USN_JOURNAL,
-                    read_data,
-                    16384 # 16KB buffer
-                )
-                
-                # Parse records
-                offset = 8 # Skip the first 8 bytes (next USN to read)
-                while offset + USN_RECORD_V2_MIN_SIZE <= len(record_buf):
-                    record_len = struct.unpack("I", record_buf[offset:offset+4])[0]
-                    if record_len == 0: break
-                    
-                    # Extract Reason, Timestamp, and FileName
-                    reason = struct.unpack("I", record_buf[offset+40:offset+44])[0]
-                    # We won't resolve full paths here (requires MFT lookup) to stay fast
-                    # but we can capture the filename and event reasons
-                    name_len = struct.unpack("H", record_buf[offset+56:offset+58])[0]
-                    name_offset = struct.unpack("H", record_buf[offset+58:offset+60])[0]
-                    file_name = record_buf[offset+name_offset : offset+name_offset+name_len].decode("utf-16", errors="ignore")
-                    
-                    records.append({
-                        "file_name": file_name,
-                        "reason_flags": hex(reason),
-                        "usn": start_usn + offset # Approximation
-                    })
-                    
-                    offset += record_len
-                    if len(records) >= 500: break # Safety cap
-            except pywintypes.error as e:
-                # ERROR_HANDLE_EOF (38) is normal if no new records
-                if e.winerror != 38:
-                    raise
+                prior = json.loads(self.state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                log.warning("USN bookmarks unreadable; collector will mark a gap")
+        next_state = prior.copy()
+        daily: Counter[str] = Counter()
+        records = 0
+        volumes: dict[str, dict[str, int | bool]] = {}
+        errors: list[str] = []
+        gap = False
+        try:
+            for volume in _fixed_ntfs_volumes():
+                try:
+                    bookmark, volume_gap, counts, volume_records = self._read_volume(volume, prior.get(volume))
+                    records += volume_records
+                    next_state[volume] = bookmark
+                    volumes[volume] = {**bookmark, "journal_gap_detected": volume_gap,
+                                       "journal_gap_since_unix": prior.get(volume, {}).get("last_collected_unix") if volume_gap else None}
+                    daily.update(counts)
+                    gap |= volume_gap
+                except (OSError, ValueError, pywintypes.error) as exc:
+                    errors.append(f"{volume}: {exc}")
+                    gap = True
+        except (OSError, ValueError, pywintypes.error) as exc:
+            errors.append(str(exc))
+            gap = True
+        if self.state_file:
+            try:
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.state_file.with_suffix(".tmp")
+                temp.write_text(json.dumps(next_state), encoding="utf-8")
+                os.replace(temp, self.state_file)
+            except OSError as exc:
+                errors.append(f"Cannot persist USN bookmarks: {exc}")
+                gap = True
+        else:
+            errors.append("PROGRAMDATA unavailable")
+            gap = True
+        if gap:
+            daily.clear()
+        return self.success({
+            "usn_records_captured": records, "daily_file_deletes_utc": dict(daily), "volumes": volumes,
+            "journal_gap_detected": gap, "errors": errors,
+        }, quality="heuristic" if gap else "exact")
 
-            self._save_state(next_usn, journal_id)
-
-            payload = {
-                "usn_records_captured": len(records),
-                "journal_id": journal_id,
-                "start_usn": start_usn,
-                "next_usn": next_usn,
-                "records": records[:100] # Representative sample
-            }
-            
-            return self.success(payload, quality="heuristic")
-
-        except Exception as exc:
-            if "Access is denied" in str(exc):
-                return self.unsupported("Access denied to volume handle. Admin privileges required.", quality="permission_limited")
-            log.exception("USN Journal collection failed")
-            return self.failed(exc)
-        finally:
-            if handle:
-                win32file.CloseHandle(handle)
 
 def collect() -> dict[str, Any]:
     return USNJournalMonitorCollector().collect().as_dict()
-
-if __name__ == "__main__":
-    import json
-    print(json.dumps(collect(), indent=2))
