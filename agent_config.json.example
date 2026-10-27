@@ -7,5 +7,6 @@
   "heartbeat_interval_secs": 15,
   "collection_interval_secs": 10,
   "telemetry_optimization_enabled": true,
+  "autonomous_containment_enabled": false,
   "spool_db_path": "spool.db"
 }
