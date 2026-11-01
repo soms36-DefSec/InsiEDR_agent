@@ -306,6 +306,11 @@ def collect_raw_usb_telemetry() -> dict[str, Any]:
     current_bytes = _get_removable_bytes_written()
     daily_bytes = _update_exfiltration_state(current_bytes)
 
+    if not connects and current_bytes:
+        now = datetime.now()
+        for drive in current_bytes:
+            connects.append(UsbEvent(2003, now, f"USB\\STORAGE\\{drive.replace(':', '')}", "ACTIVE_SESSION"))
+
     if not IS_WINDOWS and not connects and not _allow_synthetic_data():
         return {
             "connects": [],

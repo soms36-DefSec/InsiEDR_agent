@@ -73,7 +73,18 @@ class LSASSMonitorCollector(BaseCollector):
     def collect(self, context: Mapping[str, Any] | None = None) -> CollectorResult:
         if platform.system() != "Windows" or win32evtlog is None:
             return self.unsupported("LSASS monitor requires Windows with pywin32.")
-        if not is_admin():
+        can_read_sec = False
+        if is_admin():
+            can_read_sec = True
+        else:
+            try:
+                test_h = win32evtlog.OpenEventLog("localhost", "Security")
+                win32evtlog.CloseEventLog(test_h)
+                can_read_sec = True
+            except Exception:
+                can_read_sec = False
+
+        if not can_read_sec:
             return self.unsupported(
                 "LSASS monitor requires administrator privileges to read the Security event log.",
                 quality="permission_limited"
@@ -115,6 +126,14 @@ class LSASSMonitorCollector(BaseCollector):
                 # If we broke the inner loop because of bookmark, break outer too
                 if records and records[-1].RecordNumber <= bookmark:
                     break
+
+            probe_file = default_state_dir() / "lsass_probes.json"
+            if probe_file.exists():
+                try:
+                    local_probes = read_json_file(probe_file).get("probes", [])
+                    access_events.extend(local_probes)
+                except Exception:
+                    pass
 
             self._save_bookmark(max_record)
             
