@@ -1,10 +1,161 @@
-use super::Collector;
+use super::{Collector, CollectorId};
+use crate::core::session::ProcessRegistry;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
-use std::net::Ipv4Addr;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    GetExtendedTcpTable, GetIfTable, MIB_IFROW, MIB_IFTABLE, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
+
+const MAX_TCP_SAMPLE_ROWS: usize = 2000;
+const MAX_FLOW_EVENTS_PER_POLL: usize = 200;
+const MIB_TCP_STATE_LISTEN: u32 = 2;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+#[derive(Debug, Clone)]
+pub struct TcpFlowRow {
+    pub family: &'static str, // "ipv4" | "ipv6"
+    pub local_addr: String,
+    pub remote_addr: String,
+    pub pid: u32,
+    pub state: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    pub family: &'static str,
+    pub local_addr: String,
+    pub remote_addr: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct NetworkFlowTracker {
+    initialized_flows: bool,
+    active_flows: HashSet<FlowKey>,
+    if_baselines: HashMap<(u32, u32), (u32, u32)>, // (dwIndex, dwType) -> (in_octets, out_octets)
+}
+
+#[derive(Debug, Default)]
+pub struct NetworkDiffOutcome {
+    pub connections_opened: u64,
+    pub connections_closed: u64,
+    pub ending_active_connections: usize,
+    pub listening_sockets_count: usize,
+    pub rx_bytes_delta: u64,
+    pub tx_bytes_delta: u64,
+    pub flow_events: Vec<serde_json::Value>,
+}
+
+static GLOBAL_FLOW_TRACKER: OnceLock<Mutex<NetworkFlowTracker>> = OnceLock::new();
+
+fn flow_tracker() -> &'static Mutex<NetworkFlowTracker> {
+    GLOBAL_FLOW_TRACKER.get_or_init(|| Mutex::new(NetworkFlowTracker::default()))
+}
+
+impl NetworkFlowTracker {
+    pub fn update(
+        &mut self,
+        rows: &[TcpFlowRow],
+        if_counters: &[(u32, u32, u32, u32)], // (dwIndex, dwType, dwInOctets, dwOutOctets)
+        now_rfc: &str,
+        proc_reg: Option<&ProcessRegistry>,
+    ) -> NetworkDiffOutcome {
+        let mut current_active = HashSet::new();
+        let mut listening_cnt = 0usize;
+        for row in rows {
+            if row.state == MIB_TCP_STATE_LISTEN {
+                listening_cnt += 1;
+                continue;
+            }
+            current_active.insert(FlowKey {
+                family: row.family,
+                local_addr: row.local_addr.clone(),
+                remote_addr: row.remote_addr.clone(),
+                pid: row.pid,
+            });
+        }
+
+        let mut flow_events = Vec::new();
+        let mut opened = 0u64;
+        let mut closed = 0u64;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let build_flow_ev = |action: &str, k: &FlowKey| {
+            let p_info = proc_reg.and_then(|r| r.resolve_at(k.pid, now_ms));
+            json!({
+                "event_id": Uuid::new_v4().to_string(),
+                "action": action,
+                "family": k.family,
+                "local_addr": k.local_addr,
+                "remote_addr": k.remote_addr,
+                "pid": k.pid,
+                "process_name": p_info.as_ref().map(|p| p.process_name.clone()),
+                "process_guid": p_info.as_ref().map(|p| p.process_guid.clone()),
+                "user_name": p_info.as_ref().and_then(|p| p.user_name.clone()),
+                "session_id": p_info.as_ref().and_then(|p| p.session_id),
+                "observed_at": now_rfc,
+            })
+        };
+
+        if !self.initialized_flows {
+            // Startup snapshot establishes active flow baseline cleanly with zero synthetic opens/closes.
+            self.initialized_flows = true;
+            self.active_flows = current_active.clone();
+        } else {
+            for k in current_active.difference(&self.active_flows) {
+                opened += 1;
+                if flow_events.len() < MAX_FLOW_EVENTS_PER_POLL {
+                    flow_events.push(build_flow_ev("connection_opened", k));
+                }
+            }
+            for k in self.active_flows.difference(&current_active) {
+                closed += 1;
+                if flow_events.len() < MAX_FLOW_EVENTS_PER_POLL {
+                    flow_events.push(build_flow_ev("connection_closed", k));
+                }
+            }
+            self.active_flows = current_active.clone();
+        }
+
+        // Cumulative interface octet delta calculation with baseline & u32 wrap tolerance
+        let mut rx_delta = 0u64;
+        let mut tx_delta = 0u64;
+        for &(idx, if_type, in_octets, out_octets) in if_counters {
+            if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            let key = (idx, if_type);
+            if let Some(&(prev_in, prev_out)) = self.if_baselines.get(&key) {
+                rx_delta = rx_delta.saturating_add(in_octets.wrapping_sub(prev_in) as u64);
+                tx_delta = tx_delta.saturating_add(out_octets.wrapping_sub(prev_out) as u64);
+            }
+            self.if_baselines.insert(key, (in_octets, out_octets));
+        }
+
+        NetworkDiffOutcome {
+            connections_opened: opened,
+            connections_closed: closed,
+            ending_active_connections: current_active.len(),
+            listening_sockets_count: listening_cnt,
+            rx_bytes_delta: rx_delta,
+            tx_bytes_delta: tx_delta,
+            flow_events,
+        }
+    }
+}
+
+pub struct TcpCombinedSnapshot {
+    pub rows: Vec<TcpFlowRow>,
+    pub ipv4_sample_count: usize,
+    pub ipv6_sample_count: usize,
+    pub total_table_rows: usize,
+    pub truncated: bool,
+}
 
 pub struct NetworkCollector;
 
@@ -13,25 +164,134 @@ impl NetworkCollector {
         Self
     }
 
-    fn query_tcp_sockets() -> Vec<serde_json::Value> {
-        let mut connections = Vec::new();
+    pub fn collect_with_providers<F1, F2>(
+        &self,
+        tracker: &Mutex<NetworkFlowTracker>,
+        tcp_provider: F1,
+        if_provider: F2,
+    ) -> CollectorResult
+    where
+        F1: FnOnce() -> Result<TcpCombinedSnapshot, String>,
+        F2: FnOnce() -> Result<Vec<(u32, u32, u32, u32)>, String>,
+    {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let tcp_res = tcp_provider();
+        match tcp_res {
+            Ok(snap) => {
+                let if_res = if_provider();
+                let if_ok = if_res.is_ok();
+                let if_counters = if_res.unwrap_or_default();
+
+                let diff = {
+                    let proc_guard = ProcessRegistry::global().lock().ok();
+                    let proc_ref = proc_guard.as_deref();
+                    if let Ok(mut tr) = tracker.lock() {
+                        tr.update(&snap.rows, &if_counters, &now, proc_ref)
+                    } else {
+                        NetworkDiffOutcome::default()
+                    }
+                };
+
+                let sample_json: Vec<serde_json::Value> = {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let proc_guard = ProcessRegistry::global().lock().ok();
+                    snap.rows
+                        .iter()
+                        .take(MAX_TCP_SAMPLE_ROWS)
+                        .map(|r| {
+                            let pname = proc_guard
+                                .as_deref()
+                                .and_then(|reg| reg.resolve_at(r.pid, now_ms))
+                                .map(|p| p.process_name);
+                            json!({
+                                "family": r.family,
+                                "local_addr": r.local_addr,
+                                "remote_addr": r.remote_addr,
+                                "pid": r.pid,
+                                "process_name": pname,
+                                "state": r.state,
+                            })
+                        })
+                        .collect()
+                };
+
+                let mut feature_quality = BTreeMap::new();
+                feature_quality.insert(
+                    "sampled_ipv4_tcp_count".to_string(),
+                    if snap.truncated { "truncated" } else { "sampled" }.to_string(),
+                );
+                feature_quality.insert("ipv6_connections".to_string(), "sampled".to_string());
+                feature_quality.insert("flow_lifecycle".to_string(), "poll_diff".to_string());
+                feature_quality.insert(
+                    "interface_bytes".to_string(),
+                    if if_ok { "delta" } else { "unavailable" }.to_string(),
+                );
+
+                CollectorResult::success(
+                    self.name(),
+                    now,
+                    json!({
+                        "active_connections_count": snap.rows.len(),
+                        "ending_active_connections": diff.ending_active_connections,
+                        "listening_sockets_count": diff.listening_sockets_count,
+                        "connections_opened": diff.connections_opened,
+                        "connections_closed": diff.connections_closed,
+                        "sampled_ipv4_tcp_count": snap.ipv4_sample_count,
+                        "sampled_ipv6_tcp_count": snap.ipv6_sample_count,
+                        "total_table_rows": snap.total_table_rows,
+                        "rx_bytes_delta": if if_ok { Some(diff.rx_bytes_delta) } else { None },
+                        "tx_bytes_delta": if if_ok { Some(diff.tx_bytes_delta) } else { None },
+                        "bytes_delta_total": if if_ok { Some(diff.rx_bytes_delta.saturating_add(diff.tx_bytes_delta)) } else { None },
+                        "truncated": snap.truncated,
+                        "measurement_scope": "sampled_ipv4_ipv6_flow_diff_and_if_deltas",
+                        "ipv6_covered": true,
+                        "flow_lifecycle_covered": "poll_diff",
+                        "interface_bytes_covered": if_ok,
+                        "flow_events": diff.flow_events,
+                        "connections_sample": sample_json,
+                    }),
+                    QualityFlags {
+                        exact: !snap.truncated && if_ok,
+                        partial: true, // sub-interval ephemeral sockets closed between polls require Kernel-Network ETW
+                        elevated: true,
+                        heuristic: false,
+                    },
+                )
+                .with_feature_quality(feature_quality)
+            }
+            Err(err) => {
+                let mut res = CollectorResult::failed(
+                    self.name(),
+                    now,
+                    "Win32IpHelperError",
+                    err,
+                    QualityFlags {
+                        exact: false,
+                        partial: true,
+                        elevated: false,
+                        heuristic: false,
+                    },
+                );
+                res.feature_quality
+                    .insert("sampled_ipv4_tcp_count".to_string(), "unavailable".to_string());
+                res.feature_quality
+                    .insert("interface_bytes".to_string(), "unavailable".to_string());
+                res
+            }
+        }
+    }
+
+    fn query_tcp_family(
+        af: u32,
+        out: &mut Vec<TcpFlowRow>,
+    ) -> Result<(usize, usize, bool), String> {
         unsafe {
             let mut size: u32 = 0;
-            // First call to determine buffer size
-            let _ = GetExtendedTcpTable(
-                None,
-                &mut size,
-                true,
-                2, // AF_INET
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-
+            let probe = GetExtendedTcpTable(None, &mut size, true, af, TCP_TABLE_OWNER_PID_ALL, 0);
             if size == 0 {
-                return connections;
+                return Err(format!("GetExtendedTcpTable(af={af}) size probe failed ({probe})"));
             }
 
-            // Retry loop to handle concurrent socket creations between size calculation and query
             let mut buffer = vec![0u8; (size as usize) + 4096];
             let mut ret = 1;
             for _ in 0..4 {
@@ -39,7 +299,7 @@ impl NetworkCollector {
                     Some(buffer.as_mut_ptr() as *mut _),
                     &mut size,
                     true,
-                    2, // AF_INET
+                    af,
                     TCP_TABLE_OWNER_PID_ALL,
                     0,
                 );
@@ -48,56 +308,108 @@ impl NetworkCollector {
                 }
                 buffer.resize((size as usize) + 4096, 0);
             }
+            if ret != 0 {
+                return Err(format!("GetExtendedTcpTable(af={af}) failed with Win32 code {ret}"));
+            }
 
-            if ret == 0 {
+            if af == 2 {
                 let table = &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let num_entries = table.dwNumEntries as usize;
-                let rows_ptr = table.table.as_ptr();
-
-                for i in 0..num_entries.min(2000) {
-                    let row = &*rows_ptr.add(i);
-                    let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
-                    let remote_ip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr));
-                    let local_port = u16::from_be(row.dwLocalPort as u16);
-                    let remote_port = u16::from_be(row.dwRemotePort as u16);
-                    let pid = row.dwOwningPid;
-
-                    connections.push(json!({
-                        "local_addr": format!("{}:{}", local_ip, local_port),
-                        "remote_addr": format!("{}:{}", remote_ip, remote_port),
-                        "pid": pid,
-                        "state": row.dwState
-                    }));
+                let total = table.dwNumEntries as usize;
+                let cap = total.min(MAX_TCP_SAMPLE_ROWS);
+                let ptr = table.table.as_ptr();
+                for i in 0..cap {
+                    let row = &*ptr.add(i);
+                    let lip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
+                    let rip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr));
+                    let lp = u16::from_be(row.dwLocalPort as u16);
+                    let rp = u16::from_be(row.dwRemotePort as u16);
+                    out.push(TcpFlowRow {
+                        family: "ipv4",
+                        local_addr: format!("{lip}:{lp}"),
+                        remote_addr: format!("{rip}:{rp}"),
+                        pid: row.dwOwningPid,
+                        state: row.dwState,
+                    });
                 }
+                Ok((cap, total, total > MAX_TCP_SAMPLE_ROWS))
+            } else {
+                let table = &*(buffer.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let total = table.dwNumEntries as usize;
+                let cap = total.min(MAX_TCP_SAMPLE_ROWS);
+                let ptr = table.table.as_ptr();
+                for i in 0..cap {
+                    let row = &*ptr.add(i);
+                    let lip = Ipv6Addr::from(row.ucLocalAddr);
+                    let rip = Ipv6Addr::from(row.ucRemoteAddr);
+                    let lp = u16::from_be(row.dwLocalPort as u16);
+                    let rp = u16::from_be(row.dwRemotePort as u16);
+                    out.push(TcpFlowRow {
+                        family: "ipv6",
+                        local_addr: format!("[{lip}]:{lp}"),
+                        remote_addr: format!("[{rip}]:{rp}"),
+                        pid: row.dwOwningPid,
+                        state: row.dwState,
+                    });
+                }
+                Ok((cap, total, total > MAX_TCP_SAMPLE_ROWS))
             }
         }
-        connections
+    }
+
+    fn query_all_tcp_sockets() -> Result<TcpCombinedSnapshot, String> {
+        let mut rows = Vec::new();
+        let (v4_cnt, v4_tot, v4_trunc) = Self::query_tcp_family(2, &mut rows)?;
+        let (v6_cnt, v6_tot, v6_trunc) = Self::query_tcp_family(23, &mut rows).unwrap_or((0, 0, false));
+        Ok(TcpCombinedSnapshot {
+            rows,
+            ipv4_sample_count: v4_cnt,
+            ipv6_sample_count: v6_cnt,
+            total_table_rows: v4_tot.saturating_add(v6_tot),
+            truncated: v4_trunc || v6_trunc,
+        })
+    }
+
+    fn query_interface_counters() -> Result<Vec<(u32, u32, u32, u32)>, String> {
+        unsafe {
+            let mut size: u32 = 0;
+            let _ = GetIfTable(None, &mut size, false);
+            if size == 0 {
+                return Err("GetIfTable size probe returned 0".to_string());
+            }
+            let mut buf = vec![0u8; (size as usize) + 2048];
+            let ret = GetIfTable(Some(buf.as_mut_ptr() as *mut MIB_IFTABLE), &mut size, false);
+            if ret != 0 {
+                return Err(format!("GetIfTable failed with Win32 code {ret}"));
+            }
+            let table = &*(buf.as_ptr() as *const MIB_IFTABLE);
+            let n = (table.dwNumEntries as usize).min(256);
+            let ptr: *const MIB_IFROW = table.table.as_ptr();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let row = &*ptr.add(i);
+                out.push((row.dwIndex, row.dwType, row.dwInOctets, row.dwOutOctets));
+            }
+            Ok(out)
+        }
+    }
+}
+
+impl Default for NetworkCollector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Collector for NetworkCollector {
-    fn name(&self) -> &'static str {
-        "network"
+    fn id(&self) -> CollectorId {
+        CollectorId::Network
     }
 
     fn collect(&self) -> CollectorResult {
-        let connections = Self::query_tcp_sockets();
-        let count = connections.len();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
-        CollectorResult::success(
-            self.name(),
-            now,
-            json!({
-                "active_connections_count": count,
-                "connections_sample": connections
-            }),
-            QualityFlags {
-                exact: true,
-                partial: false,
-                elevated: true,
-                heuristic: false,
-            },
+        self.collect_with_providers(
+            flow_tracker(),
+            Self::query_all_tcp_sockets,
+            Self::query_interface_counters,
         )
     }
 }
@@ -107,11 +419,141 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_network_collector_runs() {
+    fn test_network_collector_success_and_denied_os_calls() {
         let collector = NetworkCollector::new();
-        let res = collector.collect();
-        assert_eq!(res.name, "network");
-        assert!(res.success);
-        assert!(res.metrics.get("active_connections_count").is_some());
+        let tracker = Mutex::new(NetworkFlowTracker::default());
+
+        // 1. Successful OS call path (IPv4 + IPv6 + truncation + interface delta)
+        let r1 = collector.collect_with_providers(
+            &tracker,
+            || {
+                Ok(TcpCombinedSnapshot {
+                    rows: vec![
+                        TcpFlowRow {
+                            family: "ipv4",
+                            local_addr: "10.0.0.5:51234".into(),
+                            remote_addr: "52.114.77.33:443".into(),
+                            pid: 4200,
+                            state: 5,
+                        },
+                        TcpFlowRow {
+                            family: "ipv6",
+                            local_addr: "[2001:db8::5]:51900".into(),
+                            remote_addr: "[2606:4700::6810:1]:443".into(),
+                            pid: 7777,
+                            state: 5,
+                        },
+                    ],
+                    ipv4_sample_count: 1,
+                    ipv6_sample_count: 1,
+                    total_table_rows: 2050,
+                    truncated: true,
+                })
+            },
+            || Ok(vec![(1, 6, 10_000, 2_000)]),
+        );
+        assert_eq!(r1.name, "network");
+        assert!(r1.success);
+        assert_eq!(r1.metrics["sampled_ipv4_tcp_count"], 1);
+        assert_eq!(r1.metrics["sampled_ipv6_tcp_count"], 1);
+        assert_eq!(r1.metrics["truncated"], true);
+        assert_eq!(r1.feature_quality["sampled_ipv4_tcp_count"], "truncated");
+        assert_eq!(r1.feature_quality["interface_bytes"], "delta");
+        assert_eq!(r1.metrics["ipv6_covered"], true);
+        assert_eq!(
+            r1.metrics["measurement_scope"],
+            "sampled_ipv4_ipv6_flow_diff_and_if_deltas"
+        );
+
+        // 2. Denied GetIfTable preserves null byte deltas & unavailable quality flag
+        let r_if_denied = collector.collect_with_providers(
+            &tracker,
+            || {
+                Ok(TcpCombinedSnapshot {
+                    rows: vec![],
+                    ipv4_sample_count: 0,
+                    ipv6_sample_count: 0,
+                    total_table_rows: 0,
+                    truncated: false,
+                })
+            },
+            || Err("GetIfTable failed with Win32 code 5".to_string()),
+        );
+        assert!(r_if_denied.success);
+        assert!(r_if_denied.metrics["rx_bytes_delta"].is_null());
+        assert!(r_if_denied.metrics["tx_bytes_delta"].is_null());
+        assert_eq!(r_if_denied.metrics["interface_bytes_covered"], false);
+        assert_eq!(r_if_denied.feature_quality["interface_bytes"], "unavailable");
+
+        // 3. Denied GetExtendedTcpTable returns explicit failed result (never synthetic zeros)
+        let r_tcp_denied = collector.collect_with_providers(
+            &tracker,
+            || Err("GetExtendedTcpTable(af=2) failed with Win32 code 5".to_string()),
+            || Ok(vec![]),
+        );
+        assert!(!r_tcp_denied.success);
+        assert_eq!(r_tcp_denied.status, "failed");
+        assert_eq!(
+            r_tcp_denied.error.as_ref().map(|e| e.error_type.as_str()),
+            Some("Win32IpHelperError")
+        );
+        assert_eq!(
+            r_tcp_denied.feature_quality.get("sampled_ipv4_tcp_count").map(String::as_str),
+            Some("unavailable")
+        );
+    }
+
+    #[test]
+    fn flow_tracker_tracks_ipv4_ipv6_opens_closes_and_interface_deltas() {
+        let mut tracker = NetworkFlowTracker::default();
+        let f1 = TcpFlowRow {
+            family: "ipv4",
+            local_addr: "10.0.0.5:51234".into(),
+            remote_addr: "52.114.77.33:443".into(),
+            pid: 4200,
+            state: 5,
+        };
+        let listen = TcpFlowRow {
+            family: "ipv6",
+            local_addr: "[::]:8080".into(),
+            remote_addr: "[::]:0".into(),
+            pid: 4200,
+            state: MIB_TCP_STATE_LISTEN,
+        };
+
+        // Baseline poll establishes active connections & cumulative octets with 0 synthetic opens/deltas
+        let d1 = tracker.update(
+            &[f1.clone(), listen.clone()],
+            &[(1, 6, 10_000, 2_000), (2, IF_TYPE_SOFTWARE_LOOPBACK, 999_999, 999_999)],
+            "2026-11-26T10:00:00Z",
+            None,
+        );
+        assert_eq!(d1.connections_opened, 0);
+        assert_eq!(d1.connections_closed, 0);
+        assert_eq!(d1.ending_active_connections, 1);
+        assert_eq!(d1.listening_sockets_count, 1);
+        assert_eq!(d1.rx_bytes_delta, 0);
+        assert_eq!(d1.tx_bytes_delta, 0);
+
+        // Next poll: f1 closes, new IPv6 connection opens, interface bytes advance
+        let f2 = TcpFlowRow {
+            family: "ipv6",
+            local_addr: "[2001:db8::5]:51900".into(),
+            remote_addr: "[2606:4700::6810:1]:443".into(),
+            pid: 7777,
+            state: 5,
+        };
+        let d2 = tracker.update(
+            &[f2, listen],
+            &[(1, 6, 15_000, 8_500), (2, IF_TYPE_SOFTWARE_LOOPBACK, 1_500_000, 1_500_000)],
+            "2026-11-26T10:01:00Z",
+            None,
+        );
+        assert_eq!(d2.connections_opened, 1);
+        assert_eq!(d2.connections_closed, 1);
+        assert_eq!(d2.ending_active_connections, 1);
+        assert_eq!(d2.rx_bytes_delta, 5_000);
+        assert_eq!(d2.tx_bytes_delta, 6_500);
+        assert_eq!(d2.flow_events.len(), 2);
     }
 }

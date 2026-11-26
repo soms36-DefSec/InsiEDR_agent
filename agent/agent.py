@@ -137,31 +137,64 @@ def show_msg(title, text, style=0):
     except Exception:
         pass
 
-def write_configs(target_dir):
+def write_configs(
+    target_dir: str,
+    *,
+    server_url: str | None = None,
+    server_public_key: str | None = None,
+    aes_key: str | None = None,
+    enrollment_token: str | None = None,
+    allow_insecure_http: bool = False,
+) -> str:
     os.makedirs(target_dir, exist_ok=True)
     os.makedirs(os.path.join(target_dir, "logs"), exist_ok=True)
     os.makedirs(os.path.join(target_dir, "agent_queue"), exist_ok=True)
-    
+
+    resolved_url = (server_url or os.getenv("INSIEDR_AGENT_SERVER") or "").strip()
+    if not resolved_url:
+        raise ConfigError(
+            "INSIEDR_AGENT_SERVER is required to provision the endpoint configuration (no hardcoded server URL is permitted)"
+        )
+
+    resolved_pub = (server_public_key or os.getenv("INSIEDR_SERVER_PUBLIC_KEY") or "").strip()
+    resolved_aes = (aes_key or os.getenv("INSIEDR_AES_KEY") or "").strip()
+    resolved_enroll = (enrollment_token or os.getenv("INSIEDR_ENROLLMENT_TOKEN") or "").strip()
+    if not resolved_pub and not resolved_aes:
+        raise ConfigError(
+            "Provisioning requires INSIEDR_SERVER_PUBLIC_KEY (HPKE) or an operator-issued INSIEDR_AES_KEY"
+        )
+
     hostname = socket.gethostname()
-    agent_id = f"SASTRA-{hostname}"
-    server_url = "http://172.16.22.198/api/logs"
-    aes_key = "e548bcb6e1e7da40ccac2adeba65f34554458de520e9a0780f3a5f04f01a72d7"
-    
-    env_content = f"""INSIEDR_AGENT_SERVER={server_url}
-INSIEDR_ALLOW_INSECURE_HTTP=true
-INSIEDR_REQUIRE_HTTPS=false
-INSIEDR_DISABLE_TLS_VERIFY=true
-INSIEDR_AES_KEY={aes_key}
+    agent_id = os.getenv("INSIEDR_AGENT_ID") or f"AGENT-{hostname}"
+    require_https = "false" if allow_insecure_http else "true"
+    allow_http_val = "true" if allow_insecure_http else "false"
+    crypto_lines = []
+    if resolved_pub:
+        crypto_lines.append(f"INSIEDR_SERVER_PUBLIC_KEY={resolved_pub}")
+        crypto_lines.append("INSIEDR_CRYPTO_SCHEME=hpke")
+    if resolved_aes:
+        crypto_lines.append(f"INSIEDR_AES_KEY={resolved_aes}")
+        if not resolved_pub:
+            crypto_lines.append("INSIEDR_CRYPTO_SCHEME=aes-256-gcm")
+    if resolved_enroll:
+        crypto_lines.append(f"INSIEDR_ENROLLMENT_TOKEN={resolved_enroll}")
+    crypto_block = "\n".join(crypto_lines)
+
+    env_content = f"""INSIEDR_AGENT_SERVER={resolved_url}
+INSIEDR_ALLOW_INSECURE_HTTP={allow_http_val}
+INSIEDR_REQUIRE_HTTPS={require_https}
+INSIEDR_DISABLE_TLS_VERIFY=false
+{crypto_block}
 INSIEDR_AGENT_MODE=production
 INSIEDR_AGENT_ID={agent_id}
-INSIEDR_ENABLED_COLLECTORS=logon,file,device,http,process,keystroke-collector
-INSIEDR_COLLECTION_INTERVAL_SECONDS=3
+INSIEDR_ENABLED_COLLECTORS=logon,file,device,http,process
+INSIEDR_COLLECTION_INTERVAL_SECONDS=60
 INSIEDR_MAX_QUEUE_ITEMS=1000
 INSIEDR_MAX_QUEUE_BYTES=104857600
 INSIEDR_MAX_QUEUE_AGE_DAYS=30
 INSIEDR_REPLAY_WINDOW_HOURS=720
 INSIEDR_ASSUME_UTC_TIMESTAMPS=true
-INSIEDR_STORE_PLAINTEXT_PAYLOADS=true
+INSIEDR_STORE_PLAINTEXT_PAYLOADS=false
 INSIEDR_LOG_LEVEL=INFO
 INSIEDR_QUEUE_DIR={os.path.join(target_dir, "agent_queue")}
 """
@@ -169,23 +202,31 @@ INSIEDR_QUEUE_DIR={os.path.join(target_dir, "agent_queue")}
     if not os.path.exists(env_path):
         with open(env_path, "w", encoding="ascii") as f:
             f.write(env_content)
-            
+
+    ini_crypto_lines = []
+    if resolved_pub:
+        ini_crypto_lines.append(f"server_public_key = {resolved_pub}")
+        ini_crypto_lines.append("crypto_scheme = hpke")
+    if resolved_aes:
+        ini_crypto_lines.append(f"aes_key = {resolved_aes}")
+    ini_crypto_block = "\n".join(ini_crypto_lines)
+
     ini_content = f"""[agent]
-server_url = {server_url}
-aes_key = {aes_key}
+server_url = {resolved_url}
+{ini_crypto_block}
 agent_id = {agent_id}
 mode = production
-allow_insecure_http = true
-require_https = false
-collection_interval_seconds = 10
-enabled_collectors = logon,file,device,http,process,keystroke-collector
+allow_insecure_http = {allow_http_val}
+require_https = {require_https}
+collection_interval_seconds = 60
+enabled_collectors = logon,file,device,http,process
 allow_synthetic_collector_data = false
 max_queue_items = 1000
 max_queue_bytes = 104857600
 max_queue_age_days = 30
 replay_window_hours = 720
 assume_utc_timestamps = true
-store_plaintext_payloads = true
+store_plaintext_payloads = false
 """
     ini_path = os.path.join(target_dir, "insiedr_agent.ini")
     if not os.path.exists(ini_path):
@@ -196,6 +237,7 @@ store_plaintext_payloads = true
 
 
 def main() -> int:
+    args = parse_args()
     # --- USER MODE CONFIGURATION ---
     # Store config and queue in local appdata instead of requiring SYSTEM/Admin
     if platform.system() == "Windows":
@@ -210,7 +252,12 @@ def main() -> int:
 
         appdata_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "InsiEDR")
 
-        env_path = write_configs(appdata_dir)
+        env_path = os.path.join(appdata_dir, ".env")
+        if not os.path.exists(env_path):
+            try:
+                env_path = write_configs(appdata_dir)
+            except ConfigError:
+                env_path = None
         
         if env_path and os.path.exists(env_path):
             try:
@@ -219,7 +266,6 @@ def main() -> int:
             except ImportError:
                 pass
     
-    args = parse_args()
     try:
         config = AgentConfig.from_env()
     except ConfigError as exc:

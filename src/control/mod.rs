@@ -3,6 +3,7 @@ pub mod terminate;
 pub mod lock;
 pub mod rollback;
 
+use crate::collectors::Collector;
 use crate::protocol::heartbeat::RemoteTask;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -225,6 +226,16 @@ pub fn reset_replay_cache() {
 }
 
 pub fn execute_remote_task(task: &RemoteTask, server_target: &str, secret_key: Option<&[u8]>) -> (i32, String) {
+    execute_remote_task_with_context(task, server_target, secret_key, None, None)
+}
+
+pub fn execute_remote_task_with_context(
+    task: &RemoteTask,
+    server_target: &str,
+    secret_key: Option<&[u8]>,
+    active_config: Option<&crate::core::config::AgentConfig>,
+    spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+) -> (i32, String) {
     // 1. Mandatory Cryptographic Signature Verification
     // A command MUST be signed and verified before it is considered eligible for execution or recorded in the ledger.
     let key = match secret_key {
@@ -292,6 +303,144 @@ pub fn execute_remote_task(task: &RemoteTask, server_target: &str, secret_key: O
                 }
             } else {
                 (2, "Missing 'path' parameter in rollback_directory command".to_string())
+            }
+        }
+        "export_diagnostics" => {
+            let cfg_opt = active_config
+                .cloned()
+                .ok_or_else(|| "missing active config".to_string())
+                .or_else(|_| crate::core::config::AgentConfig::load());
+            match cfg_opt {
+                Ok(cfg) => {
+                    let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(&cfg, spooler);
+                    match serde_json::to_string(&bundle) {
+                        Ok(s) => (0, s),
+                        Err(e) => (1, format!("Diagnostics serialization error: {e}")),
+                    }
+                }
+                Err(e) => (1, format!("Config load failed during diagnostics export: {e}")),
+            }
+        }
+        "apply_signed_policy" => {
+            let matrix_val = task.params.get("policy_matrix").cloned();
+            match matrix_val.and_then(|v| serde_json::from_value::<crate::engine::policy_matrix::PolicyMatrix>(v).ok()) {
+                Some(matrix) => {
+                    let ver = matrix.policy_version.clone();
+                    let persist_path = active_config
+                        .map(|c| c.policy_matrix_path.clone())
+                        .or_else(|| crate::core::config::AgentConfig::load().ok().map(|c| c.policy_matrix_path));
+                    let persisted = if let Some(ref path) = persist_path {
+                        matrix.save_to_path(std::path::Path::new(path)).is_ok()
+                    } else {
+                        false
+                    };
+                    crate::engine::policy_matrix::set_active_policy_matrix(matrix);
+                    if persisted {
+                        (0, format!("Applied and persisted verified PolicyMatrix version '{ver}'"))
+                    } else {
+                        (0, format!("Applied verified PolicyMatrix version '{ver}'"))
+                    }
+                }
+                None => (2, "Missing or invalid 'policy_matrix' parameter".to_string()),
+            }
+        }
+        "retrieve_case_evidence" => {
+            let case_id = task.params.get("case_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let operator_id = task.params.get("operator_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let expires_at_str = task.params.get("expires_at").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let ev_type = task.params.get("evidence_type").and_then(|v| v.as_str()).unwrap_or("diagnostics");
+            if case_id.is_empty() || operator_id.is_empty() || expires_at_str.is_empty() {
+                (6, "Case evidence retrieval rejected: missing case_id, operator_id, or expires_at".to_string())
+            } else {
+                match chrono::DateTime::parse_from_rfc3339(expires_at_str) {
+                    Ok(exp) if exp.with_timezone(&chrono::Utc) <= chrono::Utc::now() => {
+                        (6, format!("Case '{case_id}' evidence grant expired at {expires_at_str}"))
+                    }
+                    Err(e) => (2, format!("Invalid RFC3339 expires_at '{expires_at_str}': {e}")),
+                    Ok(_) => match ev_type {
+                        "diagnostics" => {
+                            let active_cfg = active_config
+                                .cloned()
+                                .or_else(|| crate::core::config::AgentConfig::load().ok())
+                                .unwrap_or_else(crate::core::config::AgentConfig::test_default);
+                            let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(&active_cfg, spooler);
+                            let receipt = serde_json::json!({
+                                "case_id": case_id,
+                                "operator_id": operator_id,
+                                "evidence_type": "diagnostics",
+                                "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                "bundle": bundle,
+                            });
+                            (0, receipt.to_string())
+                        }
+                        "file_metadata_hash" => {
+                            if let Some(target_path) = task.params.get("target_path").and_then(|v| v.as_str()) {
+                                let p = std::path::Path::new(target_path);
+                                if !p.exists() || !p.is_file() {
+                                    (1, format!("Target file does not exist or is not regular file: {target_path}"))
+                                } else {
+                                    let hashed = crate::collectors::data_movement::sha256_file_bounded(p);
+                                    let receipt = serde_json::json!({
+                                        "case_id": case_id,
+                                        "operator_id": operator_id,
+                                        "evidence_type": "file_metadata_hash",
+                                        "target_path": target_path,
+                                        "size_bytes": hashed.as_ref().map(|(s, _)| *s),
+                                        "sha256": hashed.as_ref().map(|(_, h)| h.clone()),
+                                        "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                    });
+                                    (0, receipt.to_string())
+                                }
+                            } else {
+                                (2, "Missing 'target_path' for file_metadata_hash retrieval".to_string())
+                            }
+                        }
+                        "process_tree" => {
+                            let proc_list = crate::collectors::process_watcher::ProcessWatcherCollector::new().collect();
+                            let raw_procs = proc_list
+                                .metrics
+                                .get("processes")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let truncated = raw_procs.len() > 200;
+                            let summary: Vec<serde_json::Value> = raw_procs
+                                .into_iter()
+                                .take(200)
+                                .map(|p| {
+                                    let cmd = p
+                                        .get("command_line")
+                                        .or_else(|| p.get("cmd"))
+                                        .and_then(|v| v.as_str())
+                                        .map(crate::collectors::process_watcher::redact_command_line);
+                                    serde_json::json!({
+                                        "pid": p.get("pid"),
+                                        "ppid": p.get("ppid"),
+                                        "process_guid": p.get("process_guid"),
+                                        "name": p.get("name"),
+                                        "image_path": p.get("image_path"),
+                                        "user_name": p.get("user_name"),
+                                        "session_id": p.get("session_id"),
+                                        "session_type": p.get("session_type"),
+                                        "signature_status": p.get("signature_status"),
+                                        "command_line": cmd,
+                                    })
+                                })
+                                .collect();
+                            let receipt = serde_json::json!({
+                                "case_id": case_id,
+                                "operator_id": operator_id,
+                                "evidence_type": "process_tree",
+                                "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                "process_count": proc_list.metrics.get("process_count"),
+                                "truncated": truncated,
+                                "processes": summary,
+                            });
+                            (0, receipt.to_string())
+                        }
+                        other => (2, format!("Unsupported case evidence_type '{other}'")),
+                    }
+                }
             }
         }
         other => (3, format!("Unknown or unsupported remote command: '{other}'")),

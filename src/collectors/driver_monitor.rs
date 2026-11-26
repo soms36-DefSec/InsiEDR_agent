@@ -1,8 +1,17 @@
 use super::Collector;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
 use windows::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
+
+static PREV_DRIVERS: OnceLock<Mutex<Option<HashSet<String>>>> = OnceLock::new();
+
+fn prev_drivers() -> &'static Mutex<Option<HashSet<String>>> {
+    PREV_DRIVERS.get_or_init(|| Mutex::new(None))
+}
 
 pub struct DriverMonitorCollector;
 
@@ -12,9 +21,15 @@ impl DriverMonitorCollector {
     }
 }
 
+impl Default for DriverMonitorCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Collector for DriverMonitorCollector {
-    fn name(&self) -> &'static str {
-        "driver-monitor"
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::DriverMonitor
     }
 
     fn collect(&self) -> CollectorResult {
@@ -45,6 +60,37 @@ impl Collector for DriverMonitorCollector {
             }
         }
 
+        let curr_set: HashSet<String> = drivers.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut events = Vec::new();
+        let (mut loaded_cnt, mut unloaded_cnt) = (0usize, 0usize);
+        if let Ok(mut guard) = prev_drivers().lock() {
+            if let Some(ref prev) = *guard {
+                for d in curr_set.difference(prev) {
+                    loaded_cnt += 1;
+                    if events.len() < 100 {
+                        events.push(json!({
+                            "event_id": Uuid::new_v4().to_string(),
+                            "action": "driver_loaded",
+                            "driver_name": d,
+                            "observed_at": now,
+                        }));
+                    }
+                }
+                for d in prev.difference(&curr_set) {
+                    unloaded_cnt += 1;
+                    if events.len() < 100 {
+                        events.push(json!({
+                            "event_id": Uuid::new_v4().to_string(),
+                            "action": "driver_unloaded",
+                            "driver_name": d,
+                            "observed_at": now,
+                        }));
+                    }
+                }
+            }
+            *guard = Some(curr_set);
+        }
+
         let total = drivers.len();
         CollectorResult::success(
             self.name(),
@@ -52,7 +98,10 @@ impl Collector for DriverMonitorCollector {
             json!({
                 "driver_count": total,
                 "running_drivers": total,
-                "drivers_sample": drivers.iter().take(50).collect::<Vec<_>>()
+                "drivers_loaded": loaded_cnt,
+                "drivers_unloaded": unloaded_cnt,
+                "events": events,
+                "drivers_sample": drivers.iter().take(50).collect::<Vec<_>>(),
             }),
             QualityFlags {
                 exact: true,
@@ -74,5 +123,6 @@ mod tests {
         let res = collector.collect();
         assert_eq!(res.name, "driver-monitor");
         assert!(res.success);
+        assert!(res.metrics.get("drivers_loaded").is_some());
     }
 }

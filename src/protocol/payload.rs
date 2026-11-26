@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub const TELEMETRY_SCHEMA: &str = "insiedr.agent.telemetry.v1";
 
@@ -45,6 +46,8 @@ pub struct CollectorResult {
     pub metrics: Value,
     #[serde(default)]
     pub quality: QualityFlags,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_quality: BTreeMap<String, String>,
 }
 
 fn default_success_status() -> String {
@@ -72,6 +75,11 @@ impl CollectorResult {
         prune(&mut self.metrics);
     }
 
+    pub fn with_feature_quality(mut self, feature_quality: BTreeMap<String, String>) -> Self {
+        self.feature_quality = feature_quality;
+        self
+    }
+
     pub fn success(
         name: impl Into<String>,
         collected_at: impl Into<String>,
@@ -87,6 +95,30 @@ impl CollectorResult {
             error: None,
             metrics,
             quality,
+            feature_quality: BTreeMap::new(),
+        }
+    }
+
+    pub fn unsupported(
+        name: impl Into<String>,
+        collected_at: impl Into<String>,
+        metrics: Value,
+        reason: impl Into<String>,
+        quality: QualityFlags,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            collected_at: collected_at.into(),
+            hostname: String::new(),
+            status: "unsupported".to_string(),
+            success: false,
+            error: Some(CollectorError {
+                error_type: "UnsupportedSource".to_string(),
+                message: reason.into(),
+            }),
+            metrics,
+            quality,
+            feature_quality: BTreeMap::new(),
         }
     }
 
@@ -109,6 +141,7 @@ impl CollectorResult {
             }),
             metrics: serde_json::json!({}),
             quality,
+            feature_quality: BTreeMap::new(),
         }
     }
 
@@ -131,6 +164,7 @@ impl CollectorResult {
             }),
             metrics: serde_json::json!({}),
             quality,
+            feature_quality: BTreeMap::new(),
         }
     }
 }
@@ -250,5 +284,215 @@ impl TelemetryPayload {
     /// Serializes payload to canonical JSON bytes matching server
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchPriority {
+    Critical,
+    Normal,
+    Background,
+}
+
+impl BatchPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BatchPriority::Critical => "critical",
+            BatchPriority::Normal => "normal",
+            BatchPriority::Background => "background",
+        }
+    }
+
+    pub fn spool_level(&self) -> i32 {
+        match self {
+            BatchPriority::Critical => 2,
+            BatchPriority::Normal => 1,
+            BatchPriority::Background => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub event_id: String,
+    pub sequence: u64,
+    pub event_time: String,
+    pub event_type: String,
+    pub event_action: String,
+    pub priority: BatchPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityFlags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_quality: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CollectorError>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryBatch {
+    pub schema_version: u8,
+    pub batch_id: String,
+    pub endpoint_id: String,
+    pub agent_epoch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub sequence_start: u64,
+    pub sequence_end: u64,
+    pub event_count: usize,
+    pub priority: BatchPriority,
+    pub events: Vec<TelemetryEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<crate::protocol::heartbeat::PiggybackedHeartbeat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_results: Option<Vec<crate::protocol::heartbeat::TaskResultPayload>>,
+}
+
+impl TelemetryBatch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_collectors(
+        batch_id: String,
+        endpoint_id: String,
+        agent_epoch: String,
+        hostname: String,
+        username: String,
+        priority: BatchPriority,
+        start_seq: u64,
+        collectors: &[CollectorResult],
+    ) -> Self {
+        let mut events = Vec::with_capacity(collectors.len());
+        for (seq, col) in (start_seq..).zip(collectors.iter()) {
+            let ev_priority = if col.status.eq_ignore_ascii_case("critical") {
+                BatchPriority::Critical
+            } else {
+                priority
+            };
+            let action = if col.status == "unsupported" {
+                "unsupported".to_string()
+            } else if col.success {
+                "collected".to_string()
+            } else {
+                "failed".to_string()
+            };
+            let proc_name = col
+                .metrics
+                .get("process_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            events.push(TelemetryEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                sequence: seq,
+                event_time: col.collected_at.clone(),
+                event_type: col.name.clone(),
+                event_action: action,
+                priority: ev_priority,
+                status: Some(col.status.clone()),
+                user_name: Some(username.clone()),
+                process_name: proc_name,
+                quality: Some(col.quality.clone()),
+                feature_quality: (!col.feature_quality.is_empty())
+                    .then(|| col.feature_quality.clone()),
+                error: col.error.clone(),
+                payload: col.metrics.clone(),
+            });
+        }
+        let seq_end = if events.is_empty() { start_seq } else { start_seq + events.len() as u64 - 1 };
+        Self {
+            schema_version: 1,
+            batch_id,
+            endpoint_id,
+            agent_epoch,
+            hostname: Some(hostname),
+            username: Some(username),
+            sequence_start: start_seq,
+            sequence_end: seq_end,
+            event_count: events.len(),
+            priority,
+            events,
+            heartbeat: None,
+            task_results: None,
+        }
+    }
+}
+
+/// Classify a collector bundle into Critical (immediate response / alert collectors)
+/// vs Normal routine telemetry, returning any priority items separated cleanly.
+pub fn split_priority_collectors(
+    collectors: Vec<CollectorResult>,
+) -> (Vec<CollectorResult>, Vec<CollectorResult>) {
+    let mut critical = Vec::new();
+    let mut normal = Vec::new();
+    for item in collectors {
+        let is_critical = item.status.eq_ignore_ascii_case("critical")
+            || item.metrics.get("ioa_triggered").and_then(|v| v.as_bool()).unwrap_or(false)
+            || item.metrics.get("honeytoken_hit").and_then(|v| v.as_bool()).unwrap_or(false)
+            || item.metrics.get("high_risk").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_critical {
+            critical.push(item);
+        } else {
+            normal.push(item);
+        }
+    }
+    (critical, normal)
+}
+
+pub fn compress_zstd(raw: &[u8], level: i32) -> Result<Vec<u8>, std::io::Error> {
+    zstd::stream::encode_all(std::io::Cursor::new(raw), level)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_batch_construction_and_zstd_roundtrip() {
+        let mut critical = CollectorResult::success(
+            "process",
+            "2026-11-24T04:30:00.000Z",
+            serde_json::json!({"ioa_triggered": true, "process_name": "powershell.exe"}),
+            QualityFlags::default(),
+        );
+        critical.status = "critical".to_string();
+        let normal = CollectorResult::success(
+            "file",
+            "2026-11-24T04:30:01.000Z",
+            serde_json::json!({"path": "C:\\Temp\\a.txt"}),
+            QualityFlags::default(),
+        );
+
+        let (crit, norm) = split_priority_collectors(vec![critical, normal]);
+        assert_eq!(crit.len(), 1);
+        assert_eq!(norm.len(), 1);
+
+        let batch = TelemetryBatch::from_collectors(
+            uuid::Uuid::new_v4().to_string(),
+            "ep-01".to_string(),
+            "epoch-01".to_string(),
+            "WIN-01".to_string(),
+            "alice".to_string(),
+            BatchPriority::Critical,
+            100,
+            &crit,
+        );
+        assert_eq!(batch.schema_version, 1);
+        assert_eq!(batch.sequence_start, 100);
+        assert_eq!(batch.sequence_end, 100);
+        assert_eq!(batch.event_count, 1);
+        assert_eq!(batch.events[0].priority, BatchPriority::Critical);
+        assert_eq!(batch.events[0].process_name.as_deref(), Some("powershell.exe"));
+
+        let json_bytes = serde_json::to_vec(&batch).unwrap();
+        let compressed = compress_zstd(&json_bytes, 3).unwrap();
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(&compressed)).unwrap();
+        assert_eq!(decoded, json_bytes);
     }
 }

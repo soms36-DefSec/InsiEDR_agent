@@ -247,8 +247,7 @@ unsafe extern "system" fn prov_scan(_this: *mut c_void, stream: *mut IAmsiStream
 
     // Deobfuscate common script evasions: PowerShell backticks, CMD carets, and string concatenation
     let deobfuscated_text = content_text
-        .replace('`', "")
-        .replace('^', "")
+        .replace(['`', '^'], "")
         .replace("'+'", "")
         .replace("\"+\"", "");
 
@@ -357,6 +356,10 @@ fn notify_service_ipc(event_type: &str, reason: &str, content_len: usize) {
 
 static mut DLL_HMODULE: windows::Win32::Foundation::HMODULE = windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
 
+/// COM DLL entry point called by Windows when `insiedr_amsi.dll` is loaded or unloaded.
+///
+/// # Safety
+/// Must be called by the Windows loader with a valid `HMODULE` and standard `DllMain` reason codes.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     hinst: windows::Win32::Foundation::HMODULE,
@@ -369,6 +372,10 @@ pub unsafe extern "system" fn DllMain(
     BOOL(1)
 }
 
+/// COM class factory accessor invoked by `CoGetClassObject`.
+///
+/// # Safety
+/// `rclsid`, `riid`, and `ppv` must point to readable/writable COM memory locations.
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -396,6 +403,10 @@ pub unsafe extern "system" fn DllGetClassObject(
     res
 }
 
+/// Reports whether the COM server can be unloaded from memory.
+///
+/// # Safety
+/// Reads global active instance atomic counter initialized during DLL load.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     if ACTIVE_INSTANCES.load(Ordering::SeqCst) == 0 {
@@ -405,6 +416,10 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     }
 }
 
+/// Registers the AMSI provider CLSID and AMSI provider registry entries under `HKLM`.
+///
+/// # Safety
+/// Requires process loader initialization (`DLL_HMODULE` valid) and registry write privileges.
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     let clsid_str = "{4D8B41D8-927A-45C6-A6F7-4A47E53B0B2E}\0";
@@ -510,6 +525,10 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     S_OK
 }
 
+/// Removes the AMSI provider CLSID and AMSI provider registry entries under `HKLM`.
+///
+/// # Safety
+/// Modifies global `HKLM` COM and AMSI registration trees; caller must hold administrative access.
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     let clsid_str = "{4D8B41D8-927A-45C6-A6F7-4A47E53B0B2E}\0";

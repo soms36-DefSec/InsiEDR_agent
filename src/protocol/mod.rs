@@ -9,3 +9,7 @@ pub const HEADER_AGENT_ID: &str = "X-AGENT-ID";
 pub const HEADER_PAYLOAD_ID: &str = "X-PAYLOAD-ID";
 pub const HEADER_KEY_ID: &str = "X-KEY-ID";
 pub const HEADER_ENCAPPED_KEY: &str = "X-ENCAPPED-KEY";
+pub const HEADER_PAYLOAD_COMPRESSION: &str = "X-PAYLOAD-COMPRESSION";
+pub const HEADER_CONTENT_ENCODING: &str = "Content-Encoding";
+pub const HEADER_AUTHORIZATION: &str = "Authorization";
+pub const HEADER_ENROLLMENT_TOKEN: &str = "X-Enrollment-Token";

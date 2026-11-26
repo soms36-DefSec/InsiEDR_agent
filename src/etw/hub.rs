@@ -1,10 +1,15 @@
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::core::session::ProcessRegistry;
 use crate::etw::session::EtwSession;
-use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwImageLoad, EtwProcessStart, EtwProcessStop};
+use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwProcessStart, EtwProcessStop};
+
+pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
 
 #[derive(Default)]
 pub struct EtwBuffers {
@@ -12,12 +17,55 @@ pub struct EtwBuffers {
     pub process_stops: Vec<EtwProcessStop>,
     pub image_loads: Vec<EtwImageLoad>,
     pub dns_queries: Vec<EtwDnsQuery>,
+    pub file_ios: Vec<EtwFileIo>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EtwHealthSnapshot {
+    pub etw_active: bool,
+    pub hub_lagged_events: u64,
+    pub ioa_lagged_events: u64,
+    pub dropped_process_starts: u64,
+    pub dropped_process_stops: u64,
+    pub dropped_image_loads: u64,
+    pub dropped_dns_queries: u64,
+    pub dropped_file_ios: u64,
+    pub total_dropped_events: u64,
+    pub last_event_at: Option<String>,
+    pub coverage_gap: bool,
+    pub last_gap_reason: Option<String>,
+}
+
 pub struct EtwCollectorHub {
     buffers: Arc<Mutex<EtwBuffers>>,
     active: Arc<AtomicBool>,
+    hub_lagged_events: Arc<AtomicU64>,
+    ioa_lagged_events: Arc<AtomicU64>,
+    dropped_process_starts: Arc<AtomicU64>,
+    dropped_process_stops: Arc<AtomicU64>,
+    dropped_image_loads: Arc<AtomicU64>,
+    dropped_dns_queries: Arc<AtomicU64>,
+    dropped_file_ios: Arc<AtomicU64>,
+    last_event_unix_ms: Arc<AtomicI64>,
+    last_gap_reason: Arc<Mutex<Option<String>>>,
+}
+
+impl Clone for EtwCollectorHub {
+    fn clone(&self) -> Self {
+        Self {
+            buffers: self.buffers.clone(),
+            active: self.active.clone(),
+            hub_lagged_events: self.hub_lagged_events.clone(),
+            ioa_lagged_events: self.ioa_lagged_events.clone(),
+            dropped_process_starts: self.dropped_process_starts.clone(),
+            dropped_process_stops: self.dropped_process_stops.clone(),
+            dropped_image_loads: self.dropped_image_loads.clone(),
+            dropped_dns_queries: self.dropped_dns_queries.clone(),
+            dropped_file_ios: self.dropped_file_ios.clone(),
+            last_event_unix_ms: self.last_event_unix_ms.clone(),
+            last_gap_reason: self.last_gap_reason.clone(),
+        }
+    }
 }
 
 static GLOBAL_HUB: std::sync::OnceLock<EtwCollectorHub> = std::sync::OnceLock::new();
@@ -27,6 +75,15 @@ impl EtwCollectorHub {
         Self {
             buffers: Arc::new(Mutex::new(EtwBuffers::default())),
             active: Arc::new(AtomicBool::new(false)),
+            hub_lagged_events: Arc::new(AtomicU64::new(0)),
+            ioa_lagged_events: Arc::new(AtomicU64::new(0)),
+            dropped_process_starts: Arc::new(AtomicU64::new(0)),
+            dropped_process_stops: Arc::new(AtomicU64::new(0)),
+            dropped_image_loads: Arc::new(AtomicU64::new(0)),
+            dropped_dns_queries: Arc::new(AtomicU64::new(0)),
+            dropped_file_ios: Arc::new(AtomicU64::new(0)),
+            last_event_unix_ms: Arc::new(AtomicI64::new(0)),
+            last_gap_reason: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -38,54 +95,200 @@ impl EtwCollectorHub {
         self.active.load(Ordering::SeqCst)
     }
 
+    fn set_gap_reason(&self, reason: String) {
+        if let Ok(mut guard) = self.last_gap_reason.lock() {
+            *guard = Some(reason);
+        }
+    }
+
+    pub fn push_event(&self, event: EtwEvent) {
+        self.last_event_unix_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        match &event {
+            EtwEvent::ProcessStart(ps) => {
+                if let Ok(mut reg) = ProcessRegistry::global().lock() {
+                    reg.ingest_etw_start(ps);
+                }
+            }
+            EtwEvent::ProcessStop(ps) => {
+                if let Ok(mut reg) = ProcessRegistry::global().lock() {
+                    reg.record_stop(ps.pid, ps.timestamp.timestamp_millis());
+                }
+            }
+            _ => {}
+        }
+        if let Ok(mut buf) = self.buffers.lock() {
+            match event {
+                EtwEvent::ProcessStart(ps) => {
+                    if buf.process_starts.len() < MAX_ETW_BUFFER_LEN {
+                        buf.process_starts.push(ps);
+                    } else {
+                        self.dropped_process_starts.fetch_add(1, Ordering::Relaxed);
+                        self.set_gap_reason("process_starts buffer capacity exceeded".to_string());
+                    }
+                }
+                EtwEvent::ProcessStop(ps) => {
+                    if buf.process_stops.len() < MAX_ETW_BUFFER_LEN {
+                        buf.process_stops.push(ps);
+                    } else {
+                        self.dropped_process_stops.fetch_add(1, Ordering::Relaxed);
+                        self.set_gap_reason("process_stops buffer capacity exceeded".to_string());
+                    }
+                }
+                EtwEvent::ImageLoad(il) => {
+                    if buf.image_loads.len() < MAX_ETW_BUFFER_LEN {
+                        buf.image_loads.push(il);
+                    } else {
+                        self.dropped_image_loads.fetch_add(1, Ordering::Relaxed);
+                        self.set_gap_reason("image_loads buffer capacity exceeded".to_string());
+                    }
+                }
+                EtwEvent::DnsQuery(dq) => {
+                    if buf.dns_queries.len() < MAX_ETW_BUFFER_LEN {
+                        buf.dns_queries.push(dq);
+                    } else {
+                        self.dropped_dns_queries.fetch_add(1, Ordering::Relaxed);
+                        self.set_gap_reason("dns_queries buffer capacity exceeded".to_string());
+                    }
+                }
+                EtwEvent::FileIo(fio) => {
+                    if buf.file_ios.len() < MAX_ETW_BUFFER_LEN {
+                        buf.file_ios.push(fio);
+                    } else {
+                        self.dropped_file_ios.fetch_add(1, Ordering::Relaxed);
+                        self.set_gap_reason("file_ios buffer capacity exceeded".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles a broadcast receive result without terminating on `RecvError::Lagged`.
+    /// Returns `true` to keep consuming and `false` only when the channel is closed.
+    pub fn process_recv_outcome(
+        &self,
+        outcome: Result<EtwEvent, broadcast::error::RecvError>,
+    ) -> bool {
+        match outcome {
+            Ok(event) => {
+                self.push_event(event);
+                true
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                self.hub_lagged_events.fetch_add(missed, Ordering::Relaxed);
+                self.set_gap_reason(format!("ETW Hub consumer lagged by {missed} events"));
+                warn!("ETW Hub consumer lagged by {} events", missed);
+                true
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                self.set_gap_reason("ETW Hub broadcast channel closed".to_string());
+                debug!("ETW Hub broadcast channel closed");
+                false
+            }
+        }
+    }
+
+    pub fn record_ioa_lag(&self, missed: u64) {
+        self.ioa_lagged_events.fetch_add(missed, Ordering::Relaxed);
+        self.set_gap_reason(format!("IOA ETW receiver lagged by {missed} events"));
+    }
+
+    pub fn record_ioa_closed(&self) {
+        self.set_gap_reason("IOA ETW broadcast channel closed".to_string());
+    }
+
+    fn format_last_event_at(&self) -> Option<String> {
+        let ms = self.last_event_unix_ms.load(Ordering::Relaxed);
+        if ms <= 0 {
+            None
+        } else {
+            DateTime::<Utc>::from_timestamp_millis(ms)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+    }
+
+    pub fn peek_health_snapshot(&self) -> EtwHealthSnapshot {
+        let hub_lag = self.hub_lagged_events.load(Ordering::Relaxed);
+        let ioa_lag = self.ioa_lagged_events.load(Ordering::Relaxed);
+        let dp_start = self.dropped_process_starts.load(Ordering::Relaxed);
+        let dp_stop = self.dropped_process_stops.load(Ordering::Relaxed);
+        let dp_img = self.dropped_image_loads.load(Ordering::Relaxed);
+        let dp_dns = self.dropped_dns_queries.load(Ordering::Relaxed);
+        let dp_file = self.dropped_file_ios.load(Ordering::Relaxed);
+        let total_dropped = hub_lag
+            .saturating_add(ioa_lag)
+            .saturating_add(dp_start)
+            .saturating_add(dp_stop)
+            .saturating_add(dp_img)
+            .saturating_add(dp_dns)
+            .saturating_add(dp_file);
+        let last_gap_reason = self.last_gap_reason.lock().ok().and_then(|g| g.clone());
+        EtwHealthSnapshot {
+            etw_active: self.is_active(),
+            hub_lagged_events: hub_lag,
+            ioa_lagged_events: ioa_lag,
+            dropped_process_starts: dp_start,
+            dropped_process_stops: dp_stop,
+            dropped_image_loads: dp_img,
+            dropped_dns_queries: dp_dns,
+            dropped_file_ios: dp_file,
+            total_dropped_events: total_dropped,
+            last_event_at: self.format_last_event_at(),
+            coverage_gap: total_dropped > 0,
+            last_gap_reason,
+        }
+    }
+
+    pub fn drain_health_snapshot(&self) -> EtwHealthSnapshot {
+        let hub_lag = self.hub_lagged_events.swap(0, Ordering::Relaxed);
+        let ioa_lag = self.ioa_lagged_events.swap(0, Ordering::Relaxed);
+        let dp_start = self.dropped_process_starts.swap(0, Ordering::Relaxed);
+        let dp_stop = self.dropped_process_stops.swap(0, Ordering::Relaxed);
+        let dp_img = self.dropped_image_loads.swap(0, Ordering::Relaxed);
+        let dp_dns = self.dropped_dns_queries.swap(0, Ordering::Relaxed);
+        let dp_file = self.dropped_file_ios.swap(0, Ordering::Relaxed);
+        let total_dropped = hub_lag
+            .saturating_add(ioa_lag)
+            .saturating_add(dp_start)
+            .saturating_add(dp_stop)
+            .saturating_add(dp_img)
+            .saturating_add(dp_dns)
+            .saturating_add(dp_file);
+        let last_gap_reason = if total_dropped > 0 {
+            self.last_gap_reason.lock().ok().and_then(|mut g| g.take())
+        } else {
+            None
+        };
+        EtwHealthSnapshot {
+            etw_active: self.is_active(),
+            hub_lagged_events: hub_lag,
+            ioa_lagged_events: ioa_lag,
+            dropped_process_starts: dp_start,
+            dropped_process_stops: dp_stop,
+            dropped_image_loads: dp_img,
+            dropped_dns_queries: dp_dns,
+            dropped_file_ios: dp_file,
+            total_dropped_events: total_dropped,
+            last_event_at: self.format_last_event_at(),
+            coverage_gap: total_dropped > 0,
+            last_gap_reason,
+        }
+    }
+
     pub fn start_consumer(&self, mut rx: broadcast::Receiver<EtwEvent>) {
         self.active.store(true, Ordering::SeqCst);
-        let buffers_clone = self.buffers.clone();
-        let active_clone = self.active.clone();
+        let hub_clone = self.clone();
 
         std::thread::Builder::new()
             .name("insiedr-etw-hub".to_string())
             .spawn(move || {
                 debug!("ETW Hub consumer thread active");
-                while active_clone.load(Ordering::SeqCst) {
-                    match rx.blocking_recv() {
-                        Ok(event) => {
-                            if let Ok(mut buf) = buffers_clone.lock() {
-                                match event {
-                                    EtwEvent::ProcessStart(ps) => {
-                                        // Bound buffer size to 20,000 to prevent runaway memory while accommodating bursts
-                                        if buf.process_starts.len() < 20_000 {
-                                            buf.process_starts.push(ps);
-                                        }
-                                    }
-                                    EtwEvent::ProcessStop(ps) => {
-                                        if buf.process_stops.len() < 20_000 {
-                                            buf.process_stops.push(ps);
-                                        }
-                                    }
-                                    EtwEvent::ImageLoad(il) => {
-                                        if buf.image_loads.len() < 20_000 {
-                                            buf.image_loads.push(il);
-                                        }
-                                    }
-                                    EtwEvent::DnsQuery(dq) => {
-                                        if buf.dns_queries.len() < 20_000 {
-                                            buf.dns_queries.push(dq);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            warn!("ETW Hub consumer lagged by {} events", missed);
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            debug!("ETW Hub broadcast channel closed");
-                            break;
-                        }
+                while hub_clone.active.load(Ordering::SeqCst) {
+                    if !hub_clone.process_recv_outcome(rx.blocking_recv()) {
+                        break;
                     }
                 }
-                active_clone.store(false, Ordering::SeqCst);
+                hub_clone.active.store(false, Ordering::SeqCst);
             })
             .expect("Failed to spawn ETW Hub thread");
     }
@@ -108,6 +311,14 @@ impl EtwCollectorHub {
             Vec::new()
         }
     }
+
+    pub fn drain_file_events(&self) -> Vec<EtwFileIo> {
+        if let Ok(mut buf) = self.buffers.lock() {
+            std::mem::take(&mut buf.file_ios)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub fn initialize_etw() -> Option<EtwSession> {
@@ -122,5 +333,46 @@ pub fn initialize_etw() -> Option<EtwSession> {
             warn!("ETW kernel streaming not started ({}); operating in user-mode snapshot fallback", err);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_process_start(pid: u32) -> EtwEvent {
+        EtwEvent::ProcessStart(EtwProcessStart {
+            pid,
+            parent_pid: 1,
+            image_name: "cmd.exe".to_string(),
+            command_line: "cmd.exe /c whoami".to_string(),
+            user_sid: None,
+            timestamp: Utc::now(),
+        })
+    }
+
+    #[test]
+    fn hub_records_lag_and_buffer_drops_without_stopping() {
+        let hub = EtwCollectorHub::new();
+        assert!(hub.process_recv_outcome(Err(broadcast::error::RecvError::Lagged(7))));
+        for pid in 0..(MAX_ETW_BUFFER_LEN as u32 + 3) {
+            assert!(hub.process_recv_outcome(Ok(sample_process_start(pid))));
+        }
+
+        let snap = hub.drain_health_snapshot();
+        assert_eq!(snap.hub_lagged_events, 7);
+        assert_eq!(snap.dropped_process_starts, 3);
+        assert_eq!(snap.total_dropped_events, 10);
+        assert!(snap.coverage_gap);
+        assert!(snap.last_event_at.is_some());
+
+        let (starts, _, _) = hub.drain_process_events();
+        assert_eq!(starts.len(), MAX_ETW_BUFFER_LEN);
+
+        // Draining resets interval drop counters cleanly.
+        let clean = hub.drain_health_snapshot();
+        assert_eq!(clean.total_dropped_events, 0);
+        assert!(!clean.coverage_gap);
+        assert!(!hub.process_recv_outcome(Err(broadcast::error::RecvError::Closed)));
     }
 }

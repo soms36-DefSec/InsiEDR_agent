@@ -1,24 +1,109 @@
 use super::Collector;
+use crate::core::session::{enumerate_active_wts_sessions, ActiveWtsSession};
 use crate::protocol::payload::{CollectorResult, QualityFlags};
+use crate::spool::sqlite_spool::CursorUpdate;
+use chrono::{Datelike, Timelike};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
 use windows::core::PCWSTR;
 use windows::Win32::System::EventLog::{
-    CloseEventLog, OpenEventLogW, ReadEventLogW,
-    EVENTLOGRECORD, EVENTLOG_SEQUENTIAL_READ,
+    CloseEventLog, GetNumberOfEventLogRecords, GetOldestEventLogRecord, OpenEventLogW,
+    ReadEventLogW, EVENTLOGRECORD, EVENTLOG_SEEK_READ, EVENTLOG_SEQUENTIAL_READ,
     READ_EVENT_LOG_READ_FLAGS,
 };
 
-// EVENTLOG_BACKWARDS_READ = 0x04 (not exported by windows 0.58, use raw value)
-const EVENTLOG_BACKWARDS_READ: READ_EVENT_LOG_READ_FLAGS = READ_EVENT_LOG_READ_FLAGS(4u32);
+// Win32 EventLog direction flags (winbase.h)
+const EVENTLOG_FORWARDS_READ: READ_EVENT_LOG_READ_FLAGS = READ_EVENT_LOG_READ_FLAGS(0x0004);
+const EVENTLOG_BACKWARDS_READ: READ_EVENT_LOG_READ_FLAGS = READ_EVENT_LOG_READ_FLAGS(0x0008);
 
-// Windows Security Event IDs
-const EVENT_LOGON_SUCCESS: u32 = 4624;
-const EVENT_LOGON_FAILURE: u32 = 4625;
-const MAX_RECORDS_TO_SCAN: usize = 5_000;  // cap to avoid blocking long
+pub const EVENT_LOGON_SUCCESS: u32 = 4624;
+pub const EVENT_LOGON_FAILURE: u32 = 4625;
+pub const EVENT_LOGOFF_USER: u32 = 4634;
+pub const EVENT_LOGOFF_INITIATED: u32 = 4647;
+pub const EVENT_SESSION_RECONNECT: u32 = 4778;
+pub const EVENT_SESSION_DISCONNECT: u32 = 4779;
+pub const EVENT_OBJECT_HANDLE: u32 = 4656;
+pub const EVENT_OBJECT_ACCESS: u32 = 4663;
+
+const MAX_RECORDS_PER_READ: usize = 5_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityEventRecord {
+    pub record_number: u32,
+    pub time_generated: i64,
+    pub event_id: u32,
+    pub strings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityLogReadResult {
+    pub available: bool,
+    pub error: Option<String>,
+    pub gap_detected: bool,
+    pub gap_reason: Option<String>,
+    pub events: Vec<SecurityEventRecord>,
+    pub new_cursor: Option<u32>,
+}
+
+static MEM_SEC_CURSORS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn mem_sec_cursors() -> &'static Mutex<HashMap<String, u32>> {
+    MEM_SEC_CURSORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_sec_cursor(
+    partition_key: &str,
+    spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+) -> Option<u32> {
+    if let Ok(g) = mem_sec_cursors().lock() {
+        if let Some(&v) = g.get(partition_key) {
+            return Some(v);
+        }
+    }
+    let spool = spooler?;
+    if let Ok(Some(cur)) = spool.load_cursor("security-log", partition_key) {
+        if let Ok(v) = cur.cursor_value.parse::<u32>() {
+            if let Ok(mut g) = mem_sec_cursors().lock() {
+                g.insert(partition_key.to_string(), v);
+            }
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn save_sec_cursor(
+    partition_key: &str,
+    record_number: u32,
+    spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+) {
+    if let Ok(mut g) = mem_sec_cursors().lock() {
+        g.insert(partition_key.to_string(), record_number);
+    }
+    if let Some(spool) = spooler {
+        let val = record_number.to_string();
+        let cur = CursorUpdate {
+            source_id: "security-log",
+            partition_key,
+            generation: "default",
+            cursor_value: &val,
+            last_event_time: None,
+        };
+        let _ = spool.commit_observation_with_cursor(None, &cur, None);
+    }
+}
 
 /// Safely extracts all null-terminated UTF-16LE strings from an EVENTLOGRECORD
 /// without raw pointer casts, respecting rec.NumStrings and slice bounds.
-pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVENTLOGRECORD, max_bytes: usize) -> Vec<String> {
+pub(crate) fn extract_event_strings(
+    buffer: &[u8],
+    rec_offset: usize,
+    rec: &EVENTLOGRECORD,
+    max_bytes: usize,
+) -> Vec<String> {
     let num_strings = rec.NumStrings as usize;
     if num_strings == 0 {
         return Vec::new();
@@ -40,7 +125,9 @@ pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVEN
         }
         let code_unit = u16::from_le_bytes([chunk[0], chunk[1]]);
         if code_unit == 0 {
-            let s = String::from_utf16_lossy(&current_chars).trim().to_lowercase();
+            let s = String::from_utf16_lossy(&current_chars)
+                .trim()
+                .to_lowercase();
             strings.push(s);
             current_chars.clear();
         } else {
@@ -48,196 +135,544 @@ pub(crate) fn extract_event_strings(buffer: &[u8], rec_offset: usize, rec: &EVEN
         }
     }
     if !current_chars.is_empty() && strings.len() < num_strings {
-        strings.push(String::from_utf16_lossy(&current_chars).trim().to_lowercase());
+        strings.push(
+            String::from_utf16_lossy(&current_chars)
+                .trim()
+                .to_lowercase(),
+        );
     }
     strings
+}
+
+/// Shared incremental bookmarked reader for the Windows `Security` Event Log.
+/// Uses `EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ` after initial lookback, detects log clears/wraps,
+/// and returns honest availability errors when read access is denied.
+/// Evaluates Security EventLog record range `(oldest, total_records)` against an optional
+/// saved cursor, returning `(start_record, gap_detected, gap_reason, log_reset)`.
+pub(crate) fn evaluate_security_log_range(
+    saved_cursor: Option<u32>,
+    oldest: u32,
+    total_records: u32,
+    initial_lookback_records: u32,
+) -> (u32, bool, Option<String>, bool) {
+    let newest = oldest.saturating_add(total_records).saturating_sub(1);
+    match saved_cursor {
+        Some(prev) => {
+            if total_records == 0 {
+                (
+                    oldest,
+                    true,
+                    Some(format!("security_eventlog_cleared_empty:cursor_{prev}")),
+                    true,
+                )
+            } else if prev > newest {
+                (
+                    oldest,
+                    true,
+                    Some(format!(
+                        "security_eventlog_cleared_or_reset:cursor_{prev}_above_newest_{newest}"
+                    )),
+                    true,
+                )
+            } else if prev.saturating_add(1) < oldest {
+                (
+                    oldest,
+                    true,
+                    Some(format!(
+                        "security_eventlog_cleared_or_wrapped:cursor_{prev}_below_oldest_{oldest}"
+                    )),
+                    false,
+                )
+            } else {
+                (prev.saturating_add(1), false, None, false)
+            }
+        }
+        None => {
+            let lookback_start = newest
+                .saturating_add(1)
+                .saturating_sub(initial_lookback_records);
+            (lookback_start.max(oldest), false, None, false)
+        }
+    }
+}
+
+pub fn read_security_events_incremental(
+    partition_key: &str,
+    target_event_ids: &[u32],
+    initial_lookback_records: u32,
+    min_unix_cutoff: Option<i64>,
+) -> SecurityLogReadResult {
+    read_security_events_incremental_with_spool(
+        partition_key,
+        target_event_ids,
+        initial_lookback_records,
+        min_unix_cutoff,
+        None,
+    )
+}
+
+pub fn read_security_events_incremental_with_spool(
+    partition_key: &str,
+    target_event_ids: &[u32],
+    initial_lookback_records: u32,
+    min_unix_cutoff: Option<i64>,
+    spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+) -> SecurityLogReadResult {
+    let log_name: Vec<u16> = "Security\0".encode_utf16().collect();
+    unsafe {
+        let h_log = match OpenEventLogW(PCWSTR::null(), PCWSTR::from_raw(log_name.as_ptr())) {
+            Ok(h) => h,
+            Err(e) => {
+                return SecurityLogReadResult {
+                    available: false,
+                    error: Some(format!("OpenEventLogW(Security) denied/failed: {e}")),
+                    gap_detected: false,
+                    gap_reason: None,
+                    events: Vec::new(),
+                    new_cursor: None,
+                };
+            }
+        };
+
+        let mut oldest = 0u32;
+        let mut total_records = 0u32;
+        let _ = GetOldestEventLogRecord(h_log, &mut oldest);
+        let _ = GetNumberOfEventLogRecords(h_log, &mut total_records);
+        let newest = oldest.saturating_add(total_records).saturating_sub(1);
+
+        let saved_cursor = load_sec_cursor(partition_key, spooler);
+        let (start_record, gap_detected, gap_reason, log_reset) =
+            evaluate_security_log_range(saved_cursor, oldest, total_records, initial_lookback_records);
+
+        if total_records == 0 || (!log_reset && saved_cursor.is_some() && start_record > newest) {
+            let _ = CloseEventLog(h_log);
+            let next_cur = if log_reset {
+                save_sec_cursor(partition_key, 0, spooler);
+                Some(0)
+            } else {
+                saved_cursor
+            };
+            return SecurityLogReadResult {
+                available: true,
+                error: None,
+                gap_detected,
+                gap_reason,
+                events: Vec::new(),
+                new_cursor: next_cur,
+            };
+        }
+
+        let mut buffer = vec![0u8; 0x10000];
+        let mut bytes_read: u32 = 0;
+        let mut min_bytes_needed: u32 = 0;
+        let mut events = Vec::new();
+        let mut max_record_seen = if log_reset { 0 } else { saved_cursor.unwrap_or(0) };
+        let mut scanned = 0usize;
+        let mut use_seek = true;
+        let seek_target = start_record;
+
+        while scanned < MAX_RECORDS_PER_READ {
+            let flags = if use_seek {
+                READ_EVENT_LOG_READ_FLAGS(EVENTLOG_SEEK_READ.0 | EVENTLOG_FORWARDS_READ.0)
+            } else {
+                READ_EVENT_LOG_READ_FLAGS(EVENTLOG_SEQUENTIAL_READ.0 | EVENTLOG_FORWARDS_READ.0)
+            };
+            let ok = ReadEventLogW(
+                h_log,
+                flags,
+                if use_seek { seek_target } else { 0 },
+                buffer.as_mut_ptr() as *mut _,
+                buffer.len() as u32,
+                &mut bytes_read,
+                &mut min_bytes_needed,
+            );
+
+            if ok.is_err() {
+                if min_bytes_needed > 0 && min_bytes_needed as usize > buffer.len() {
+                    buffer.resize(min_bytes_needed as usize + 512, 0);
+                    continue;
+                }
+                // Seek can fail cleanly on wrapped/cleared log or already-at-EOF: fallback once
+                if use_seek {
+                    use_seek = false;
+                    // Do a bounded backwards fallback only if never initialized
+                    if saved_cursor.is_none() {
+                        let back_ok = ReadEventLogW(
+                            h_log,
+                            READ_EVENT_LOG_READ_FLAGS(
+                                EVENTLOG_SEQUENTIAL_READ.0 | EVENTLOG_BACKWARDS_READ.0,
+                            ),
+                            0,
+                            buffer.as_mut_ptr() as *mut _,
+                            buffer.len() as u32,
+                            &mut bytes_read,
+                            &mut min_bytes_needed,
+                        );
+                        if back_ok.is_err() || bytes_read == 0 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                use_seek = false;
+            }
+
+            if bytes_read == 0 {
+                break;
+            }
+
+            let mut offset = 0usize;
+            while offset + std::mem::size_of::<EVENTLOGRECORD>() <= bytes_read as usize {
+                let rec = &*(buffer.as_ptr().add(offset) as *const EVENTLOGRECORD);
+                let rec_len = rec.Length as usize;
+                if rec_len == 0 {
+                    break;
+                }
+
+                max_record_seen = max_record_seen.max(rec.RecordNumber);
+                let ev_id = rec.EventID & 0xFFFF;
+                let ev_time = i64::from(rec.TimeGenerated);
+                if min_unix_cutoff.is_none_or(|c| ev_time >= c)
+                    && (target_event_ids.is_empty() || target_event_ids.contains(&ev_id))
+                {
+                    let strings = extract_event_strings(&buffer, offset, rec, bytes_read as usize);
+                    events.push(SecurityEventRecord {
+                        record_number: rec.RecordNumber,
+                        time_generated: ev_time,
+                        event_id: ev_id,
+                        strings,
+                    });
+                }
+
+                offset += rec_len;
+                scanned += 1;
+                if scanned >= MAX_RECORDS_PER_READ {
+                    break;
+                }
+            }
+        }
+
+        let _ = CloseEventLog(h_log);
+        if log_reset || max_record_seen > saved_cursor.unwrap_or(0) {
+            save_sec_cursor(partition_key, max_record_seen, spooler);
+        }
+
+        SecurityLogReadResult {
+            available: true,
+            error: None,
+            gap_detected,
+            gap_reason,
+            events,
+            new_cursor: if max_record_seen > 0 {
+                Some(max_record_seen)
+            } else {
+                saved_cursor
+            },
+        }
+    }
+}
+
+pub fn logon_type_label(code: &str) -> &'static str {
+    match code.trim() {
+        "2" => "interactive",
+        "3" => "network",
+        "4" => "batch",
+        "5" => "service",
+        "7" => "unlock",
+        "8" => "network_cleartext",
+        "9" => "new_credentials",
+        "10" => "rdp_remote_interactive",
+        "11" => "cached_interactive",
+        _ => "other",
+    }
+}
+
+#[derive(Debug, Default)]
+struct WtsSessionTracker {
+    initialized: bool,
+    active_sessions: HashMap<u32, ActiveWtsSession>,
+}
+
+static WTS_SESSION_TRACKER: OnceLock<Mutex<WtsSessionTracker>> = OnceLock::new();
+
+fn wts_tracker() -> &'static Mutex<WtsSessionTracker> {
+    WTS_SESSION_TRACKER.get_or_init(|| Mutex::new(WtsSessionTracker::default()))
+}
+
+impl WtsSessionTracker {
+    fn diff(&mut self, current: &[ActiveWtsSession]) -> (u64, u64) {
+        let curr_map: HashMap<u32, ActiveWtsSession> =
+            current.iter().map(|s| (s.session_id, s.clone())).collect();
+        if !self.initialized {
+            self.initialized = true;
+            self.active_sessions = curr_map;
+            return (0, 0);
+        }
+        let mut starts = 0u64;
+        let mut ends = 0u64;
+        for (sid, s) in &curr_map {
+            if let Some(prev) = self.active_sessions.get(sid) {
+                if !prev.username.eq_ignore_ascii_case(&s.username) {
+                    starts += 1;
+                    ends += 1;
+                }
+            } else {
+                starts += 1;
+            }
+        }
+        for sid in self.active_sessions.keys() {
+            if !curr_map.contains_key(sid) {
+                ends += 1;
+            }
+        }
+        self.active_sessions = curr_map;
+        (starts, ends)
+    }
 }
 
 pub struct LogonCollector;
 
 impl LogonCollector {
-    pub fn new() -> Self { Self }
-
-    fn read_logon_events() -> LogonStats {
-        let mut stats = LogonStats::default();
-        let now = chrono::Utc::now();
-        let cutoff = now - chrono::Duration::hours(24);
-
-        let log_name: Vec<u16> = "Security\0".encode_utf16().collect();
-
-        unsafe {
-            let h_log = match OpenEventLogW(PCWSTR::null(), PCWSTR::from_raw(log_name.as_ptr())) {
-                Ok(h) => h,
-                Err(_) => return stats, // No access (non-elevated) — return zeros
-            };
-
-            let mut buffer = vec![0u8; 0x10000]; // 64 KB read buffer
-            let mut bytes_read: u32 = 0;
-            let mut min_bytes_needed: u32 = 0;
-            let mut records_scanned: usize = 0;
-
-            loop {
-                if records_scanned >= MAX_RECORDS_TO_SCAN {
-                    break;
-                }
-
-                let ok = ReadEventLogW(
-                    h_log,
-                    READ_EVENT_LOG_READ_FLAGS(EVENTLOG_SEQUENTIAL_READ.0 | EVENTLOG_BACKWARDS_READ.0),
-                    0,
-                    buffer.as_mut_ptr() as *mut _,
-                    buffer.len() as u32,
-                    &mut bytes_read,
-                    &mut min_bytes_needed,
-                );
-
-                if ok.is_err() {
-                    // ERROR_INSUFFICIENT_BUFFER → resize and retry
-                    if min_bytes_needed > 0 && min_bytes_needed as usize > buffer.len() {
-                        buffer.resize(min_bytes_needed as usize + 512, 0);
-                        continue;
-                    }
-                    break; // ERROR_HANDLE_EOF or access error — done
-                }
-
-                let mut offset = 0usize;
-                while offset + std::mem::size_of::<EVENTLOGRECORD>() <= bytes_read as usize {
-                    let rec = &*(buffer.as_ptr().add(offset) as *const EVENTLOGRECORD);
-
-                    // rec.TimeGenerated is DWORD containing Unix seconds since 1970-01-01 00:00:00 UTC
-                    let event_unix_secs = i64::from(rec.TimeGenerated);
-                    // Skip events older than 24h
-                    if event_unix_secs < cutoff.timestamp() {
-                        // Since we're reading backwards (newest first), all further events are older
-                        let _ = CloseEventLog(h_log);
-                        return stats;
-                    }
-
-                    if rec.EventID & 0xFFFF == EVENT_LOGON_SUCCESS {
-                        stats.successful_logons += 1;
-
-                        // After-hours & weekend check using local timezone
-                        use chrono::{Datelike, Timelike};
-                        let (event_local_hour, is_weekend) = if let Some(dt_utc) = chrono::DateTime::from_timestamp(event_unix_secs, 0) {
-                            let dt_local = dt_utc.with_timezone(&chrono::Local);
-                            let h = dt_local.hour() as i64;
-                            let weekend = dt_local.weekday() == chrono::Weekday::Sat || dt_local.weekday() == chrono::Weekday::Sun;
-                            (h, weekend)
-                        } else {
-                            let h = (event_unix_secs.rem_euclid(86400)) / 3600;
-                            let dow = (event_unix_secs.div_euclid(86400) + 4).rem_euclid(7);
-                            (h, dow == 0 || dow == 6)
-                        };
-
-                        if event_local_hour < 7 || event_local_hour >= 19 {
-                            stats.after_hours_logon += 1;
-                        }
-                        if event_local_hour < stats.first_logon_hour_option.unwrap_or(25) as i64 {
-                            stats.first_logon_hour_option = Some(event_local_hour as u32);
-                        }
-                        if event_local_hour > stats.last_logon_hour_option.unwrap_or(0) as i64 {
-                            stats.last_logon_hour_option = Some(event_local_hour as u32);
-                        }
-
-                        if is_weekend {
-                            stats.weekend_logon += 1;
-                        }
-
-                        // Extract source machine name from event strings (bounds-checked)
-                        let strings = extract_event_strings(&buffer, offset, rec, bytes_read as usize);
-                        // In Event 4624:
-                        // String index 11 is WorkstationName.
-                        // String index 18 is IpAddress (network origin).
-                        // Note: index 5 is TargetUserName, not a machine name.
-                        let candidate = strings.get(11)
-                            .filter(|s| !s.is_empty() && *s != "-")
-                            .or_else(|| strings.get(18).filter(|s| !s.is_empty() && *s != "-" && *s != "127.0.0.1" && *s != "::1"));
-                        if let Some(ws) = candidate {
-                            stats.unique_pcs.insert(ws.clone());
-                        }
-                    } else if rec.EventID & 0xFFFF == EVENT_LOGON_FAILURE {
-                        stats.failed_logons += 1;
-                    }
-
-                    let next = rec.Length as usize;
-                    if next == 0 { break; }
-                    offset += next;
-                    records_scanned += 1;
-                }
-            }
-
-            let _ = CloseEventLog(h_log);
-        }
-
-        stats
+    pub fn new() -> Self {
+        Self
     }
 }
 
-#[derive(Default)]
-struct LogonStats {
-    successful_logons:       u32,
-    failed_logons:           u32,
-    after_hours_logon:       u32,
-    weekend_logon:           u32,
-    unique_pcs:              std::collections::HashSet<String>,
-    first_logon_hour_option: Option<u32>,
-    last_logon_hour_option:  Option<u32>,
-}
-
 impl Default for LogonCollector {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Collector for LogonCollector {
-    fn name(&self) -> &'static str { "logon" }
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::Logon
+    }
 
     fn collect(&self) -> CollectorResult {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let stats = Self::read_logon_events();
+        self.collect_with_spool(None, "")
+    }
 
-        let logon_count       = stats.successful_logons;
-        let unique_pc_count   = stats.unique_pcs.len().max(1); // at least own machine
-        let first_logon_hour  = stats.first_logon_hour_option.unwrap_or(9)  as f64;
-        let last_logoff_hour  = stats.last_logon_hour_option.unwrap_or(17)  as f64;
-        let after_hours_ratio = if logon_count > 0 {
-            stats.after_hours_logon as f64 / logon_count as f64
-        } else { 0.0 };
+    fn collect_with_spool(
+        &self,
+        spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+        _window_id: &str,
+    ) -> CollectorResult {
+        let now_dt = chrono::Utc::now();
+        let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let lookback_cutoff = (now_dt - chrono::Duration::hours(24)).timestamp();
 
-        // PC access entropy (Shannon): uniform = log2(n), single PC = 0
+        // Live WTS Console + RDP interactive session state & start/end transitions (works unprivileged)
+        let active_wts = enumerate_active_wts_sessions();
+        let (wts_starts, wts_ends) = wts_tracker()
+            .lock()
+            .map(|mut t| t.diff(&active_wts))
+            .unwrap_or((0, 0));
+
+        // Incremental bookmarked Security EventLog (4624/4625/4634/4647/4778/4779)
+        let sec = read_security_events_incremental_with_spool(
+            "logon-monitor",
+            &[
+                EVENT_LOGON_SUCCESS,
+                EVENT_LOGON_FAILURE,
+                EVENT_LOGOFF_USER,
+                EVENT_LOGOFF_INITIATED,
+                EVENT_SESSION_RECONNECT,
+                EVENT_SESSION_DISCONNECT,
+            ],
+            MAX_RECORDS_PER_READ as u32,
+            Some(lookback_cutoff),
+            spooler,
+        );
+
+        let active_sessions_json: Vec<serde_json::Value> = active_wts
+            .iter()
+            .map(|s| {
+                json!({
+                    "session_id": s.session_id,
+                    "username": s.username,
+                    "session_type": s.session_type.as_str(),
+                })
+            })
+            .collect();
+
+        if !sec.available {
+            // Honest partial/unavailable reporting for Security Log while preserving WTS session telemetry
+            return CollectorResult::success(
+                self.name(),
+                now,
+                json!({
+                    "logon_count": null,
+                    "logoff_count": null,
+                    "successful_logons": null,
+                    "failed_logons": null,
+                    "after_hours_logon": null,
+                    "weekend_logon": null,
+                    "unique_pc_count": active_wts.len(),
+                    "security_log_status": "unavailable",
+                    "security_log_error": sec.error,
+                    "sessions_status": "available",
+                    "concurrent_sessions": active_wts.len(),
+                    "session_starts": wts_starts,
+                    "session_ends": wts_ends,
+                    "active_sessions": active_sessions_json,
+                }),
+                QualityFlags {
+                    exact: false,
+                    partial: true,
+                    elevated: false,
+                    heuristic: false,
+                },
+            );
+        }
+
+        let mut successful_logons = 0u32;
+        let mut failed_logons = 0u32;
+        let mut logoff_count = 0u32;
+        let mut rdp_reconnects = 0u32;
+        let mut rdp_disconnects = 0u32;
+        let mut after_hours_logon = 0u32;
+        let mut weekend_logon = 0u32;
+        let mut by_type: BTreeMap<String, u32> = BTreeMap::new();
+        let mut unique_pcs: HashSet<String> = HashSet::new();
+        let mut first_logon_hour: Option<u32> = None;
+        let mut last_logoff_hour: Option<u32> = None;
+        let mut recent_events = Vec::new();
+
+        for ev in &sec.events {
+            let (local_hour, is_weekend) =
+                if let Some(dt_utc) = chrono::DateTime::from_timestamp(ev.time_generated, 0) {
+                    let dt_local = dt_utc.with_timezone(&chrono::Local);
+                    let wd = dt_local.weekday();
+                    (
+                        dt_local.hour() as i64,
+                        wd == chrono::Weekday::Sat || wd == chrono::Weekday::Sun,
+                    )
+                } else {
+                    (9, false)
+                };
+
+            match ev.event_id {
+                EVENT_LOGON_SUCCESS => {
+                    successful_logons += 1;
+                    let lt = logon_type_label(ev.strings.get(8).map(String::as_str).unwrap_or(""));
+                    *by_type.entry(lt.to_string()).or_insert(0) += 1;
+                    if local_hour < 7 || local_hour >= 19 {
+                        after_hours_logon += 1;
+                    }
+                    if is_weekend {
+                        weekend_logon += 1;
+                    }
+                    let h = local_hour as u32;
+                    first_logon_hour = Some(first_logon_hour.map_or(h, |m| m.min(h)));
+                    let ws = ev
+                        .strings
+                        .get(11)
+                        .filter(|s| !s.is_empty() && *s != "-")
+                        .or_else(|| {
+                            ev.strings
+                                .get(18)
+                                .filter(|s| !s.is_empty() && *s != "-" && *s != "127.0.0.1" && *s != "::1")
+                        });
+                    if let Some(w) = ws {
+                        unique_pcs.insert(w.clone());
+                    }
+                    if recent_events.len() < 200 {
+                        recent_events.push(json!({
+                            "event_id": Uuid::new_v4().to_string(),
+                            "win_event_id": 4624,
+                            "record_number": ev.record_number,
+                            "logon_type": lt,
+                            "user_name": ev.strings.get(5),
+                            "workstation": ev.strings.get(11),
+                            "source_ip": ev.strings.get(18),
+                        }));
+                    }
+                }
+                EVENT_LOGON_FAILURE => {
+                    failed_logons += 1;
+                    let lt = logon_type_label(ev.strings.get(10).map(String::as_str).unwrap_or(""));
+                    *by_type.entry(format!("failed_{lt}")).or_insert(0) += 1;
+                    if recent_events.len() < 200 {
+                        recent_events.push(json!({
+                            "event_id": Uuid::new_v4().to_string(),
+                            "win_event_id": 4625,
+                            "record_number": ev.record_number,
+                            "logon_type": lt,
+                            "user_name": ev.strings.get(5),
+                            "workstation": ev.strings.get(13),
+                            "source_ip": ev.strings.get(19),
+                        }));
+                    }
+                }
+                EVENT_LOGOFF_USER | EVENT_LOGOFF_INITIATED => {
+                    logoff_count += 1;
+                    let h = local_hour as u32;
+                    last_logoff_hour = Some(last_logoff_hour.map_or(h, |m| m.max(h)));
+                }
+                EVENT_SESSION_RECONNECT => {
+                    rdp_reconnects += 1;
+                }
+                EVENT_SESSION_DISCONNECT => {
+                    rdp_disconnects += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let unique_pc_count = unique_pcs.len();
+        let after_hours_ratio = if successful_logons > 0 {
+            after_hours_logon as f64 / successful_logons as f64
+        } else {
+            0.0
+        };
         let pc_entropy = if unique_pc_count > 1 {
             (unique_pc_count as f64).log2()
-        } else { 0.0 };
-
-        let quality = if logon_count > 0 {
-            QualityFlags { exact: true, partial: false, elevated: true, heuristic: false }
         } else {
-            // No events found (likely non-elevated) — partial data
-            QualityFlags { exact: false, partial: true, elevated: false, heuristic: true }
+            0.0
         };
 
         CollectorResult::success(
             self.name(),
             now,
             json!({
-                // G-model canonical features
-                "logon_count":                    logon_count as f64,
-                "logoff_count":                   logon_count as f64, // proxy
-                "unique_pc_count":                unique_pc_count as f64,
-                "daily_unique_pc_count":          unique_pc_count as f64,
-                "after_hours_logon":              stats.after_hours_logon as f64,
-                "daily_after_hours_logon_ratio":  (after_hours_ratio * 1000.0).round() / 1000.0,
-                "first_logon_time":               first_logon_hour,
-                "last_logoff_time":               last_logoff_hour,
-                "weekend_logon":                  stats.weekend_logon as f64,
-                "daily_pc_access_entropy":        (pc_entropy * 1000.0).round() / 1000.0,
-                // Legacy fields
-                "successful_logons":              logon_count,
-                "failed_logons":                  stats.failed_logons,
-                "logon_entropy":                  (pc_entropy * 1000.0).round() / 1000.0,
-                "session_duration_avg":           3600.0,
-                "concurrent_sessions":            1
+                "logon_count": successful_logons as f64,
+                "logoff_count": logoff_count as f64,
+                "successful_logons": successful_logons,
+                "failed_logons": failed_logons,
+                "logon_by_type": by_type,
+                "unique_pc_count": unique_pc_count as f64,
+                "daily_unique_pc_count": unique_pc_count as f64,
+                "after_hours_logon": after_hours_logon as f64,
+                "daily_after_hours_logon_ratio": (after_hours_ratio * 1000.0).round() / 1000.0,
+                "first_logon_time": first_logon_hour,
+                "last_logoff_time": last_logoff_hour,
+                "weekend_logon": weekend_logon as f64,
+                "daily_pc_access_entropy": (pc_entropy * 1000.0).round() / 1000.0,
+                "logon_entropy": (pc_entropy * 1000.0).round() / 1000.0,
+                "rdp_reconnects": rdp_reconnects,
+                "rdp_disconnects": rdp_disconnects,
+                "concurrent_sessions": active_wts.len(),
+                "session_starts": wts_starts.saturating_add(rdp_reconnects as u64),
+                "session_ends": wts_ends.saturating_add(rdp_disconnects as u64),
+                "active_sessions": active_sessions_json,
+                "security_log_status": "available",
+                "sessions_status": "available",
+                "security_log_gap_detected": sec.gap_detected,
+                "security_log_gap_reason": sec.gap_reason,
+                "security_log_cursor": sec.new_cursor,
+                "recent_events": recent_events,
             }),
-            quality,
+            QualityFlags {
+                exact: !sec.gap_detected,
+                partial: sec.gap_detected,
+                elevated: true,
+                heuristic: false,
+            },
         )
     }
 }
@@ -245,6 +680,7 @@ impl Collector for LogonCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::session::SessionType;
 
     #[test]
     fn test_logon_collector_runs() {
@@ -253,16 +689,41 @@ mod tests {
         assert_eq!(res.name, "logon");
         assert!(res.success);
         assert!(res.metrics.get("logon_count").is_some());
-        println!("Logon events: {:?}", res.metrics.get("successful_logons"));
+        assert!(res.metrics.get("sessions_status").is_some());
+        if res.metrics["security_log_status"] == "unavailable" {
+            assert!(res.metrics["logon_count"].is_null());
+        }
+    }
+
+    #[test]
+    fn wts_tracker_counts_console_and_rdp_session_starts_and_ends() {
+        let mut tr = WtsSessionTracker::default();
+        let s1 = ActiveWtsSession {
+            session_id: 1,
+            username: "alice".into(),
+            session_type: SessionType::Console,
+        };
+        let (st0, en0) = tr.diff(&[s1.clone()]);
+        assert_eq!((st0, en0), (0, 0)); // startup baseline establishes presence without synthetic starts
+
+        let s2 = ActiveWtsSession {
+            session_id: 2,
+            username: "bob".into(),
+            session_type: SessionType::Rdp,
+        };
+        let (st1, en1) = tr.diff(&[s1.clone(), s2]);
+        assert_eq!((st1, en1), (1, 0));
+
+        let (st2, en2) = tr.diff(&[s1]);
+        assert_eq!((st2, en2), (0, 1));
     }
 
     #[test]
     fn test_extract_event_strings_safe_bounds_and_alignment() {
-        // Construct a synthetic buffer with unaligned offset and 2 strings
-        let mut buffer = vec![0xFF; 7]; // intentional unaligned offset
+        let mut buffer = vec![0xFF; 7];
         let str1: Vec<u8> = "Admin\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let str2: Vec<u8> = "CORP-PC\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let trailing_junk: Vec<u8> = vec![0xEE; 16]; // binary SID/data that should not be parsed
+        let trailing_junk: Vec<u8> = vec![0xEE; 16];
 
         let str_offset = 12u32;
         let mut rec_bytes = vec![0u8; 12];
@@ -276,11 +737,41 @@ mod tests {
         let mut rec = EVENTLOGRECORD::default();
         rec.Length = rec_len;
         rec.StringOffset = str_offset;
-        rec.NumStrings = 2; // strictly limit to 2 strings
+        rec.NumStrings = 2;
 
         let strings = extract_event_strings(&buffer, 7, &rec, buffer.len());
         assert_eq!(strings.len(), 2);
         assert_eq!(strings[0], "admin");
         assert_eq!(strings[1], "corp-pc");
+    }
+
+    #[test]
+    fn security_log_clear_and_reset_triggers_gap_and_rewind() {
+        // Normal EOF: prev == newest
+        let (start, gap, reason, reset) = evaluate_security_log_range(Some(50), 1, 50, 100);
+        assert_eq!(start, 51);
+        assert!(!gap);
+        assert!(reason.is_none());
+        assert!(!reset);
+
+        // Cleared & restarted log: prev = 50000 > newest = 12 (oldest = 1, total = 12)
+        let (start_r, gap_r, reason_r, reset_r) = evaluate_security_log_range(Some(50000), 1, 12, 100);
+        assert_eq!(start_r, 1);
+        assert!(gap_r);
+        assert!(reset_r);
+        assert!(reason_r.unwrap().contains("cleared_or_reset"));
+
+        // Cleared & still empty: total == 0 while prev cursor existed
+        let (_, gap_e, reason_e, reset_e) = evaluate_security_log_range(Some(50000), 0, 0, 100);
+        assert!(gap_e);
+        assert!(reset_e);
+        assert!(reason_e.unwrap().contains("cleared_empty"));
+
+        // Wrapped past oldest
+        let (start_w, gap_w, reason_w, reset_w) = evaluate_security_log_range(Some(50), 200, 100, 100);
+        assert_eq!(start_w, 200);
+        assert!(gap_w);
+        assert!(!reset_w);
+        assert!(reason_w.unwrap().contains("below_oldest"));
     }
 }

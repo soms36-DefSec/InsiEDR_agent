@@ -1,101 +1,377 @@
 use super::Collector;
+use crate::core::config::AgentConfig;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
+use chrono::Timelike;
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserExtensionEvent {
+    pub event_id: String,
+    pub timestamp: String,
+    pub session_id: u32,
+    pub user_name: String,
+    pub browser: String,
+    pub action: String, // "upload_attempt" | "confirmed_upload" | "paste"
+    pub destination_domain: String,
+    pub account_tenant: Option<String>,
+    pub tenant_class: String, // "corporate" | "personal" | "unknown"
+    pub file_name: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub outcome: String,
+}
+
+#[derive(Debug, Default)]
+struct BrowserBridgeState {
+    visit_cursors: HashMap<String, i64>, // profile db path -> max visit_time seen
+    seen_domains: HashSet<String>,
+    extension_events: Vec<BrowserExtensionEvent>,
+    extension_seen: bool,
+    last_extension_heartbeat_ms: i64,
+}
+
+static BROWSER_BRIDGE: OnceLock<Mutex<BrowserBridgeState>> = OnceLock::new();
+
+fn bridge() -> &'static Mutex<BrowserBridgeState> {
+    BROWSER_BRIDGE.get_or_init(|| Mutex::new(BrowserBridgeState::default()))
+}
+
+/// Classifies a domain / account tenant strictly into `corporate`, `personal`, or `unknown`
+/// so same-domain consumer vs corporate tenants (e.g. SharePoint/Google Workspace vs gmail) are separated.
+pub fn classify_account_tenant(
+    domain: &str,
+    account_tenant: Option<&str>,
+    corporate_domains: &[String],
+) -> &'static str {
+    let d_low = domain.to_ascii_lowercase();
+    let t_low = account_tenant
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let personal_indicators = [
+        "gmail.com",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "yahoo.com",
+        "proton.me",
+        "protonmail.com",
+        "personal",
+        "consumer",
+    ];
+    if !t_low.is_empty() {
+        if corporate_domains.iter().any(|c| {
+            let cl = c.trim().to_ascii_lowercase();
+            !cl.is_empty()
+                && (t_low == cl
+                    || t_low.ends_with(&format!(".{cl}"))
+                    || t_low.ends_with(&format!("@{cl}")))
+        }) {
+            return "corporate";
+        }
+        if personal_indicators.iter().any(|p| t_low.contains(p)) {
+            return "personal";
+        }
+    }
+    if corporate_domains.iter().any(|c| {
+        let cl = c.trim().to_ascii_lowercase();
+        !cl.is_empty() && (d_low == cl || d_low.ends_with(&format!(".{cl}")))
+    }) {
+        return "corporate";
+    }
+    if personal_indicators.iter().any(|p| d_low.contains(p)) {
+        return "personal";
+    }
+    "unknown"
+}
+
+pub fn ingest_browser_extension_event(
+    session_id: u32,
+    user_name: &str,
+    val: &serde_json::Value,
+    corporate_domains: &[String],
+) {
+    let action = val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("upload_attempt")
+        .to_string();
+    let domain = val
+        .get("destination_domain")
+        .or_else(|| val.get("domain"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let account_tenant = val
+        .get("account_tenant")
+        .or_else(|| val.get("tenant"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let tenant_class = classify_account_tenant(&domain, account_tenant.as_deref(), corporate_domains).to_string();
+    let ev = BrowserExtensionEvent {
+        event_id: Uuid::new_v4().to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        session_id,
+        user_name: user_name.to_string(),
+        browser: val
+            .get("browser")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        action,
+        destination_domain: domain,
+        account_tenant,
+        tenant_class,
+        file_name: val.get("file_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        size_bytes: val.get("size_bytes").and_then(|v| v.as_u64()),
+        outcome: val
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("observed")
+            .to_string(),
+    };
+    if let Ok(mut st) = bridge().lock() {
+        st.extension_seen = true;
+        st.last_extension_heartbeat_ms = chrono::Utc::now().timestamp_millis();
+        if st.extension_events.len() < 1000 {
+            st.extension_events.push(ev);
+        }
+    }
+}
 
 pub struct BrowserHistoryCollector;
 
 impl BrowserHistoryCollector {
-    pub fn new() -> Self { Self }
-
-    /// Returns candidate Chrome / Edge history database paths for the current user.
-    fn candidate_db_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        let local_app_data = match std::env::var("LOCALAPPDATA") {
-            Ok(p) => PathBuf::from(p),
-            Err(_) => return paths,
-        };
-
-        let profiles = [
-            // Chrome
-            local_app_data.join(r"Google\Chrome\User Data\Default\History"),
-            local_app_data.join(r"Google\Chrome\User Data\Profile 1\History"),
-            // Microsoft Edge (Chromium)
-            local_app_data.join(r"Microsoft\Edge\User Data\Default\History"),
-            local_app_data.join(r"Microsoft\Edge\User Data\Profile 1\History"),
-            // Brave
-            local_app_data.join(r"BraveSoftware\Brave-Browser\User Data\Default\History"),
-        ];
-
-        for p in &profiles {
-            if p.exists() {
-                paths.push(p.clone());
-            }
-        }
-        paths
+    pub fn new() -> Self {
+        Self
     }
 
-    /// Copies the History SQLite DB to a temp file (original is locked by browser)
-    /// and queries URL counts from the past 24 hours.
-    fn query_history(db_path: &PathBuf) -> Option<HistoryStats> {
-        // Build temp copy path (in ProgramData temp, accessible from service context)
-        let tmp_dir = std::env::var("TEMP")
-            .or_else(|_| std::env::var("TMP"))
-            .unwrap_or_else(|_| r"C:\Windows\Temp".to_string());
-        let tmp_path = PathBuf::from(&tmp_dir).join("insiedr_history_snapshot.db");
+    /// Discovers Chromium & Firefox history databases across all C:\Users profiles plus LOCALAPPDATA.
+    fn candidate_db_paths() -> Vec<(String, PathBuf)> {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(lad);
+            if p.exists() {
+                bases.push(p);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(r"C:\Users") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("default") || name == "public" || name == "all users" {
+                    continue;
+                }
+                let lad = ent.path().join(r"AppData\Local");
+                if lad.exists() && !bases.contains(&lad) {
+                    bases.push(lad);
+                }
+                let ff_profiles = ent.path().join(r"AppData\Roaming\Mozilla\Firefox\Profiles");
+                if ff_profiles.exists() && !bases.contains(&ff_profiles) {
+                    bases.push(ff_profiles);
+                }
+            }
+        }
 
-        // Copy — ignore errors if browser has a file lock; read-only copy usually works
+        let mut results: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen = HashSet::new();
+        for base in bases {
+            // Firefox places.sqlite
+            if base.ends_with("Profiles") {
+                if let Ok(subs) = fs::read_dir(&base) {
+                    for sub in subs.flatten() {
+                        let p = sub.path().join("places.sqlite");
+                        if p.exists() && seen.insert(p.clone()) {
+                            results.push(("firefox".to_string(), p));
+                        }
+                    }
+                }
+                continue;
+            }
+            for (kind, user_data_rel) in [
+                ("chromium", r"Google\Chrome\User Data"),
+                ("chromium", r"Microsoft\Edge\User Data"),
+                ("chromium", r"BraveSoftware\Brave-Browser\User Data"),
+            ] {
+                let ud = base.join(user_data_rel);
+                if let Ok(subs) = fs::read_dir(&ud) {
+                    for sub in subs.flatten() {
+                        let p = sub.path().join("History");
+                        if p.exists() && seen.insert(p.clone()) {
+                            results.push((kind.to_string(), p));
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    fn query_profile_visits(
+        kind: &str,
+        db_path: &Path,
+        spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+    ) -> Option<Vec<(String, i64, bool)>> {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_path = tmp_dir.join(format!("insiedr_hist_{}.db", Uuid::new_v4()));
         if fs::copy(db_path, &tmp_path).is_err() {
             return None;
         }
-
-        // Open the copy as read-only
         let conn = Connection::open_with_flags(
             &tmp_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .ok()?;
+        .ok();
+        let mut out = Vec::new();
+        if let Some(c) = conn {
+            let db_key = db_path.to_string_lossy().to_string();
+            let prev_cursor = bridge()
+                .lock()
+                .ok()
+                .and_then(|g| g.visit_cursors.get(&db_key).copied())
+                .or_else(|| {
+                    let sp = spooler?;
+                    let cur = sp.load_cursor("browser-history", &db_key).ok()??;
+                    let ts = cur.cursor_value.parse::<i64>().ok()?;
+                    if let Ok(mut g) = bridge().lock() {
+                        g.visit_cursors.insert(db_key.clone(), ts);
+                    }
+                    Some(ts)
+                });
 
-        // Chrome/Edge history stores timestamps as microseconds since 1601-01-01.
-        // 24h ago in Chrome time = (now_unix + 11644473600) * 1e6 - 86400 * 1e6
-        let chrome_epoch_offset_us: i64 = 11_644_473_600 * 1_000_000;
-        let now_us = chrono::Utc::now().timestamp_micros() + chrome_epoch_offset_us;
-        let cutoff_us = now_us - 86_400 * 1_000_000_i64; // 24 hours ago
+            if kind == "firefox" {
+                let default_cutoff = (chrono::Utc::now().timestamp_micros()) - 86_400 * 1_000_000_i64;
+                let since = prev_cursor.unwrap_or(default_cutoff);
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT p.url, h.visit_date FROM moz_historyvisits h JOIN moz_places p ON p.id = h.place_id WHERE h.visit_date > ?1 ORDER BY h.visit_date ASC LIMIT 2000",
+                ) {
+                    if let Ok(rows) = stmt.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                        for (url, raw_ts) in rows.flatten() {
+                            let unix_secs = raw_ts / 1_000_000;
+                            let is_after_hours = chrono::DateTime::from_timestamp(unix_secs, 0)
+                                .map(|dt| {
+                                    let h = dt.with_timezone(&chrono::Local).hour();
+                                    !(7..19).contains(&h)
+                                })
+                                .unwrap_or(false);
+                            out.push((url, raw_ts, is_after_hours));
+                        }
+                    }
+                }
+            } else {
+                let chrome_offset_us: i64 = 11_644_473_600 * 1_000_000;
+                let default_cutoff = (chrono::Utc::now().timestamp_micros() + chrome_offset_us)
+                    - 86_400 * 1_000_000_i64;
+                let since = prev_cursor.unwrap_or(default_cutoff);
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT u.url, v.visit_time FROM visits v JOIN urls u ON u.id = v.url WHERE v.visit_time > ?1 ORDER BY v.visit_time ASC LIMIT 2000",
+                ) {
+                    if let Ok(rows) = stmt.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                        for (url, raw_ts) in rows.flatten() {
+                            let unix_secs = (raw_ts - chrome_offset_us) / 1_000_000;
+                            let is_after_hours = chrono::DateTime::from_timestamp(unix_secs, 0)
+                                .map(|dt| {
+                                    let h = dt.with_timezone(&chrono::Local).hour();
+                                    !(7..19).contains(&h)
+                                })
+                                .unwrap_or(false);
+                            out.push((url, raw_ts, is_after_hours));
+                        }
+                    }
+                }
+            }
 
-        // Query visits in past 24h
-        let mut stmt = conn.prepare(
-            "SELECT u.url, v.visit_time
-             FROM visits v
-             JOIN urls u ON u.id = v.url
-             WHERE v.visit_time >= ?1
-             LIMIT 2000"
-        ).ok()?;
-
-        let rows = stmt.query_map([cutoff_us], |row| {
-            let url: String = row.get(0)?;
-            Ok(url)
-        }).ok()?;
-
-        let mut urls: Vec<String> = Vec::new();
-        for r in rows.flatten() {
-            urls.push(r);
+            if let Some(max_ts) = out.iter().map(|(_, t, _)| *t).max() {
+                if let Ok(mut g) = bridge().lock() {
+                    g.visit_cursors.insert(db_key.clone(), max_ts);
+                }
+                if let Some(sp) = spooler {
+                    let val = max_ts.to_string();
+                    let cur = crate::spool::sqlite_spool::CursorUpdate {
+                        source_id: "browser-history",
+                        partition_key: &db_key,
+                        generation: kind,
+                        cursor_value: &val,
+                        last_event_time: None,
+                    };
+                    let _ = sp.commit_observation_with_cursor(None, &cur, None);
+                }
+            } else if prev_cursor.is_none() {
+                // Establish initial baseline cleanly even when 0 recent rows
+                let now_marker = if kind == "firefox" {
+                    chrono::Utc::now().timestamp_micros()
+                } else {
+                    chrono::Utc::now().timestamp_micros() + 11_644_473_600 * 1_000_000
+                };
+                if let Ok(mut g) = bridge().lock() {
+                    g.visit_cursors.insert(db_key.clone(), now_marker);
+                }
+                if let Some(sp) = spooler {
+                    let val = now_marker.to_string();
+                    let cur = crate::spool::sqlite_spool::CursorUpdate {
+                        source_id: "browser-history",
+                        partition_key: &db_key,
+                        generation: kind,
+                        cursor_value: &val,
+                        last_event_time: None,
+                    };
+                    let _ = sp.commit_observation_with_cursor(None, &cur, None);
+                }
+            }
         }
-
-        // Clean up temp file
         let _ = fs::remove_file(&tmp_path);
+        Some(out)
+    }
+}
 
-        if urls.is_empty() {
-            return Some(HistoryStats::default());
+impl Default for BrowserHistoryCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Collector for BrowserHistoryCollector {
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::Http
+    }
+
+    fn collect(&self) -> CollectorResult {
+        self.collect_with_spool(None, "")
+    }
+
+    fn collect_with_spool(
+        &self,
+        spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+        _window_id: &str,
+    ) -> CollectorResult {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let candidates = Self::candidate_db_paths();
+        let corporate_domains = AgentConfig::load()
+            .map(|c| c.corporate_domains)
+            .unwrap_or_default();
+
+        let mut all_urls = Vec::new();
+        let mut after_hours_visits = 0usize;
+        let mut profiles_scanned = 0usize;
+        for (kind, path) in &candidates {
+            if let Some(visits) = Self::query_profile_visits(kind, path, spooler) {
+                profiles_scanned += 1;
+                for (u, _, after_hr) in visits {
+                    if after_hr {
+                        after_hours_visits += 1;
+                    }
+                    all_urls.push(u);
+                }
+            }
         }
 
-        // ── Compute features ──────────────────────────────────────────────
-        let http_count = urls.len();
-
-        // Extract hostname per URL
-        let domains: Vec<String> = urls.iter()
+        let domains: Vec<String> = all_urls
+            .iter()
             .filter_map(|u| {
                 let s = u.trim_start_matches("https://").trim_start_matches("http://");
                 s.split('/').next().map(|h| h.to_lowercase())
@@ -106,117 +382,140 @@ impl BrowserHistoryCollector {
         for d in &domains {
             *domain_freq.entry(d.clone()).or_insert(0) += 1;
         }
-        let unique_domains = domain_freq.len();
-        let unique_urls: std::collections::HashSet<_> = urls.iter().collect();
-
-        // Shannon entropy of domain distribution
-        let total = domains.len() as f64;
-        let entropy = domain_freq.values()
-            .map(|&cnt| {
-                let p = cnt as f64 / total;
-                -p * p.log2()
-            })
-            .sum::<f64>();
-
-        // Heuristic flags
-        let file_sharing_keywords = ["drive.google", "onedrive", "dropbox", "mega.nz", "wetransfer", "box.com"];
-        let job_search_keywords    = ["linkedin", "indeed", "glassdoor", "monster", "naukri", "jobsite"];
-        let suspicious_tlds        = [".ru", ".cn", ".tk", ".xyz", ".top", ".pw"];
-
-        let file_sharing_visits = domains.iter()
-            .filter(|d| file_sharing_keywords.iter().any(|k| d.contains(k)))
-            .count();
-        let job_search_visits = domains.iter()
-            .filter(|d| job_search_keywords.iter().any(|k| d.contains(k)))
-            .count();
-        let suspicious_urls = domains.iter()
-            .filter(|d| suspicious_tlds.iter().any(|t| d.ends_with(t)))
-            .count();
-
-        // External domain ratio: domains that are not internal/local
-        let external_domains = domains.iter()
-            .filter(|d| !d.starts_with("127.") && !d.starts_with("192.168.") && !d.starts_with("10.") && *d != "localhost")
-            .count();
-        let external_ratio = if !domains.is_empty() { external_domains as f64 / domains.len() as f64 } else { 0.0 };
-
-        Some(HistoryStats {
-            http_count,
-            unique_url_count: unique_urls.len(),
-            unique_domain_count: unique_domains,
-            file_sharing_visits,
-            job_search_visits,
-            suspicious_url_count: suspicious_urls,
-            domain_entropy: (entropy * 1000.0).round() / 1000.0,
-            external_url_ratio: (external_ratio * 1000.0).round() / 1000.0,
-        })
-    }
-}
-
-#[derive(Default)]
-struct HistoryStats {
-    http_count:          usize,
-    unique_url_count:    usize,
-    unique_domain_count: usize,
-    file_sharing_visits: usize,
-    job_search_visits:   usize,
-    suspicious_url_count: usize,
-    domain_entropy:      f64,
-    external_url_ratio:  f64,
-}
-
-impl Default for BrowserHistoryCollector {
-    fn default() -> Self { Self::new() }
-}
-
-impl Collector for BrowserHistoryCollector {
-    fn name(&self) -> &'static str { "http" }
-
-    fn collect(&self) -> CollectorResult {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let candidates = Self::candidate_db_paths();
-
-        // Try each browser DB in order; use the first that succeeds
-        let mut stats = HistoryStats::default();
-        let mut found = false;
-        for path in &candidates {
-            if let Some(s) = Self::query_history(path) {
-                stats = s;
-                found = true;
-                break;
-            }
-        }
-
-        let quality = if found && stats.http_count > 0 {
-            QualityFlags { exact: true, partial: false, elevated: false, heuristic: false }
+        let unique_urls: HashSet<&String> = all_urls.iter().collect();
+        let total_f = domains.len() as f64;
+        let entropy = if total_f > 0.0 {
+            domain_freq
+                .values()
+                .map(|&cnt| {
+                    let p = cnt as f64 / total_f;
+                    -p * p.log2()
+                })
+                .sum::<f64>()
         } else {
-            QualityFlags { exact: false, partial: true, elevated: false, heuristic: true }
+            0.0
         };
 
+        let file_sharing_kw = ["drive.google", "onedrive", "dropbox", "mega.nz", "wetransfer", "box.com"];
+        let job_search_kw = ["linkedin", "indeed", "glassdoor", "monster", "naukri", "jobsite"];
+        let suspicious_tlds = [".ru", ".cn", ".tk", ".xyz", ".top", ".pw"];
+
+        let file_sharing_visits = domains
+            .iter()
+            .filter(|d| file_sharing_kw.iter().any(|k| d.contains(k)))
+            .count();
+        let job_search_visits = domains
+            .iter()
+            .filter(|d| job_search_kw.iter().any(|k| d.contains(k)))
+            .count();
+        let suspicious_urls = domains
+            .iter()
+            .filter(|d| suspicious_tlds.iter().any(|t| d.ends_with(t)))
+            .count();
+        let corporate_visits = domains
+            .iter()
+            .filter(|d| classify_account_tenant(d, None, &corporate_domains) == "corporate")
+            .count();
+        let external_domains = domains
+            .iter()
+            .filter(|d| {
+                !d.starts_with("127.")
+                    && !d.starts_with("192.168.")
+                    && !d.starts_with("10.")
+                    && *d != "localhost"
+            })
+            .count();
+        let external_ratio = if !domains.is_empty() {
+            external_domains as f64 / domains.len() as f64
+        } else {
+            0.0
+        };
+
+        // Drain browser extension upload/paste telemetry if connected
+        let (ext_events, ext_active) = bridge()
+            .lock()
+            .map(|mut st| {
+                let evs = std::mem::take(&mut st.extension_events);
+                let active = st.extension_seen
+                    && (chrono::Utc::now().timestamp_millis() - st.last_extension_heartbeat_ms
+                        < 300_000);
+                (evs, active)
+            })
+            .unwrap_or_default();
+
+        let upload_attempts: Option<u64> = if ext_active || !ext_events.is_empty() {
+            Some(
+                ext_events
+                    .iter()
+                    .filter(|e| e.action == "upload_attempt")
+                    .count() as u64,
+            )
+        } else {
+            None
+        };
+        let confirmed_uploads: Option<u64> = if ext_active || !ext_events.is_empty() {
+            Some(
+                ext_events
+                    .iter()
+                    .filter(|e| e.action == "confirmed_upload")
+                    .count() as u64,
+            )
+        } else {
+            None
+        };
+        let paste_events_cnt: Option<u64> = if ext_active || !ext_events.is_empty() {
+            Some(ext_events.iter().filter(|e| e.action == "paste").count() as u64)
+        } else {
+            None
+        };
+
+        let new_domain_count = if let Ok(mut st) = bridge().lock() {
+            let mut new_cnt = 0usize;
+            for d in domain_freq.keys() {
+                if st.seen_domains.insert(d.clone()) {
+                    new_cnt += 1;
+                }
+            }
+            new_cnt
+        } else {
+            domain_freq.len()
+        };
+
+        let found = profiles_scanned > 0;
         CollectorResult::success(
             self.name(),
             now,
             json!({
-                // G-model canonical fields
-                "http_count":                  stats.http_count as f64,
-                "daily_http_request_count":    stats.http_count as f64,
-                "unique_url_count":            stats.unique_url_count as f64,
-                "suspicious_url_count":        stats.suspicious_url_count as f64,
-                "file_sharing_site_visits":    stats.file_sharing_visits as f64,
-                "job_search_site_visits":      stats.job_search_visits as f64,
-                "http_after_hours":            0.0,
-                "daily_unique_domain_count":   stats.unique_domain_count as f64,
-                "daily_new_domain_count":      0.0,
-                "daily_domain_access_entropy": stats.domain_entropy,
-                "daily_external_domain_ratio": stats.external_url_ratio,
-                // Legacy / extra fields
-                "url_access_count":            stats.http_count,
-                "domain_entropy":              stats.domain_entropy,
-                "cloud_storage_uploads":       0,
-                "watchlisted_domain_hits":     stats.suspicious_url_count,
-                "external_url_ratio":          stats.external_url_ratio,
-                "browser_db_found":            found
+                "http_count": all_urls.len() as f64,
+                "daily_http_request_count": all_urls.len() as f64,
+                "unique_url_count": unique_urls.len() as f64,
+                "suspicious_url_count": suspicious_urls as f64,
+                "file_sharing_site_visits": file_sharing_visits as f64,
+                "job_search_site_visits": job_search_visits as f64,
+                "corporate_domain_visits": corporate_visits as f64,
+                "http_after_hours": if found { json!(after_hours_visits as f64) } else { serde_json::Value::Null },
+                "daily_unique_domain_count": domain_freq.len() as f64,
+                "daily_new_domain_count": if found { json!(new_domain_count as f64) } else { serde_json::Value::Null },
+                "daily_domain_access_entropy": (entropy * 1000.0).round() / 1000.0,
+                "daily_external_domain_ratio": (external_ratio * 1000.0).round() / 1000.0,
+                "url_access_count": all_urls.len(),
+                "profiles_scanned": profiles_scanned,
+                "domain_entropy": (entropy * 1000.0).round() / 1000.0,
+                "watchlisted_domain_hits": suspicious_urls,
+                "external_url_ratio": (external_ratio * 1000.0).round() / 1000.0,
+                "browser_db_found": found,
+                "browser_extension_status": if ext_active || !ext_events.is_empty() { "available" } else { "unavailable" },
+                "browser_upload_attempts": upload_attempts,
+                "cloud_storage_uploads": confirmed_uploads,
+                "browser_paste_events": paste_events_cnt,
+                "extension_events": ext_events,
             }),
-            quality,
+            QualityFlags {
+                exact: found,
+                partial: !found || (!ext_active && ext_events.is_empty()),
+                elevated: false,
+                heuristic: false,
+            },
         )
     }
 }
@@ -232,7 +531,43 @@ mod tests {
         assert_eq!(res.name, "http");
         assert!(res.success);
         assert!(res.metrics.get("daily_http_request_count").is_some());
-        // If no browser found, browser_db_found will be false but collection still succeeds
-        println!("Browser found: {:?}", res.metrics.get("browser_db_found"));
+    }
+
+    #[test]
+    fn tenant_classifier_separates_corporate_and_personal_on_same_domain() {
+        let corp = vec!["acme.com".to_string(), "acme-my.sharepoint.com".to_string()];
+        assert_eq!(
+            classify_account_tenant("drive.google.com", Some("alice@acme.com"), &corp),
+            "corporate"
+        );
+        assert_eq!(
+            classify_account_tenant("drive.google.com", Some("alice@gmail.com"), &corp),
+            "personal"
+        );
+        assert_eq!(
+            classify_account_tenant("upload.example.org", None, &corp),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn tenant_classifier_rejects_substring_spoofing() {
+        let corp = vec!["acme.com".to_string()];
+        assert_eq!(
+            classify_account_tenant("evil-acme.com", None, &corp),
+            "unknown"
+        );
+        assert_eq!(
+            classify_account_tenant("acme.com.attacker.tld", None, &corp),
+            "unknown"
+        );
+        assert_eq!(
+            classify_account_tenant("share.acme.com", None, &corp),
+            "corporate"
+        );
+        assert_eq!(
+            classify_account_tenant("acme.com", None, &corp),
+            "corporate"
+        );
     }
 }

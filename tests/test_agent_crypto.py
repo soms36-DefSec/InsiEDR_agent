@@ -86,7 +86,7 @@ def test_agent_config_from_env_with_key_path(monkeypatch, tmp_path):
 
 
 def test_agent_config_from_env_legacy_aes_fallback(monkeypatch):
-    aes_key_hex = "e548bcb6e1e7da40ccac2adeba65f34554458de520e9a0780f3a5f04f01a72d7"
+    aes_key_hex = os.urandom(32).hex()
     monkeypatch.setenv("INSIEDR_AGENT_SERVER", "https://edr.corp.local/api/logs")
     monkeypatch.setenv("INSIEDR_AES_KEY", aes_key_hex)
     monkeypatch.delenv("INSIEDR_SERVER_PUBLIC_KEY", raising=False)

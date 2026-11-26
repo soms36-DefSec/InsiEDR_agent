@@ -13,6 +13,17 @@ from agent.fs_utils import safe_replace
 log = logging.getLogger(__name__)
 
 
+def _win_extended_path(path: Path) -> Path:
+    """Convert Windows paths to extended \\\\?\\ syntax to avoid MAX_PATH (260) failures."""
+    if os.name == "nt":
+        raw = os.path.abspath(os.fspath(path))
+        if not raw.startswith("\\\\?\\"):
+            if raw.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + raw[2:])
+            return Path("\\\\?\\" + raw)
+    return path
+
+
 @dataclass(frozen=True)
 class QueueItem:
     path: Path
@@ -37,8 +48,8 @@ class LocalEncryptedQueue:
         max_bytes: int = 100 * 1024 * 1024,
         max_age_days: int = 30,
     ) -> None:
-        self.queue_dir = Path(queue_dir).expanduser()
-        self.dead_letter_dir = self.queue_dir / "dead_letter"
+        self.queue_dir = _win_extended_path(Path(queue_dir).expanduser())
+        self.dead_letter_dir = _win_extended_path(self.queue_dir / "dead_letter")
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.max_age_days = max_age_days
@@ -57,8 +68,8 @@ class LocalEncryptedQueue:
         created = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         payload_id = str(envelope.get("payload_id") or uuid.uuid4())
         filename = f"{created}-{payload_id}-{uuid.uuid4().hex}{self.suffix}"
-        final_path = self.queue_dir / filename
-        tmp_path = final_path.with_suffix(".tmp")
+        final_path = _win_extended_path(self.queue_dir / filename)
+        tmp_path = _win_extended_path(final_path.with_suffix(".tmp"))
         body = {
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "payload_id": payload_id,
@@ -82,7 +93,8 @@ class LocalEncryptedQueue:
     def iter_items(self, *, limit: int | None = None) -> Iterator[QueueItem]:
         self._expire_old_items()
         yielded = 0
-        for path in sorted(self.queue_dir.glob(f"*{self.suffix}")):
+        for raw_path in sorted(self.queue_dir.glob(f"*{self.suffix}")):
+            path = _win_extended_path(raw_path)
             if limit is not None and yielded >= limit:
                 return
             try:
@@ -97,7 +109,9 @@ class LocalEncryptedQueue:
                 log.warning("ignoring corrupt queue file %s: %s", path.name, exc)
                 try:
                     import uuid as _uuid
-                    dead_path = self.dead_letter_dir / f"{path.name}.invalid-{_uuid.uuid4().hex}"
+                    dead_path = _win_extended_path(
+                        self.dead_letter_dir / f"{path.name}.invalid-{_uuid.uuid4().hex}"
+                    )
                     safe_replace(path, dead_path)
                 except OSError:
                     try:
@@ -109,7 +123,7 @@ class LocalEncryptedQueue:
             yield QueueItem(path=path, body=body)
 
     def delete(self, item: QueueItem | Path) -> None:
-        path = item.path if isinstance(item, QueueItem) else Path(item)
+        path = _win_extended_path(item.path if isinstance(item, QueueItem) else Path(item))
         try:
             path.unlink()
         except FileNotFoundError:
@@ -119,10 +133,14 @@ class LocalEncryptedQueue:
         return sum(1 for _ in self.queue_dir.glob(f"*{self.suffix}"))
 
     def dead_letter_count(self) -> int:
-        return sum(1 for path in self.dead_letter_dir.iterdir() if path.is_file())
+        return sum(1 for path in self.dead_letter_dir.iterdir() if _win_extended_path(path).is_file())
 
     def disk_usage_bytes(self) -> int:
-        return sum(path.stat().st_size for path in self.queue_dir.glob(f"*{self.suffix}") if path.is_file())
+        return sum(
+            _win_extended_path(path).stat().st_size
+            for path in self.queue_dir.glob(f"*{self.suffix}")
+            if _win_extended_path(path).is_file()
+        )
 
     def enqueue_dead_letter(
         self,
@@ -153,7 +171,8 @@ class LocalEncryptedQueue:
     def _expire_old_items(self) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=self.max_age_days)
         # 1. Expire active queue items
-        for path in sorted(self.queue_dir.glob(f"*{self.suffix}")):
+        for raw_path in sorted(self.queue_dir.glob(f"*{self.suffix}")):
+            path = _win_extended_path(raw_path)
             try:
                 ts_str = path.name.split("-")[0]
                 created_at = datetime.strptime(ts_str, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
@@ -173,7 +192,8 @@ class LocalEncryptedQueue:
                 
         # 2. Prune dead letter directory to prevent infinite disk exhaustion
         cutoff_timestamp = cutoff.timestamp()
-        for path in self.dead_letter_dir.iterdir():
+        for raw_path in self.dead_letter_dir.iterdir():
+            path = _win_extended_path(raw_path)
             if not path.is_file():
                 continue
             try:
@@ -187,7 +207,8 @@ class LocalEncryptedQueue:
         
         paths_with_sizes = []
         current_bytes = 0
-        for path in self.queue_dir.glob(f"*{self.suffix}"):
+        for raw_path in self.queue_dir.glob(f"*{self.suffix}"):
+            path = _win_extended_path(raw_path)
             if not path.is_file():
                 continue
             try:
@@ -211,8 +232,11 @@ class LocalEncryptedQueue:
             pop_idx += 1
 
     def _move_to_dead_letter(self, path: Path, *, reason: str) -> Path:
+        path = _win_extended_path(path)
         safe_reason = "".join(char if char.isalnum() or char in "-_" else "_" for char in reason)
-        dead_path = self.dead_letter_dir / f"{path.name}.{safe_reason}-{uuid.uuid4().hex}"
+        dead_path = _win_extended_path(
+            self.dead_letter_dir / f"{path.name}.{safe_reason}-{uuid.uuid4().hex}"
+        )
         try:
             safe_replace(path, dead_path)
             try:

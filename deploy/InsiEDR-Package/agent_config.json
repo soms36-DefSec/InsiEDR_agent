@@ -1,13 +1,18 @@
 {
   "agent_id": "AUTO",
-  "server_url": "http://172.16.22.198",
+  "server_url": "",
   "crypto_scheme": "aes-256-gcm",
   "key_id": "default",
-  "aes_key_base64": "5Ui8tuHn2kDMrCreumXzRVRFjeUg6aB4DzpfBPAactc=",
+  "aes_key_base64": "",
+  "enrollment_token": "",
+  "ed25519_public_key_hex": "",
   "heartbeat_interval_secs": 60,
   "collection_interval_secs": 60,
   "snapshot_interval_secs": 300,
   "telemetry_optimization_enabled": true,
   "autonomous_containment_enabled": false,
-  "spool_db_path": "C:\\ProgramData\\InsiEDR\\spool.db"
+  "keystroke_biometrics_enabled": false,
+  "redact_command_lines": true,
+  "spool_db_path": "C:\\ProgramData\\InsiEDR\\spool.db",
+  "policy_matrix_path": "C:\\ProgramData\\InsiEDR\\policy_matrix.json"
 }

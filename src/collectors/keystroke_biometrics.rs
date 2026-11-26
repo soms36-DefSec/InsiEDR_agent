@@ -241,15 +241,22 @@ fn chars_per_minute(mean_flight_ms: f64) -> f64 {
 
 // ─── Collector ───────────────────────────────────────────────────────────────
 
-pub struct KeystrokeBiometricsCollector;
+pub struct KeystrokeBiometricsCollector {
+    policy_enabled: bool,
+}
 
 impl KeystrokeBiometricsCollector {
     pub fn new() -> Self {
+        Self::with_enabled(false)
+    }
+
+    pub fn with_enabled(policy_enabled: bool) -> Self {
         // Initialize in-memory state buffer without installing the Windows keyboard hook.
         // In Session 0 (service mode), WH_KEYBOARD_LL cannot observe interactive desktops;
-        // keystrokes are captured in Session 1+ by insiedr-broker and ingested via IPC.
+        // keystrokes are captured in Session 1+ by insiedr-broker and ingested via IPC
+        // only when explicitly enabled by enterprise policy.
         let _ = get_or_init_state();
-        Self
+        Self { policy_enabled }
     }
 }
 
@@ -258,10 +265,33 @@ impl Default for KeystrokeBiometricsCollector {
 }
 
 impl Collector for KeystrokeBiometricsCollector {
-    fn name(&self) -> &'static str { "keystroke-collector" }
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::KeystrokeCollector
+    }
 
     fn collect(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        if !self.policy_enabled {
+            let mut fq = std::collections::BTreeMap::new();
+            fq.insert("keystroke_timings".to_string(), "policy_disabled".to_string());
+            return CollectorResult::unsupported(
+                self.name(),
+                now,
+                json!({
+                    "coverage_status": "policy_disabled",
+                    "policy_enabled": false,
+                    "reason": "Keystroke biometrics disabled by default policy unless enabled via enterprise config"
+                }),
+                "Keystroke biometrics disabled by policy",
+                QualityFlags {
+                    exact: false,
+                    partial: false,
+                    elevated: false,
+                    heuristic: false,
+                },
+            )
+            .with_feature_quality(fq);
+        }
         let arc = get_or_init_state();
 
         let (local_pairs, local_bc, local_tk, mut partitions) = {
@@ -385,7 +415,13 @@ mod tests {
 
     #[test]
     fn test_keystroke_collector_runs() {
-        let collector = KeystrokeBiometricsCollector::new();
+        let disabled = KeystrokeBiometricsCollector::new();
+        let disabled_res = disabled.collect();
+        assert_eq!(disabled_res.name, "keystroke-collector");
+        assert_eq!(disabled_res.status, "unsupported");
+        assert_eq!(disabled_res.metrics["policy_enabled"], false);
+
+        let collector = KeystrokeBiometricsCollector::with_enabled(true);
         let res = collector.collect();
         assert_eq!(res.name, "keystroke-collector");
         assert!(res.success);

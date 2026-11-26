@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use insiedr_core::core::updater::{query_scm_service_state, start_scm_service};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +15,8 @@ use windows::Win32::System::Threading::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const SERVICE_NAME: &str = "InsiEDR";
+const SERVICE_RUNNING_STATE: u32 = 4;
 
 fn find_service_pid() -> Option<u32> {
     unsafe {
@@ -54,6 +57,7 @@ fn resolve_service_exe_path() -> PathBuf {
 fn main() {
     println!("=== InsiEDR Enterprise Watchdog Supervisor ===");
     let service_bin = resolve_service_exe_path();
+    let console_supervisor = std::env::args().any(|a| a == "--console-supervisor");
     println!("[Watchdog] Target service binary: {:?}", service_bin);
 
     loop {
@@ -69,15 +73,33 @@ fn main() {
                     thread::sleep(Duration::from_secs(3));
                 }
             }
+        } else if !console_supervisor {
+            match query_scm_service_state(SERVICE_NAME) {
+                Ok(state) if state == SERVICE_RUNNING_STATE => {
+                    thread::sleep(Duration::from_secs(3));
+                }
+                Ok(_) => {
+                    eprintln!("[Watchdog] Service '{}' is not running; requesting start via Windows SCM...", SERVICE_NAME);
+                    if let Err(e) = start_scm_service(SERVICE_NAME) {
+                        eprintln!("[Watchdog] SCM start request failed: {e}");
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                }
+                Err(e) => {
+                    eprintln!("[Watchdog] Service '{}' unavailable in SCM ({e}); waiting before retry...", SERVICE_NAME);
+                    thread::sleep(Duration::from_secs(5));
+                }
+            }
         } else {
-            eprintln!("[Watchdog] insiedr-service.exe not found running. Spawning fresh instance...");
+            eprintln!("[Watchdog] insiedr-service.exe not found running (console supervisor mode). Spawning --console...");
             let res = Command::new(&service_bin)
+                .arg("--console")
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
 
             match res {
                 Ok(child) => {
-                    println!("[Watchdog] Successfully respawned insiedr-service.exe with PID {}", child.id());
+                    println!("[Watchdog] Successfully respawned insiedr-service.exe (--console) with PID {}", child.id());
                 }
                 Err(e) => {
                     eprintln!("[Watchdog] Failed to launch insiedr-service.exe ({e}). Retrying in 5 seconds...");

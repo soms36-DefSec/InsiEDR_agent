@@ -2,8 +2,7 @@
 setlocal EnableDelayedExpansion
 
 :: ==============================================================
-:: InsiEDR Enterprise Native Sensor - Silent Service Installer
-:: SASTRA University Lab & Campus Production Deployment
+:: InsiEDR Enterprise Native Sensor - Single-Service & Least-Privilege Installer
 :: ==============================================================
 
 echo ==========================================================
@@ -11,98 +10,139 @@ echo    InsiEDR Enterprise Windows Native Sensor Installer
 echo ==========================================================
 echo.
 
-:: 1. Verify Administrative Privileges
 echo [*] Checking Administrator Privileges...
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [-] ERROR: Administrator privileges required!
-    echo [!] Right-click install.bat and select "Run as administrator".
-    echo.
-    pause
     exit /b 1
 )
-echo [✓] Administrator privileges confirmed.
+echo [+] Administrator privileges confirmed.
 
-:: 2. Set Destination Directories
 set "INSTALL_DIR=C:\Program Files\InsiEDR"
 set "DATA_DIR=C:\ProgramData\InsiEDR"
+set "SERVICE_ACCOUNT=LocalSystem"
+set "ARG_SERVER_URL="
+set "ARG_AES_KEY="
+set "ARG_ENROLL_TOKEN="
+set "ARG_ED25519_PUBKEY="
 
-echo [*] Target Installation Directory: %INSTALL_DIR%
-echo [*] Local Spool and Cache Directory:  %DATA_DIR%
+:parse_args
+if "%~1"=="" goto args_done
+if /I "%~1"=="--local-service" (
+    set "SERVICE_ACCOUNT=NT AUTHORITY\LocalService"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--server-url" (
+    set "ARG_SERVER_URL=%~2"
+    shift
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--aes-key" (
+    set "ARG_AES_KEY=%~2"
+    shift
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--enrollment-token" (
+    set "ARG_ENROLL_TOKEN=%~2"
+    shift
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--ed25519-pubkey" (
+    set "ARG_ED25519_PUBKEY=%~2"
+    shift
+    shift
+    goto parse_args
+)
+shift
+goto parse_args
 
-:: 3. Gracefully Stop and Clean Existing Instances (if already installed)
+:args_done
+if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
+    echo [!] WARNING: --local-service mode restricts Security EventLog, ETW Kernel Sessions, and NTFS USN Journal access
+    echo     unless SeSecurityPrivilege and Event Log Readers / Performance Log Users memberships are provisioned.
+)
+
 echo [*] Cleaning up any previous running instances...
 sc stop InsiEDR >nul 2>&1
+timeout /t 2 /nobreak >nul
 sc delete InsiEDR >nul 2>&1
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
 reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /f >nul 2>&1
 taskkill /F /IM insiedr-service.exe >nul 2>&1
 taskkill /F /IM insiedr-broker.exe >nul 2>&1
 taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
 
-:: 4. Create Directories
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 if not exist "%DATA_DIR%" mkdir "%DATA_DIR%"
 
-:: 5. Copy Production Executables and Configuration
-echo [*] Deploying native sensor binaries and configuration...
+echo [*] Deploying native sensor binaries and updater...
 copy /Y "%~dp0insiedr-service.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0insiedr-broker.exe" "%INSTALL_DIR%\" >nul
-copy /Y "%~dp0insiedr-watchdog.exe" "%INSTALL_DIR%\" >nul
-copy /Y "%~dp0agent_config.json" "%INSTALL_DIR%\" >nul
-powershell -NoProfile -Command "$j = (Get-Content '%INSTALL_DIR%\agent_config.json' -Raw) | ConvertFrom-Json; $j.agent_id = 'AGENT-%COMPUTERNAME%'; Set-Content '%INSTALL_DIR%\agent_config.json' ($j | ConvertTo-Json)" >nul 2>&1
+if exist "%~dp0insiedr-watchdog.exe" copy /Y "%~dp0insiedr-watchdog.exe" "%INSTALL_DIR%\" >nul
+if exist "%~dp0insiedr-updater.exe" copy /Y "%~dp0insiedr-updater.exe" "%INSTALL_DIR%\" >nul
+if exist "%INSTALL_DIR%\agent_config.json" del /F /Q "%INSTALL_DIR%\agent_config.json" >nul 2>&1
+
+if not exist "%DATA_DIR%\agent_config.json" (
+    copy /Y "%~dp0agent_config.json" "%DATA_DIR%\agent_config.json" >nul
+)
+powershell -NoProfile -Command "$cfgPath = '%DATA_DIR%\agent_config.json'; $j = (Get-Content $cfgPath -Raw) | ConvertFrom-Json; $j.agent_id = 'AGENT-' + $env:COMPUTERNAME; if ('%ARG_SERVER_URL%' -ne '') { $j.server_url = '%ARG_SERVER_URL%' }; if ('%ARG_AES_KEY%' -ne '') { $j.aes_key_base64 = '%ARG_AES_KEY%' }; if ('%ARG_ENROLL_TOKEN%' -ne '') { $j.enrollment_token = '%ARG_ENROLL_TOKEN%' }; if ('%ARG_ED25519_PUBKEY%' -ne '') { $j.ed25519_public_key_hex = '%ARG_ED25519_PUBKEY%' }; Set-Content $cfgPath ($j | ConvertTo-Json -Depth 10)" >nul 2>&1
+if "%ARG_AES_KEY%"=="" (
+    echo [!] NOTICE: Verify "%DATA_DIR%\agent_config.json" contains your site server_url, aes_key_base64, and enrollment_token before starting telemetry.
+)
 if exist "%~dp0insiedr_amsi.dll" (
     copy /Y "%~dp0insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
     regsvr32 /s "%INSTALL_DIR%\insiedr_amsi.dll" >nul 2>&1
-    echo [✓] InsiEDR AMSI Security Provider registered.
+    echo [+] InsiEDR AMSI Security Provider registered.
 )
 
 if not exist "%INSTALL_DIR%\insiedr-service.exe" (
     echo [-] ERROR: Failed to copy insiedr-service.exe to %INSTALL_DIR%.
-    pause
     exit /b 1
 )
 
-:: 6. Apply Anti-Tamper DACL Permissions
-echo [*] Hardening directory permissions...
-icacls "%INSTALL_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "Users:(OI)(CI)RX" >nul 2>&1
-icacls "%DATA_DIR%" /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "Users:(OI)(CI)M" >nul 2>&1
+echo [*] Applying hardened least-privilege ACLs...
+icacls "%INSTALL_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "NT AUTHORITY\LocalService:(OI)(CI)RX" /grant "Users:(OI)(CI)RX" >nul 2>&1
+icacls "%DATA_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" >nul 2>&1
 
-:: 7. Register Privileged Boot Services (Automatic Startup on every Boot as NT AUTHORITY\SYSTEM)
-echo [*] Registering InsiEDR privileged boot tasks...
-schtasks /create /tn "InsiEDR" /tr "\"%INSTALL_DIR%\insiedr-service.exe\"" /sc onstart /ru "NT AUTHORITY\SYSTEM" /rl HIGHEST /f >nul 2>&1
-schtasks /create /tn "InsiEDR-Watchdog" /tr "\"%INSTALL_DIR%\insiedr-watchdog.exe\"" /sc onstart /ru "NT AUTHORITY\SYSTEM" /rl HIGHEST /f >nul 2>&1
-schtasks /create /tn "InsiEDR-Broker" /tr "\"%INSTALL_DIR%\insiedr-broker.exe\"" /sc onlogon /rl HIGHEST /f >nul 2>&1
-reg add "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /t REG_SZ /d "\"%INSTALL_DIR%\insiedr-service.exe\"" /f >nul 2>&1
+echo [*] Registering single InsiEDR service (%SERVICE_ACCOUNT%) under Windows SCM and unprivileged per-session broker...
+sc create InsiEDR binPath= "\"%INSTALL_DIR%\insiedr-service.exe\"" start= auto obj= "%SERVICE_ACCOUNT%" DisplayName= "InsiEDR Security Sensor"
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Failed to register InsiEDR Windows service under SCM. Installation failed.
+    exit /b 1
+)
+sc failure InsiEDR reset= 86400 actions= restart/5000/restart/10000/restart/30000 >nul 2>&1
 
-:: 8. Launch InsiEDR Sensor in Background (Hidden Window)
-echo [*] Starting InsiEDR Sensor in background...
-schtasks /run /tn "InsiEDR" >nul 2>&1
-powershell -Command "Start-Process -FilePath '%INSTALL_DIR%\insiedr-service.exe' -WindowStyle Hidden" >nul 2>&1
-powershell -Command "Start-Process -FilePath '%INSTALL_DIR%\insiedr-broker.exe' -WindowStyle Hidden" >nul 2>&1
-timeout /t 3 /nobreak >nul
-
-:: 9. Verify Running State
-tasklist /FI "IMAGENAME eq insiedr-service.exe" | findstr /i "insiedr-service.exe" >nul
-if %errorlevel% equ 0 (
-    echo.
-    echo ==========================================================
-    echo  [✓] SUCCESS: InsiEDR Sensor is ACTIVE and RUNNING!
-    echo ==========================================================
-    echo  • Endpoint ID:       AGENT-%COMPUTERNAME% (Auto-Assigned)
-    echo  • Mode:              Silent Background Process (Hidden Window)
-    echo  • Startup:           Automatic on every boot / login
-    echo  • CPU Limit:         Hardware-capped at 3.00%%
-    echo  • Local Spool:       %DATA_DIR%\spool.db
-    echo  • Configuration:     %INSTALL_DIR%\agent_config.json
-    echo.
-    echo Telemetry and Keystroke Biometrics are now streaming to the server.
-    echo You can manage and monitor this endpoint from the Web Dashboard (http://172.16.22.198).
-    echo.
-) else (
-    echo.
-    echo [!] Process check:
-    tasklist /FI "IMAGENAME eq insiedr*"
+sc start InsiEDR
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Failed to start InsiEDR Windows service under SCM. Installation failed.
+    exit /b 1
 )
 
-pause
+if exist "%INSTALL_DIR%\insiedr-updater.exe" (
+    "%INSTALL_DIR%\insiedr-updater.exe" --check-service --service-name InsiEDR --expected-version 2.0.0 --timeout-secs 30
+    if %errorlevel% neq 0 (
+        echo [-] ERROR: InsiEDR service failed post-start SCM running/version health verification. Installation failed.
+        sc stop InsiEDR >nul 2>&1
+        exit /b 1
+    )
+) else (
+    echo [-] ERROR: Missing insiedr-updater.exe required for service version verification.
+    sc stop InsiEDR >nul 2>&1
+    exit /b 1
+)
+
+:: Unprivileged interactive per-session broker (no /rl HIGHEST elevation, runs cleanly per Console/RDP logon)
+schtasks /create /tn "InsiEDR-Broker" /tr "\"%INSTALL_DIR%\insiedr-broker.exe\"" /sc onlogon /f
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Failed registering InsiEDR-Broker scheduled task.
+    exit /b 1
+)
+
+echo [+] Deployment complete: SCM service running + version verified + least-privilege interactive broker configured.
+exit /b 0

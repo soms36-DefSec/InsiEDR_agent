@@ -5,10 +5,11 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_RECORD, TRACE_EVENT_INFO, PROPERTY_DATA_DESCRIPTOR,
     TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize,
 };
-use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwImageLoad, EtwProcessStart, EtwProcessStop};
+use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwProcessStart, EtwProcessStop};
 
 pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2ad6_0e1b_42e0_a572_18645b2a2626);
 pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c950233_bece_49a9_b6e4_9ae8d41c61f1);
+pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
 
 #[derive(Debug, Clone)]
 pub enum EtwPropertyValue {
@@ -85,7 +86,10 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
     let provider_id = rec.EventHeader.ProviderId;
     let event_id = rec.EventHeader.EventDescriptor.Id;
 
-    if provider_id != KERNEL_PROCESS_GUID && provider_id != DNS_CLIENT_GUID {
+    if provider_id != KERNEL_PROCESS_GUID
+        && provider_id != DNS_CLIENT_GUID
+        && provider_id != KERNEL_FILE_GUID
+    {
         return None;
     }
 
@@ -200,7 +204,18 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         }
     }
 
-    let timestamp = Utc::now();
+    let timestamp = {
+        const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+        let ft = rec.EventHeader.TimeStamp;
+        if ft > UNIX_EPOCH_FILETIME {
+            let since_unix_100ns = ft - UNIX_EPOCH_FILETIME;
+            let secs = since_unix_100ns / 10_000_000;
+            let nsecs = ((since_unix_100ns % 10_000_000) * 100) as u32;
+            chrono::DateTime::<Utc>::from_timestamp(secs, nsecs).unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        }
+    };
 
     // Map according to Provider and Event ID
     if provider_id == KERNEL_PROCESS_GUID {
@@ -306,6 +321,42 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         } else {
             None
         }
+    } else if provider_id == KERNEL_FILE_GUID {
+        let op = match event_id {
+            10 | 12 | 30 => EtwFileOp::Create,
+            15 => EtwFileOp::Read,
+            16 => EtwFileOp::Write,
+            19 | 27 => EtwFileOp::Rename,
+            26 => EtwFileOp::Delete,
+            14 | 25 => EtwFileOp::Close,
+            _ => return None,
+        };
+        let pid = rec.EventHeader.ProcessId;
+        let file_path = map
+            .get("FileName")
+            .or_else(|| map.get("OpenPath"))
+            .or_else(|| map.get("FilePath"))
+            .map(|v| v.as_string())
+            .unwrap_or_default();
+        let file_key = map.get("FileKey").map(|v| v.as_u64()).unwrap_or(0);
+        let file_object = map.get("FileObject").map(|v| v.as_u64()).unwrap_or(0);
+        let io_size = map
+            .get("IoSize")
+            .or_else(|| map.get("TransferSize"))
+            .map(|v| v.as_u64())
+            .unwrap_or(0);
+        if file_path.is_empty() && file_key == 0 && file_object == 0 {
+            return None;
+        }
+        Some(EtwEvent::FileIo(EtwFileIo {
+            pid,
+            op,
+            file_path,
+            file_key,
+            file_object,
+            io_size,
+            timestamp,
+        }))
     } else {
         None
     }

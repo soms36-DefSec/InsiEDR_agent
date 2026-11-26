@@ -27,6 +27,10 @@ path = "src/bin/insiedr-broker.rs"
 name = "insiedr-watchdog"
 path = "src/bin/insiedr-watchdog.rs"
 
+[[bin]]
+name = "insiedr-updater"
+path = "src/bin/insiedr-updater.rs"
+
 [dependencies]
 # Windows API bindings
 windows = { version = "0.58", features = [
@@ -77,6 +81,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
+zstd = "0.13"
 
 # Logging
 log = "0.4"

@@ -1,7 +1,10 @@
 pub mod config;
-pub mod governor;
 pub mod defense;
+pub mod diagnostics;
+pub mod governor;
 pub mod ipc;
 pub mod privileges;
 pub mod session;
 pub mod state_cache;
+pub mod updater;
+pub mod window;

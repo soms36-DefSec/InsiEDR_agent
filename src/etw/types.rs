@@ -37,6 +37,28 @@ pub struct EtwDnsQuery {
     pub timestamp: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EtwFileOp {
+    Create,
+    Read,
+    Write,
+    Rename,
+    Delete,
+    Close,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtwFileIo {
+    pub pid: u32,
+    pub op: EtwFileOp,
+    pub file_path: String,
+    pub file_key: u64,
+    pub file_object: u64,
+    pub io_size: u64,
+    pub timestamp: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum EtwEvent {
@@ -44,4 +66,5 @@ pub enum EtwEvent {
     ProcessStop(EtwProcessStop),
     ImageLoad(EtwImageLoad),
     DnsQuery(EtwDnsQuery),
+    FileIo(EtwFileIo),
 }

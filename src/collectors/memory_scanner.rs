@@ -1,8 +1,12 @@
 use super::Collector;
+use crate::core::session::ProcessRegistry;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -25,6 +29,11 @@ pub struct MemoryThreat {
     pub details: String,
 }
 
+enum ScanProcessOutcome {
+    Scanned(Vec<MemoryThreat>),
+    AccessDenied,
+}
+
 pub struct MemoryScannerCollector;
 
 impl MemoryScannerCollector {
@@ -32,15 +41,14 @@ impl MemoryScannerCollector {
         Self
     }
 
-    fn scan_process_memory(&self, pid: u32, process_name: &str) -> Vec<MemoryThreat> {
+    fn scan_process_memory_checked(&self, pid: u32, process_name: &str) -> ScanProcessOutcome {
         let mut threats = Vec::new();
 
         unsafe {
             let handle_res = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
-            if handle_res.is_err() {
-                return threats;
-            }
-            let handle = handle_res.unwrap();
+            let Ok(handle) = handle_res else {
+                return ScanProcessOutcome::AccessDenied;
+            };
 
             let mut address: usize = 0x10000; // Start above null page
             let max_user_address: usize = if usize::BITS == 64 {
@@ -171,13 +179,41 @@ impl MemoryScannerCollector {
             let _ = CloseHandle(handle);
         }
 
-        threats
+        ScanProcessOutcome::Scanned(threats)
+    }
+
+    #[allow(dead_code)]
+    fn scan_process_memory(&self, pid: u32, process_name: &str) -> Vec<MemoryThreat> {
+        match self.scan_process_memory_checked(pid, process_name) {
+            ScanProcessOutcome::Scanned(t) => t,
+            ScanProcessOutcome::AccessDenied => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MemIncidentRecord {
+    incident_id: String,
+    first_seen_at: String,
+    last_seen_at: String,
+    occurrence_count: u64,
+}
+
+static MEM_INCIDENTS: OnceLock<Mutex<HashMap<String, MemIncidentRecord>>> = OnceLock::new();
+
+fn mem_incidents() -> &'static Mutex<HashMap<String, MemIncidentRecord>> {
+    MEM_INCIDENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl Default for MemoryScannerCollector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Collector for MemoryScannerCollector {
-    fn name(&self) -> &'static str {
-        "memory-scanner"
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::MemoryScanner
     }
 
     fn collect(&self) -> CollectorResult {
@@ -190,6 +226,7 @@ impl Collector for MemoryScannerCollector {
 
         let my_pid = std::process::id();
         let mut targets_to_scan = Vec::new();
+        let mut scan_capped = false;
 
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -208,12 +245,11 @@ impl Collector for MemoryScannerCollector {
                         // Target high-risk candidates, excluding system and self process
                         let is_priority = high_risk_targets.iter().any(|&t| exe_name.contains(t));
                         if is_priority && entry.th32ProcessID > 4 && entry.th32ProcessID != my_pid {
+                            if targets_to_scan.len() >= 25 {
+                                scan_capped = true;
+                                break;
+                            }
                             targets_to_scan.push((entry.th32ProcessID, exe_name));
-                        }
-
-                        // Cap to 25 target processes per cycle to strictly adhere to governor cap
-                        if targets_to_scan.len() >= 25 {
-                            break;
                         }
 
                         if Process32NextW(snapshot, &mut entry).is_err() {
@@ -229,41 +265,104 @@ impl Collector for MemoryScannerCollector {
         let mut unbacked_count = 0;
         let mut reflective_pe_count = 0;
         let mut hollowing_count = 0;
+        let mut skipped_inaccessible = 0usize;
 
         for (pid, name) in &targets_to_scan {
-            let proc_threats = self.scan_process_memory(*pid, name);
-            for t in proc_threats {
-                if t.threat_type.contains("Reflective PE") {
-                    reflective_pe_count += 1;
-                } else if t.threat_type.contains("Hollowing") {
-                    hollowing_count += 1;
-                } else if t.threat_type.contains("Unbacked") {
-                    unbacked_count += 1;
+            match self.scan_process_memory_checked(*pid, name) {
+                ScanProcessOutcome::AccessDenied => {
+                    skipped_inaccessible += 1;
                 }
-                all_threats.push(t);
+                ScanProcessOutcome::Scanned(proc_threats) => {
+                    for t in proc_threats {
+                        if t.threat_type.contains("Reflective PE") {
+                            reflective_pe_count += 1;
+                        } else if t.threat_type.contains("Hollowing") {
+                            hollowing_count += 1;
+                        } else if t.threat_type.contains("Unbacked") {
+                            unbacked_count += 1;
+                        }
+                        all_threats.push(t);
+                    }
+                }
             }
         }
 
         let threats_detected = !all_threats.is_empty();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let proc_guard = ProcessRegistry::global().lock().ok();
+        let mut active_keys = std::collections::HashSet::new();
+        let mut open_incident_ids = Vec::new();
+        let mut enriched_sample = Vec::new();
 
-        CollectorResult::success(
+        if let Ok(mut inc_map) = mem_incidents().lock() {
+            for t in &all_threats {
+                let p_info = proc_guard.as_deref().and_then(|r| r.resolve_at(t.pid, now_ms));
+                let proc_key = p_info
+                    .as_ref()
+                    .map(|p| p.process_guid.clone())
+                    .unwrap_or_else(|| format!("{}:{}", t.pid, t.process_name));
+                let k = format!("{}:{}", proc_key, t.base_address);
+                active_keys.insert(k.clone());
+                let entry = inc_map.entry(k).or_insert_with(|| MemIncidentRecord {
+                    incident_id: format!("mem-{}", Uuid::new_v4()),
+                    first_seen_at: now.clone(),
+                    last_seen_at: now.clone(),
+                    occurrence_count: 0,
+                });
+                entry.last_seen_at = now.clone();
+                entry.occurrence_count = entry.occurrence_count.saturating_add(1);
+                if !open_incident_ids.contains(&entry.incident_id) {
+                    open_incident_ids.push(entry.incident_id.clone());
+                }
+                if enriched_sample.len() < 10 {
+                    enriched_sample.push(json!({
+                        "event_id": Uuid::new_v4().to_string(),
+                        "incident_id": entry.incident_id,
+                        "first_seen_at": entry.first_seen_at,
+                        "last_seen_at": entry.last_seen_at,
+                        "occurrence_count": entry.occurrence_count,
+                        "pid": t.pid,
+                        "process_guid": p_info.as_ref().map(|p| p.process_guid.clone()),
+                        "process_name": t.process_name,
+                        "user_name": p_info.as_ref().and_then(|p| p.user_name.clone()),
+                        "session_id": p_info.as_ref().and_then(|p| p.session_id),
+                        "base_address": t.base_address,
+                        "region_size": t.region_size,
+                        "threat_type": t.threat_type,
+                        "details": t.details,
+                    }));
+                }
+            }
+            // Clear resolved/terminated processes cleanly
+            inc_map.retain(|k, _| active_keys.contains(k));
+        }
+
+        let partial = scan_capped || skipped_inaccessible > 0;
+        let mut res = CollectorResult::success(
             self.name(),
             now,
             json!({
-                "target_processes_scanned": targets_to_scan.len(),
+                "target_processes_scanned": targets_to_scan.len().saturating_sub(skipped_inaccessible),
+                "skipped_inaccessible_processes": skipped_inaccessible,
+                "scan_capped": scan_capped,
                 "threats_detected": threats_detected,
                 "unbacked_executable_regions": unbacked_count,
                 "reflective_pe_injections": reflective_pe_count,
                 "phantom_hollowed_mappings": hollowing_count,
-                "sample_threats": all_threats.iter().take(10).collect::<Vec<_>>()
+                "open_incident_ids": open_incident_ids,
+                "sample_threats": enriched_sample,
             }),
             QualityFlags {
-                exact: true,
-                partial: false,
+                exact: !partial,
+                partial,
                 elevated: true,
                 heuristic: false,
             },
-        )
+        );
+        if threats_detected {
+            res.status = "critical".to_string();
+        }
+        res
     }
 }
 

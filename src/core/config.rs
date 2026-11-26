@@ -4,6 +4,30 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressProfile {
+    Default,
+    Strict,
+}
+
+impl EgressProfile {
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("strict") {
+            Self::Strict
+        } else {
+            Self::Default
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ConfigFile {
     pub server_url: Option<String>,
@@ -18,6 +42,30 @@ pub struct ConfigFile {
     pub telemetry_optimization_enabled: Option<bool>,
     pub autonomous_containment_enabled: Option<bool>,
     pub spool_db_path: Option<String>,
+    pub agent_token: Option<String>,
+    pub enrollment_token: Option<String>,
+    pub use_batch_ingest: Option<bool>,
+    pub batch_max_events: Option<usize>,
+    pub batch_max_uncompressed_bytes: Option<usize>,
+    pub batch_flush_interval_ms: Option<u64>,
+    pub batch_flush_jitter_ms: Option<u64>,
+    pub compression_level: Option<i32>,
+    pub spool_max_size_mb: Option<usize>,
+    pub spool_high_watermark_percent: Option<u8>,
+    pub spool_critical_watermark_percent: Option<u8>,
+    pub window_interval_secs: Option<u64>,
+    pub checkpoint_interval_secs: Option<u64>,
+    pub receipt_retention_hours: Option<u64>,
+    pub approved_usb_ids: Option<Vec<String>>,
+    pub egress_profile: Option<String>,
+    pub recovery_packing_enabled: Option<bool>,
+    pub recovery_pack_max_windows: Option<usize>,
+    pub critical_lane_min_interval_ms: Option<u64>,
+    pub keystroke_biometrics_enabled: Option<bool>,
+    pub corporate_domains: Option<Vec<String>>,
+    pub redact_command_lines: Option<bool>,
+    pub policy_matrix_path: Option<String>,
+    pub ed25519_public_key_hex: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +84,31 @@ pub struct AgentConfig {
     pub telemetry_optimization_enabled: bool,
     pub autonomous_containment_enabled: bool,
     pub spool_db_path: String,
+    pub agent_token: Option<String>,
+    pub enrollment_token: Option<String>,
+    pub use_batch_ingest: bool,
+    pub batch_max_events: usize,
+    pub batch_max_uncompressed_bytes: usize,
+    pub batch_flush_interval_ms: u64,
+    pub batch_flush_jitter_ms: u64,
+    pub compression_level: i32,
+    pub spool_max_size_mb: usize,
+    pub spool_high_watermark_percent: u8,
+    pub spool_critical_watermark_percent: u8,
+    pub window_interval_secs: u64,
+    pub checkpoint_interval_secs: u64,
+    pub receipt_retention_hours: u64,
+    pub approved_usb_ids: Vec<String>,
+    pub egress_profile: EgressProfile,
+    pub recovery_packing_enabled: bool,
+    pub recovery_pack_max_windows: usize,
+    pub critical_lane_min_interval_ms: u64,
+    pub keystroke_biometrics_enabled: bool,
+    pub corporate_domains: Vec<String>,
+    pub redact_command_lines: bool,
+    pub loaded_config_path: Option<PathBuf>,
+    pub policy_matrix_path: String,
+    pub ed25519_public_key_hex: Option<String>,
 }
 
 impl AgentConfig {
@@ -59,20 +132,22 @@ impl AgentConfig {
         } else {
             vec![
                 env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from),
+                Some(PathBuf::from(r"C:\ProgramData\InsiEDR\agent_config.json")),
                 Some(PathBuf::from("agent_config.json")),
                 env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("agent_config.json"))),
                 Some(PathBuf::from(r"C:\Program Files\InsiEDR\agent_config.json")),
-                Some(PathBuf::from(r"C:\ProgramData\InsiEDR\agent_config.json")),
             ]
         };
 
         let mut file_cfg = ConfigFile::default();
+        let mut loaded_config_path: Option<PathBuf> = None;
         for opt in candidate_paths.into_iter().flatten() {
             if opt.is_file() {
                 if let Ok(content) = fs::read_to_string(&opt) {
                     if let Ok(parsed) = serde_json::from_str::<ConfigFile>(&content) {
                         println!("[Config] Loaded configuration from {}", opt.display());
                         file_cfg = parsed;
+                        loaded_config_path = Some(opt);
                         break;
                     }
                 }
@@ -128,9 +203,170 @@ impl AgentConfig {
             .or_else(|| env::var("INSIEDR_AUTONOMOUS_CONTAINMENT").ok().and_then(|s| s.parse().ok()))
             .unwrap_or(false);
 
+        let agent_token = file_cfg.agent_token
+            .or_else(|| env::var("INSIEDR_AGENT_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let enrollment_token = file_cfg.enrollment_token
+            .or_else(|| env::var("INSIEDR_ENROLLMENT_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let use_batch_ingest = file_cfg.use_batch_ingest
+            .or_else(|| env::var("INSIEDR_USE_BATCH_INGEST").ok().map(|s| {
+                let low = s.trim().to_ascii_lowercase();
+                low == "1" || low == "true" || low == "yes"
+            }))
+            .unwrap_or(true);
+
+        let batch_max_events = file_cfg.batch_max_events
+            .or_else(|| env::var("INSIEDR_BATCH_MAX_EVENTS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(500)
+            .clamp(1, 1000);
+
+        let batch_max_uncompressed_bytes = file_cfg.batch_max_uncompressed_bytes
+            .or_else(|| env::var("INSIEDR_BATCH_MAX_BYTES").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(1_048_576)
+            .clamp(4096, 8 * 1024 * 1024);
+
+        let batch_flush_interval_ms = file_cfg.batch_flush_interval_ms
+            .or_else(|| env::var("INSIEDR_BATCH_FLUSH_MS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(2000)
+            .clamp(100, 300_000);
+
+        let batch_flush_jitter_ms = file_cfg.batch_flush_jitter_ms
+            .or_else(|| env::var("INSIEDR_BATCH_JITTER_MS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(500)
+            .min(30_000);
+
+        let compression_level = file_cfg.compression_level
+            .or_else(|| env::var("INSIEDR_ZSTD_LEVEL").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(3)
+            .clamp(1, 19);
+
+        let spool_max_size_mb = file_cfg.spool_max_size_mb
+            .or_else(|| env::var("INSIEDR_SPOOL_MAX_MB").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(1024)
+            .max(1);
+
+        let spool_high_watermark_percent = file_cfg.spool_high_watermark_percent.unwrap_or(75).clamp(10, 95);
+        let spool_critical_watermark_percent = file_cfg.spool_critical_watermark_percent
+            .unwrap_or(90)
+            .clamp(spool_high_watermark_percent, 99);
+
+        let window_interval_secs = file_cfg.window_interval_secs
+            .or_else(|| env::var("INSIEDR_WINDOW_SECS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(crate::core::window::WINDOW_DURATION_SECS as u64)
+            .clamp(60, 3600);
+
+        let checkpoint_interval_secs = file_cfg.checkpoint_interval_secs
+            .or_else(|| env::var("INSIEDR_CHECKPOINT_SECS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(crate::core::window::DEFAULT_CHECKPOINT_INTERVAL_SECS)
+            .clamp(1, 60);
+
+        let receipt_retention_hours = file_cfg.receipt_retention_hours
+            .or_else(|| env::var("INSIEDR_RECEIPT_RETENTION_HOURS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(48)
+            .clamp(24, 720);
+
+        let approved_usb_ids = file_cfg
+            .approved_usb_ids
+            .or_else(|| {
+                env::var("INSIEDR_APPROVED_USB_IDS").ok().map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        let egress_profile = file_cfg
+            .egress_profile
+            .or_else(|| env::var("INSIEDR_EGRESS_PROFILE").ok())
+            .map(|s| EgressProfile::parse(&s))
+            .unwrap_or(EgressProfile::Default);
+
+        let recovery_packing_enabled = file_cfg
+            .recovery_packing_enabled
+            .or_else(|| {
+                env::var("INSIEDR_RECOVERY_PACKING").ok().map(|v| {
+                    let low = v.trim().to_ascii_lowercase();
+                    low == "1" || low == "true" || low == "yes"
+                })
+            })
+            .unwrap_or(true);
+
+        let recovery_pack_max_windows = file_cfg
+            .recovery_pack_max_windows
+            .or_else(|| env::var("INSIEDR_RECOVERY_MAX_WINDOWS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(9)
+            .clamp(1, 9);
+
+        let critical_lane_min_interval_ms = file_cfg
+            .critical_lane_min_interval_ms
+            .or_else(|| env::var("INSIEDR_CRITICAL_MIN_INTERVAL_MS").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(1000)
+            .clamp(100, 60_000);
+
+        let keystroke_biometrics_enabled = file_cfg
+            .keystroke_biometrics_enabled
+            .or_else(|| {
+                env::var("INSIEDR_KEYSTROKE_BIOMETRICS_ENABLED")
+                    .ok()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            })
+            .unwrap_or(false);
+
+        let corporate_domains = file_cfg
+            .corporate_domains
+            .or_else(|| {
+                env::var("INSIEDR_CORPORATE_DOMAINS").ok().map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        let redact_command_lines = file_cfg
+            .redact_command_lines
+            .or_else(|| {
+                env::var("INSIEDR_REDACT_COMMAND_LINES")
+                    .ok()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            })
+            .unwrap_or(true);
+
+        let policy_matrix_path = file_cfg
+            .policy_matrix_path
+            .or_else(|| env::var("INSIEDR_POLICY_MATRIX_PATH").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if let Some(ref cfg_p) = loaded_config_path {
+                    if let Some(dir) = cfg_p.parent() {
+                        if !dir.as_os_str().is_empty() {
+                            return dir.join("policy_matrix.json").to_string_lossy().to_string();
+                        }
+                    }
+                }
+                "policy_matrix.json".to_string()
+            });
+
+        let ed25519_public_key_hex = file_cfg
+            .ed25519_public_key_hex
+            .or_else(|| env::var("INSIEDR_ED25519_PUBKEY_HEX").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         // Parse AES Key: strictly required in production
         let b64_candidate = file_cfg.aes_key_base64
-            .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok());
+            .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let aes_key_bytes = if let Some(b64_str) = b64_candidate {
             let decoded = URL_SAFE.decode(b64_str.trim())
@@ -179,7 +415,89 @@ impl AgentConfig {
             telemetry_optimization_enabled,
             autonomous_containment_enabled,
             spool_db_path,
+            agent_token,
+            enrollment_token,
+            use_batch_ingest,
+            batch_max_events,
+            batch_max_uncompressed_bytes,
+            batch_flush_interval_ms,
+            batch_flush_jitter_ms,
+            compression_level,
+            spool_max_size_mb,
+            spool_high_watermark_percent,
+            spool_critical_watermark_percent,
+            window_interval_secs,
+            checkpoint_interval_secs,
+            receipt_retention_hours,
+            approved_usb_ids,
+            egress_profile,
+            recovery_packing_enabled,
+            recovery_pack_max_windows,
+            critical_lane_min_interval_ms,
+            keystroke_biometrics_enabled,
+            corporate_domains,
+            redact_command_lines,
+            loaded_config_path,
+            policy_matrix_path,
+            ed25519_public_key_hex,
         })
+    }
+
+    pub fn active_config_path(&self) -> Option<PathBuf> {
+        self.loaded_config_path
+            .clone()
+            .or_else(|| env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from))
+    }
+    pub fn redact_secret(s: &str) -> String {
+        if s.is_empty() {
+            String::new()
+        } else {
+            "[REDACTED]".to_string()
+        }
+    }
+
+    /// Atomically persists a newly rotated bearer token/key_id to a config file
+    /// without altering or dropping any locally spooled sealed windows.
+    pub fn rotate_credentials_on_disk(
+        config_path: &std::path::Path,
+        new_agent_token: Option<&str>,
+        new_key_id: Option<&str>,
+        new_aes_key_base64: Option<&str>,
+    ) -> Result<(), String> {
+        let mut cfg_obj: ConfigFile = if config_path.exists() {
+            let raw = fs::read_to_string(config_path)
+                .map_err(|e| format!("Failed reading config for rotation: {e}"))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("Failed parsing config JSON for rotation: {e}"))?
+        } else {
+            ConfigFile::default()
+        };
+        if let Some(tok) = new_agent_token {
+            cfg_obj.agent_token = Some(tok.to_string());
+        }
+        if let Some(kid) = new_key_id {
+            cfg_obj.key_id = Some(kid.to_string());
+        }
+        if let Some(aes) = new_aes_key_base64 {
+            cfg_obj.aes_key_base64 = Some(aes.to_string());
+        }
+        if let Some(parent) = config_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let stage = config_path.with_extension("json.rot_tmp");
+        let bak = config_path.with_extension("json.lkg.bak");
+        let serialized = serde_json::to_string_pretty(&cfg_obj)
+            .map_err(|e| format!("Serialize rotated config failed: {e}"))?;
+        fs::write(&stage, &serialized)
+            .map_err(|e| format!("Write rotated staging config failed: {e}"))?;
+        crate::core::updater::replace_file_atomically(
+            &stage,
+            config_path,
+            config_path.exists().then_some(bak.as_path()),
+        )?;
+        Ok(())
     }
 }
 
@@ -225,8 +543,10 @@ mod tests {
     #[test]
     fn test_config_production_mode_key_check() {
         // Without test fallback, an invalid key must fail
-        let mut file_cfg = ConfigFile::default();
-        file_cfg.aes_key_base64 = Some("invalid-short-key".to_string());
+        let _file_cfg = ConfigFile {
+            aes_key_base64: Some("invalid-short-key".to_string()),
+            ..Default::default()
+        };
         // Decoding invalid base64 or length != 32 must return error
         let decoded = URL_SAFE.decode("invalid-short-key").or_else(|_| STANDARD.decode("invalid-short-key"));
         assert!(decoded.is_err() || decoded.unwrap().len() != 32);

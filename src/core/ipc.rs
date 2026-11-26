@@ -153,6 +153,20 @@ impl NamedPipeServer {
             let _ = DisconnectNamedPipe(self.pipe_handle);
         }
     }
+
+    pub fn write_message(&self, data: &[u8]) -> Result<(), String> {
+        unsafe {
+            let mut bytes_written = 0u32;
+            WriteFile(
+                self.pipe_handle,
+                Some(data),
+                Some(&mut bytes_written),
+                None,
+            )
+            .map_err(|e| format!("Failed to write to named pipe server: {e}"))?;
+            Ok(())
+        }
+    }
 }
 
 impl Drop for NamedPipeServer {
@@ -213,6 +227,39 @@ impl NamedPipeClient {
             .map_err(|e| format!("Failed to write to named pipe: {e}"))?;
 
             Ok(())
+        }
+    }
+
+    pub fn read_message(&self) -> Result<Vec<u8>, String> {
+        const MAX_IPC_RESPONSE: usize = 1024 * 1024;
+        unsafe {
+            let mut message = Vec::new();
+            let mut chunk = vec![0u8; 8192];
+            loop {
+                let mut bytes_read = 0u32;
+                let res = ReadFile(
+                    self.handle,
+                    Some(&mut chunk),
+                    Some(&mut bytes_read),
+                    None,
+                );
+                if bytes_read > 0 {
+                    if message.len() + (bytes_read as usize) > MAX_IPC_RESPONSE {
+                        return Err("IPC response exceeds 1 MiB limit".into());
+                    }
+                    message.extend_from_slice(&chunk[..bytes_read as usize]);
+                }
+                if res.is_ok() {
+                    break;
+                }
+                if let Err(ref e) = res {
+                    if e.code() == ERROR_MORE_DATA.to_hresult() {
+                        continue;
+                    }
+                }
+                return Err("Failed to read response from named pipe".into());
+            }
+            Ok(message)
         }
     }
 }

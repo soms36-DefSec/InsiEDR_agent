@@ -70,6 +70,7 @@ impl TelemetryStateCache {
             "success": result.success,
             "error": result.error,
             "quality": result.quality,
+            "feature_quality": result.feature_quality,
         });
         let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&comparison)?).into();
         let changed = self.entries.get(&result.name).map(|(_, prior)| *prior != fingerprint).unwrap_or(true);

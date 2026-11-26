@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     WNODE_FLAG_TRACED_GUID,
 };
 
-use crate::etw::parser::{parse_event_record, DNS_CLIENT_GUID, KERNEL_PROCESS_GUID};
+use crate::etw::parser::{parse_event_record, DNS_CLIENT_GUID, KERNEL_FILE_GUID, KERNEL_PROCESS_GUID};
 use crate::etw::types::EtwEvent;
 
 const SESSION_NAME_W: PCWSTR = windows::core::w!("InsiEDR-Kernel-Trace");
@@ -118,6 +118,23 @@ impl EtwSession {
                 warn!("EnableTraceEx2 for DNS-Client returned: {:?}", d_res);
             } else {
                 info!("Enabled Microsoft-Windows-DNS-Client ETW provider");
+            }
+
+            // Kernel-File Provider (scoped keywords: Filename | FileIO | Create | Read | Write | DeletePath | RenamePath | CreateNewFile)
+            let f_res = EnableTraceEx2(
+                session_handle,
+                &KERNEL_FILE_GUID,
+                1,
+                4,
+                0x1F30,
+                0,
+                0,
+                None,
+            );
+            if f_res.0 != 0 {
+                warn!("EnableTraceEx2 for Kernel-File returned: {:?}", f_res);
+            } else {
+                info!("Enabled Microsoft-Windows-Kernel-File ETW provider");
             }
         }
 

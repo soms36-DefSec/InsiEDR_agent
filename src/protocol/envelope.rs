@@ -15,6 +15,8 @@ pub struct WireEnvelope {
     pub ciphertext: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encapped_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
 }
 
 impl WireEnvelope {
@@ -34,6 +36,7 @@ impl WireEnvelope {
             nonce: nonce_b64,
             ciphertext: ciphertext_b64,
             encapped_key: None,
+            compression: None,
         }
     }
 
@@ -54,6 +57,12 @@ impl WireEnvelope {
             nonce: nonce_b64,
             ciphertext: ciphertext_b64,
             encapped_key: Some(encapped_key_b64),
+            compression: None,
         }
+    }
+
+    pub fn with_compression(mut self, algo: impl Into<String>) -> Self {
+        self.compression = Some(algo.into());
+        self
     }
 }

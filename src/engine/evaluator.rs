@@ -197,9 +197,83 @@ impl AutonomousEngine {
     }
 }
 
+/// Consumes real-time ETW events for the Autonomous IOA Engine without exiting on
+/// `RecvError::Lagged`, recording missed-event gaps on `EtwCollectorHub` instead.
+pub async fn run_ioa_etw_loop(
+    mut rx: tokio::sync::broadcast::Receiver<crate::etw::EtwEvent>,
+    engine: Arc<AutonomousEngine>,
+    hub: &crate::etw::EtwCollectorHub,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                if let crate::etw::EtwEvent::ProcessStart(ref ps) = event {
+                    if let Some(alert) = engine.evaluate_process_start(ps) {
+                        println!(
+                            "[IOA-ALERT] Autonomous engine detected threat: {} (Rule {})",
+                            alert.rule_name, alert.rule_id
+                        );
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                warn!(
+                    "[ETW-IOA] Receiver lagged by {} events; recording coverage gap and resuming",
+                    missed
+                );
+                hub.record_ioa_lag(missed);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                hub.record_ioa_closed();
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ioa_etw_loop_survives_receiver_lag_and_resumes_detection() {
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let engine = Arc::new(AutonomousEngine::with_dry_run("127.0.0.1".to_string(), true));
+        let hub = crate::etw::EtwCollectorHub::new();
+
+        // Overflow channel capacity (2) before consumer starts to force RecvError::Lagged
+        for pid in 100..105 {
+            let _ = tx.send(crate::etw::EtwEvent::ProcessStart(EtwProcessStart {
+                pid,
+                parent_pid: 1,
+                image_name: "notepad.exe".to_string(),
+                command_line: "notepad.exe".to_string(),
+                user_sid: None,
+                timestamp: Utc::now(),
+            }));
+        }
+
+        // Send an actual malicious command after the overflow burst
+        let _ = tx.send(crate::etw::EtwEvent::ProcessStart(EtwProcessStart {
+            pid: 9999,
+            parent_pid: 1000,
+            image_name: "vssadmin.exe".to_string(),
+            command_line: "vssadmin.exe delete shadows /all /quiet".to_string(),
+            user_sid: None,
+            timestamp: Utc::now(),
+        }));
+        drop(tx);
+
+        run_ioa_etw_loop(rx, engine.clone(), &hub).await;
+
+        let health = hub.peek_health_snapshot();
+        assert!(health.ioa_lagged_events > 0, "Expected lag to be recorded");
+        assert!(health.coverage_gap);
+
+        let alerts = engine.drain_alerts();
+        assert_eq!(alerts.len(), 1, "Loop must resume after lag and catch IOA-001");
+        assert_eq!(alerts[0].rule_id, "IOA-001");
+    }
 
     #[test]
     fn test_autonomous_evaluation_and_rules() {

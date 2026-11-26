@@ -1,21 +1,17 @@
-/// Active session detection utilities for Windows Terminal Services (Console & RDP)
-///
-/// ARCHITECTURAL NOTE: Windows Session 0 Isolation
-/// -----------------------------------------------
-/// On Windows Vista and later, Windows Services run exclusively in Session 0 (non-interactive).
-/// Low-level keyboard hooks (WH_KEYBOARD_LL) installed within Session 0 CANNOT intercept keystrokes
-/// from user desktops in Session 1, 2, or RDP sessions due to UIPI and desktop isolation.
-///
-/// InsiEDR resolves this through a dual-process architecture:
-/// 1. `insiedr-broker`: A lightweight agent process running directly in the interactive user's
-///    session (Session 1+). It runs with standard user privileges, installs the hook, and streams
-///    keystroke timing pairs over local IPC Named Pipe (`IPC_PIPE_NAME`).
-/// 2. `insiedr-service`: The core service in Session 0 that hosts the Named Pipe Server, receives
-///    the biometric timings, correlates with OS-level sensors (ETW, LSASS, USN), and handles transport.
-///
-/// This module provides discovery of who the active user is across both local Console and RDP.
+//! Active session & boot-scoped process identity detection for Windows Terminal Services
+//! (Console, RDP, and Session 0 services).
+//!
+//! Ensures operations are attributed to the initiating process's actual token SID and
+//! WTS session ID across concurrent Console + RDP sessions and across 180s window boundaries,
+//! never substituting the active console user for RDP or background service writes.
 
+use crate::etw::types::EtwProcessStart;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[repr(C)]
 struct WTS_SESSION_INFOW {
@@ -25,9 +21,14 @@ struct WTS_SESSION_INFOW {
 }
 
 const WTS_CURRENT_SERVER_HANDLE: isize = 0;
-const WTS_ACTIVE_STATE: i32 = 0; // WTSActive
+const WTS_ACTIVE_STATE: i32 = 0;
 const WTS_USER_NAME: u32 = 5;
 const _WTS_DOMAIN_NAME: u32 = 7;
+const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16;
+
+const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+pub const MAX_PROCESS_HISTORY_RECORDS: usize = 8192;
+pub const EXITED_PROCESS_RETENTION_MS: i64 = 3_600_000;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -57,7 +58,6 @@ extern "system" {
     fn WTSFreeMemory(p_memory: *mut c_void);
 }
 
-/// Safely queries a UTF-16 string property for a specific WTS session ID.
 unsafe fn query_wts_string(session_id: u32, info_class: u32) -> Option<String> {
     let mut buffer: *mut u16 = std::ptr::null_mut();
     let mut bytes_returned: u32 = 0;
@@ -91,12 +91,31 @@ unsafe fn query_wts_string(session_id: u32, info_class: u32) -> Option<String> {
     None
 }
 
-/// Safely queries the Terminal Services Session ID for an arbitrary process ID.
+unsafe fn query_wts_u16(session_id: u32, info_class: u32) -> Option<u16> {
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let mut bytes_returned: u32 = 0;
+    let res = WTSQuerySessionInformationW(
+        WTS_CURRENT_SERVER_HANDLE,
+        session_id,
+        info_class,
+        &mut buffer,
+        &mut bytes_returned,
+    );
+    let val = if res != 0 && !buffer.is_null() && bytes_returned >= 2 {
+        Some(*buffer)
+    } else {
+        None
+    };
+    if !buffer.is_null() {
+        WTSFreeMemory(buffer as *mut _);
+    }
+    val
+}
+
 pub fn get_process_session_id(pid: u32, p_session_id: &mut u32) -> bool {
     unsafe { ProcessIdToSessionId(pid, p_session_id as *mut u32) != 0 }
 }
 
-/// Get the Terminal Services Session ID of the current process.
 pub fn get_current_process_session_id() -> u32 {
     let mut session_id = 0u32;
     if get_process_session_id(unsafe { GetCurrentProcessId() }, &mut session_id) {
@@ -106,22 +125,16 @@ pub fn get_current_process_session_id() -> u32 {
     }
 }
 
-/// Returns true if the calling process is executing in Windows Session 0 (non-interactive service session).
 pub fn is_session_zero() -> bool {
     get_current_process_session_id() == 0
 }
 
-/// Safely queries the active username for a specific session ID.
 pub fn get_session_username(session_id: u32) -> Option<String> {
     unsafe { query_wts_string(session_id, WTS_USER_NAME) }
 }
 
-/// Query the username of the user currently active in an interactive session.
-/// Prioritizes the physical console session attached to the local keyboard/display,
-/// falling back to active remote desktop / terminal server sessions.
 pub fn get_active_interactive_session_user() -> Option<String> {
     unsafe {
-        // 1. Direct physical console session check first (local workstation user)
         let console_id = WTSGetActiveConsoleSessionId();
         if console_id != 0xFFFF_FFFF && console_id != 0 {
             if let Some(user) = query_wts_string(console_id, WTS_USER_NAME) {
@@ -129,15 +142,12 @@ pub fn get_active_interactive_session_user() -> Option<String> {
             }
         }
 
-        // 2. Enumerate active non-zero sessions (RDP or secondary interactive sessions)
         let mut session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
 
         if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut session_info, &mut count) != 0 {
             if !session_info.is_null() && count > 0 {
                 let sessions = std::slice::from_raw_parts(session_info, count as usize);
-
-                // Find active interactive session (skip Session 0 non-interactive service session)
                 for s in sessions {
                     if s.session_id != 0 && s.state == WTS_ACTIVE_STATE {
                         if let Some(user) = query_wts_string(s.session_id, WTS_USER_NAME) {
@@ -154,9 +164,733 @@ pub fn get_active_interactive_session_user() -> Option<String> {
     None
 }
 
-/// Convenience alias maintaining backwards compatibility
 pub fn get_active_console_username() -> Option<String> {
     get_active_interactive_session_user()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActiveWtsSession {
+    pub session_id: u32,
+    pub username: String,
+    pub session_type: SessionType,
+}
+
+/// Enumerates all active non-Session-0 WTS sessions with usernames and Console/RDP classification.
+pub fn enumerate_active_wts_sessions() -> Vec<ActiveWtsSession> {
+    let mut sessions = Vec::new();
+    unsafe {
+        let mut session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut session_info, &mut count)
+            != 0
+        {
+            if !session_info.is_null() && count > 0 {
+                let slice = std::slice::from_raw_parts(session_info, count as usize);
+                for s in slice {
+                    if s.session_id != 0 && s.state == WTS_ACTIVE_STATE {
+                        if let Some(user) = query_wts_string(s.session_id, WTS_USER_NAME) {
+                            sessions.push(ActiveWtsSession {
+                                session_id: s.session_id,
+                                username: user,
+                                session_type: classify_session_type(s.session_id),
+                            });
+                        }
+                    }
+                }
+                WTSFreeMemory(session_info as *mut _);
+            }
+        }
+    }
+    sessions.sort_by_key(|s| s.session_id);
+    sessions
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionType {
+    Console,
+    Rdp,
+    Service,
+    Unknown,
+}
+
+impl SessionType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Rdp => "rdp",
+            Self::Service => "service",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub fn classify_session_type(session_id: u32) -> SessionType {
+    if session_id == 0 {
+        return SessionType::Service;
+    }
+    unsafe {
+        match query_wts_u16(session_id, WTS_CLIENT_PROTOCOL_TYPE) {
+            Some(0) => SessionType::Console,
+            Some(2) => SessionType::Rdp,
+            Some(_) => SessionType::Rdp,
+            None => {
+                let console_id = WTSGetActiveConsoleSessionId();
+                if console_id != 0xFFFF_FFFF && console_id == session_id {
+                    SessionType::Console
+                } else {
+                    SessionType::Unknown
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessTokenIdentity {
+    pub pid: u32,
+    pub session_id: Option<u32>,
+    pub session_type: SessionType,
+    pub user_sid: Option<String>,
+    pub user_name: Option<String>,
+    pub start_unix_ms: Option<i64>,
+    pub attribution_confidence: String,
+}
+
+fn filetime_to_unix_ms(ft: windows::Win32::Foundation::FILETIME) -> Option<i64> {
+    let raw = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64);
+    let ticks = raw.checked_sub(UNIX_EPOCH_FILETIME)?;
+    Some(ticks / 10_000)
+}
+
+pub fn resolve_sid_bytes_to_account(sid_ptr: *const c_void, sid_len: usize) -> (Option<String>, Option<String>) {
+    if sid_ptr.is_null() || sid_len < 8 {
+        return (None, None);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(sid_ptr as *const u8, sid_len) };
+    let sid_str = crate::etw::parser::parse_sid_bytes(slice);
+
+    unsafe {
+        use windows::core::PWSTR;
+        use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+
+        let mut name_len = 0u32;
+        let mut dom_len = 0u32;
+        let mut use_kind = SID_NAME_USE::default();
+        let _ = LookupAccountSidW(
+            windows::core::PCWSTR::null(),
+            PSID(sid_ptr as *mut c_void),
+            PWSTR::null(),
+            &mut name_len,
+            PWSTR::null(),
+            &mut dom_len,
+            &mut use_kind,
+        );
+        if name_len > 0 {
+            let mut name_buf = vec![0u16; name_len as usize];
+            let mut dom_buf = vec![0u16; dom_len.max(1) as usize];
+            let ok = LookupAccountSidW(
+                windows::core::PCWSTR::null(),
+                PSID(sid_ptr as *mut c_void),
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                PWSTR(dom_buf.as_mut_ptr()),
+                &mut dom_len,
+                &mut use_kind,
+            )
+            .is_ok();
+            if ok {
+                let user = String::from_utf16_lossy(&name_buf[..name_len as usize])
+                    .trim_end_matches('\0')
+                    .to_string();
+                let dom = String::from_utf16_lossy(&dom_buf[..dom_len as usize])
+                    .trim_end_matches('\0')
+                    .to_string();
+                let acct = if dom.is_empty() {
+                    user
+                } else {
+                    format!("{dom}\\{user}")
+                };
+                return (sid_str, Some(acct));
+            }
+        }
+    }
+    (sid_str, None)
+}
+
+/// Queries the actual token user SID, WTS session ID, session type, and creation time for a live PID.
+/// Never substitutes the console user for Session 0 services or exited processes.
+pub fn query_process_token_identity(pid: u32) -> ProcessTokenIdentity {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut session_id_val = 0u32;
+    let has_session = get_process_session_id(pid, &mut session_id_val);
+    let session_id = has_session.then_some(session_id_val);
+    let session_type = session_id.map(classify_session_type).unwrap_or(SessionType::Unknown);
+
+    let mut start_unix_ms = None;
+    let mut user_sid = None;
+    let mut user_name = None;
+    let mut confidence = "unknown".to_string();
+
+    unsafe {
+        if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetProcessTimes(proc_h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+                start_unix_ms = filetime_to_unix_ms(creation);
+            }
+
+            let mut token_h = windows::Win32::Foundation::HANDLE::default();
+            if OpenProcessToken(proc_h, TOKEN_QUERY, &mut token_h).is_ok() {
+                let mut needed = 0u32;
+                let _ = GetTokenInformation(token_h, TokenUser, None, 0, &mut needed);
+                if needed > 0 {
+                    let mut buf = vec![0u8; needed as usize];
+                    if GetTokenInformation(
+                        token_h,
+                        TokenUser,
+                        Some(buf.as_mut_ptr() as *mut c_void),
+                        needed,
+                        &mut needed,
+                    )
+                    .is_ok()
+                    {
+                        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+                        let sid_ptr = tu.User.Sid.0 as *const c_void;
+                        let sid_offset = (sid_ptr as usize).saturating_sub(buf.as_ptr() as usize);
+                        let sid_len = buf.len().saturating_sub(sid_offset);
+                        let (sid_opt, acct_opt) = resolve_sid_bytes_to_account(sid_ptr, sid_len);
+                        user_sid = sid_opt;
+                        user_name = acct_opt;
+                        if user_sid.is_some() || user_name.is_some() {
+                            confidence = "token_exact".to_string();
+                        }
+                    }
+                }
+                let _ = CloseHandle(token_h);
+            }
+            let _ = CloseHandle(proc_h);
+        }
+    }
+
+    if user_name.is_none() {
+        match session_id {
+            Some(0) => {
+                user_name = Some("NT AUTHORITY\\SYSTEM".to_string());
+                if user_sid.is_none() {
+                    user_sid = Some("S-1-5-18".to_string());
+                }
+                confidence = "wts_session".to_string();
+            }
+            Some(sid) if has_session => {
+                if let Some(wts_user) = get_session_username(sid) {
+                    user_name = Some(wts_user);
+                    confidence = "wts_session".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ProcessTokenIdentity {
+        pid,
+        session_id,
+        session_type,
+        user_sid,
+        user_name,
+        start_unix_ms,
+        attribution_confidence: confidence,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessInstance {
+    pub process_guid: String,
+    pub boot_id: String,
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub parent_process_guid: Option<String>,
+    pub image_path: String,
+    pub process_name: String,
+    pub command_line: String,
+    pub session_id: Option<u32>,
+    pub session_type: SessionType,
+    pub user_sid: Option<String>,
+    pub user_name: Option<String>,
+    pub attribution_confidence: String,
+    pub start_unix_ms: i64,
+    pub stop_unix_ms: Option<i64>,
+}
+
+pub fn compute_process_guid(boot_id: &str, pid: u32, start_unix_ms: i64, image_path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(boot_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(pid.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(start_unix_ms.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(image_path.to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    hex_uuid_v5_like(&digest[..16])
+}
+
+fn hex_uuid_v5_like(b: &[u8]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        (b[6] & 0x0f) | 0x50, b[7],
+        (b[8] & 0x3f) | 0x80, b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn extract_process_name(image_path: &str) -> String {
+    image_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image_path)
+        .to_string()
+}
+
+/// Boot-scoped process table retained across 180-second windows so long-lived processes
+/// and recently exited processes resolve with accurate actor user/session without PID-reuse mixups.
+pub struct ProcessRegistry {
+    boot_id: String,
+    by_guid: HashMap<String, ProcessInstance>,
+    by_pid: HashMap<u32, Vec<String>>,
+}
+
+static GLOBAL_PROCESS_REGISTRY: OnceLock<Arc<Mutex<ProcessRegistry>>> = OnceLock::new();
+
+impl ProcessRegistry {
+    pub fn new(boot_id: impl Into<String>) -> Self {
+        Self {
+            boot_id: boot_id.into(),
+            by_guid: HashMap::new(),
+            by_pid: HashMap::new(),
+        }
+    }
+
+    pub fn global() -> &'static Arc<Mutex<ProcessRegistry>> {
+        GLOBAL_PROCESS_REGISTRY.get_or_init(|| {
+            let boot_id = format!(
+                "boot-{}",
+                crate::core::window::current_boot_time_unix_secs()
+            );
+            Arc::new(Mutex::new(Self::new(boot_id)))
+        })
+    }
+
+    pub fn set_boot_id(&mut self, boot_id: impl Into<String>) {
+        self.boot_id = boot_id.into();
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    pub fn seed_from_os(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let now_ms = Utc::now().timestamp_millis();
+        unsafe {
+            if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snapshot, &mut entry).is_ok() {
+                    loop {
+                        let len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                        let ident = query_process_token_identity(entry.th32ProcessID);
+                        let start_ms = ident.start_unix_ms.unwrap_or(now_ms);
+                        self.record_start(
+                            entry.th32ProcessID,
+                            entry.th32ParentProcessID,
+                            exe_name,
+                            String::new(),
+                            start_ms,
+                            ident.user_sid,
+                            ident.user_name,
+                            ident.session_id,
+                            ident.session_type,
+                            &ident.attribution_confidence,
+                        );
+                        if Process32NextW(snapshot, &mut entry).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snapshot);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_start(
+        &mut self,
+        pid: u32,
+        parent_pid: u32,
+        image_path: String,
+        command_line: String,
+        start_unix_ms: i64,
+        user_sid: Option<String>,
+        user_name: Option<String>,
+        session_id: Option<u32>,
+        session_type: SessionType,
+        confidence: &str,
+    ) -> ProcessInstance {
+        let parent_guid = self
+            .resolve_at(parent_pid, start_unix_ms)
+            .map(|p| p.process_guid);
+        let guid = compute_process_guid(&self.boot_id, pid, start_unix_ms, &image_path);
+
+        // Close out any prior live incarnation for the same PID if OS missed a stop event
+        if let Some(list) = self.by_pid.get(&pid).cloned() {
+            for existing_guid in list {
+                if existing_guid != guid {
+                    if let Some(existing) = self.by_guid.get_mut(&existing_guid) {
+                        if existing.stop_unix_ms.is_none() {
+                            existing.stop_unix_ms = Some(start_unix_ms.saturating_sub(1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let rec = ProcessInstance {
+            process_guid: guid.clone(),
+            boot_id: self.boot_id.clone(),
+            pid,
+            parent_pid,
+            parent_process_guid: parent_guid,
+            process_name: extract_process_name(&image_path),
+            image_path,
+            command_line,
+            session_id,
+            session_type,
+            user_sid,
+            user_name,
+            attribution_confidence: confidence.to_string(),
+            start_unix_ms,
+            stop_unix_ms: None,
+        };
+        self.by_guid.insert(guid.clone(), rec.clone());
+        let entry = self.by_pid.entry(pid).or_default();
+        if !entry.contains(&guid) {
+            entry.push(guid);
+        }
+        if self.by_guid.len() > MAX_PROCESS_HISTORY_RECORDS {
+            self.prune_expired(start_unix_ms);
+        }
+        rec
+    }
+
+    pub fn ingest_etw_start(&mut self, ps: &EtwProcessStart) -> ProcessInstance {
+        let start_ms = ps.timestamp.timestamp_millis();
+        let ident = query_process_token_identity(ps.pid);
+        let user_sid = ident.user_sid.or_else(|| ps.user_sid.clone());
+        let user_name = ident.user_name;
+        let confidence = if ident.attribution_confidence != "unknown" {
+            ident.attribution_confidence
+        } else if user_sid.is_some() {
+            "etw_sid".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        self.record_start(
+            ps.pid,
+            ps.parent_pid,
+            ps.image_name.clone(),
+            ps.command_line.clone(),
+            ident.start_unix_ms.unwrap_or(start_ms),
+            user_sid,
+            user_name,
+            ident.session_id,
+            ident.session_type,
+            &confidence,
+        )
+    }
+
+    pub fn record_stop(&mut self, pid: u32, stop_unix_ms: i64) {
+        if let Some(guids) = self.by_pid.get(&pid) {
+            if let Some(last_guid) = guids.iter().rev().find(|g| {
+                self.by_guid
+                    .get(*g)
+                    .is_some_and(|p| p.stop_unix_ms.is_none())
+            }) {
+                if let Some(proc_rec) = self.by_guid.get_mut(last_guid) {
+                    proc_rec.stop_unix_ms = Some(stop_unix_ms);
+                }
+            }
+        }
+    }
+
+    /// Resolves a PID at a specific timestamp `at_unix_ms`, distinguishing exited instances
+    /// from later processes that reused the same PID.
+    pub fn resolve_at(&self, pid: u32, at_unix_ms: i64) -> Option<ProcessInstance> {
+        let guids = self.by_pid.get(&pid)?;
+        // Search newest first for exact lifetime interval match (with +5s grace for delayed flush events)
+        for guid in guids.iter().rev() {
+            if let Some(rec) = self.by_guid.get(guid) {
+                if rec.start_unix_ms <= at_unix_ms + 2_000 {
+                    if let Some(stop_ms) = rec.stop_unix_ms {
+                        if at_unix_ms <= stop_ms + 5_000 {
+                            return Some(rec.clone());
+                        }
+                    } else {
+                        return Some(rec.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_by_guid(&self, guid: &str) -> Option<ProcessInstance> {
+        self.by_guid.get(guid).cloned()
+    }
+
+    pub fn prune_expired(&mut self, now_ms: i64) {
+        let cutoff = now_ms - EXITED_PROCESS_RETENTION_MS;
+        let remove_guids: Vec<String> = self
+            .by_guid
+            .iter()
+            .filter(|(_, p)| p.stop_unix_ms.is_some_and(|s| s < cutoff))
+            .map(|(g, _)| g.clone())
+            .collect();
+        for guid in remove_guids {
+            if let Some(rec) = self.by_guid.remove(&guid) {
+                if let Some(list) = self.by_pid.get_mut(&rec.pid) {
+                    list.retain(|g| g != &guid);
+                    if list.is_empty() {
+                        self.by_pid.remove(&rec.pid);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_guid.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_guid.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityInterval {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrokerSessionPartition {
+    pub session_id: u32,
+    pub username: String,
+    pub session_type: SessionType,
+    pub clipboard_changes_delta: u64,
+    pub clipboard_last_app: Option<String>,
+    pub active_ms_delta: u64,
+    pub idle_ms_delta: u64,
+    pub activity_intervals: Vec<ActivityInterval>,
+    pub last_idle_seconds: f64,
+    pub is_user_active: bool,
+    pub last_heartbeat_ms: i64,
+}
+
+/// Thread-safe per-session interactive telemetry store bridged from concurrent
+/// per-session `insiedr-broker` instances over authenticated Named Pipe IPC.
+#[derive(Default)]
+pub struct BrokerSessionStore {
+    sessions: HashMap<u32, BrokerSessionPartition>,
+}
+
+static GLOBAL_BROKER_STORE: OnceLock<Mutex<BrokerSessionStore>> = OnceLock::new();
+
+impl BrokerSessionStore {
+    pub fn global() -> &'static Mutex<BrokerSessionStore> {
+        GLOBAL_BROKER_STORE.get_or_init(|| Mutex::new(Self::default()))
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_entry(&mut self, session_id: u32, username: &str, now_ms: i64) -> &mut BrokerSessionPartition {
+        let stype = classify_session_type(session_id);
+        self.sessions.entry(session_id).or_insert_with(|| BrokerSessionPartition {
+            session_id,
+            username: username.to_string(),
+            session_type: stype,
+            clipboard_changes_delta: 0,
+            clipboard_last_app: None,
+            active_ms_delta: 0,
+            idle_ms_delta: 0,
+            activity_intervals: Vec::new(),
+            last_idle_seconds: 0.0,
+            is_user_active: true,
+            last_heartbeat_ms: now_ms,
+        })
+    }
+
+    pub fn record_clipboard(
+        &mut self,
+        session_id: u32,
+        username: &str,
+        changes_delta: u64,
+        foreground_app: Option<String>,
+        now_ms: i64,
+    ) {
+        let entry = self.ensure_entry(session_id, username, now_ms);
+        entry.username = username.to_string();
+        entry.clipboard_changes_delta = entry.clipboard_changes_delta.saturating_add(changes_delta);
+        if foreground_app.is_some() {
+            entry.clipboard_last_app = foreground_app;
+        }
+        entry.last_heartbeat_ms = now_ms;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_activity(
+        &mut self,
+        session_id: u32,
+        username: &str,
+        idle_seconds: f64,
+        is_user_active: bool,
+        active_ms_delta: u64,
+        idle_ms_delta: u64,
+        now_ms: i64,
+    ) {
+        let total_ms = active_ms_delta.saturating_add(idle_ms_delta) as i64;
+        let start_ms = now_ms.saturating_sub(total_ms);
+        self.record_activity_interval(
+            session_id,
+            username,
+            idle_seconds,
+            is_user_active,
+            active_ms_delta,
+            idle_ms_delta,
+            start_ms,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_activity_interval(
+        &mut self,
+        session_id: u32,
+        username: &str,
+        idle_seconds: f64,
+        is_user_active: bool,
+        active_ms_delta: u64,
+        idle_ms_delta: u64,
+        interval_start_ms: i64,
+        interval_end_ms: i64,
+    ) {
+        let now_ms = interval_end_ms;
+        let entry = self.ensure_entry(session_id, username, now_ms);
+        entry.username = username.to_string();
+        entry.last_idle_seconds = idle_seconds;
+        entry.is_user_active = is_user_active;
+        entry.active_ms_delta = entry.active_ms_delta.saturating_add(active_ms_delta);
+        entry.idle_ms_delta = entry.idle_ms_delta.saturating_add(idle_ms_delta);
+        if interval_end_ms > interval_start_ms {
+            if entry.activity_intervals.len() >= 512 {
+                entry.activity_intervals.remove(0);
+            }
+            entry.activity_intervals.push(ActivityInterval {
+                start_ms: interval_start_ms,
+                end_ms: interval_end_ms,
+                active: is_user_active,
+            });
+        }
+        entry.last_heartbeat_ms = now_ms;
+    }
+
+    /// Drains current per-session deltas cleanly while keeping recent active sessions
+    /// valid up to `stale_after_ms` (e.g. 240_000 ms).
+    pub fn drain_recent_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+        self.sessions
+            .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
+        let mut snapshot: Vec<BrokerSessionPartition> = self
+            .sessions
+            .values_mut()
+            .map(|p| {
+                let cloned = p.clone();
+                p.clipboard_changes_delta = 0;
+                p.active_ms_delta = 0;
+                p.idle_ms_delta = 0;
+                p.activity_intervals.clear();
+                cloned
+            })
+            .collect();
+        snapshot.sort_by_key(|p| p.session_id);
+        snapshot
+    }
+
+    /// Peeks clipboard delta for all fresh interactive sessions without consuming activity counters,
+    /// resetting ONLY `clipboard_changes_delta`.
+    pub fn drain_clipboard_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+        self.sessions
+            .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
+        let mut out: Vec<BrokerSessionPartition> = self
+            .sessions
+            .values_mut()
+            .map(|p| {
+                let cloned = p.clone();
+                p.clipboard_changes_delta = 0;
+                cloned
+            })
+            .collect();
+        out.sort_by_key(|p| p.session_id);
+        out
+    }
+
+    /// Peeks activity deltas for all fresh interactive sessions, resetting ONLY `active_ms_delta` / `idle_ms_delta`.
+    pub fn drain_activity_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+        self.sessions
+            .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
+        let mut out: Vec<BrokerSessionPartition> = self
+            .sessions
+            .values_mut()
+            .map(|p| {
+                let cloned = p.clone();
+                p.active_ms_delta = 0;
+                p.idle_ms_delta = 0;
+                p.activity_intervals.clear();
+                cloned
+            })
+            .collect();
+        out.sort_by_key(|p| p.session_id);
+        out
+    }
+
+    pub fn active_session_count(&self, now_ms: i64, stale_after_ms: i64) -> usize {
+        self.sessions
+            .values()
+            .filter(|p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms)
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -167,19 +901,12 @@ mod tests {
     fn test_get_active_interactive_session_user_validity() {
         let user = get_active_interactive_session_user();
         if let Some(ref username) = user {
-            // Must be trimmed, non-empty, and contain no null bytes
-            assert!(!username.is_empty(), "Username must not be empty string");
-            assert!(!username.contains('\0'), "Username must not contain null characters");
-            assert_eq!(username, username.trim(), "Username must be properly trimmed");
-
-            // On Windows desktop, when run under an interactive user, should match USERNAME
+            assert!(!username.is_empty());
+            assert!(!username.contains('\0'));
+            assert_eq!(username, username.trim());
             if let Ok(env_user) = std::env::var("USERNAME") {
                 if !env_user.is_empty() && env_user != "SYSTEM" {
-                    assert_eq!(
-                        username.to_lowercase(),
-                        env_user.to_lowercase(),
-                        "Detected WTS interactive user should match environment USERNAME"
-                    );
+                    assert_eq!(username.to_lowercase(), env_user.to_lowercase());
                 }
             }
         }
@@ -187,7 +914,6 @@ mod tests {
 
     #[test]
     fn test_query_wts_string_handles_invalid_session() {
-        // Querying an absurdly high session ID must gracefully return None without panicking
         unsafe {
             let res = query_wts_string(0x0FFF_FFFF, WTS_USER_NAME);
             assert!(res.is_none());
@@ -197,9 +923,66 @@ mod tests {
     #[test]
     fn test_current_process_session_query() {
         let sid = get_current_process_session_id();
-        let is_s0 = is_session_zero();
-        assert_eq!(sid == 0, is_s0);
-        // Session ID on Windows is a valid non-negative integer (e.g. 0 for services/CI, 1+ for interactive desktop)
-        let _user = get_session_username(sid);
+        assert_eq!(sid == 0, is_session_zero());
+        let ident = query_process_token_identity(unsafe { GetCurrentProcessId() });
+        assert_eq!(ident.session_id, Some(sid));
+        assert!(ident.user_sid.is_some());
+    }
+
+    #[test]
+    fn process_registry_preserves_cross_window_identity_and_handles_pid_reuse() {
+        let mut reg = ProcessRegistry::new("boot-100");
+        // Window 1 (t=10s): Alice starts explorer.exe (Console Session 1) and Bob starts robocopy.exe (RDP Session 2)
+        let explorer = reg.record_start(
+            4200,
+            1000,
+            r"C:\Windows\explorer.exe".into(),
+            "explorer.exe".into(),
+            10_000,
+            Some("S-1-5-21-1001".into()),
+            Some("CORP\\alice".into()),
+            Some(1),
+            SessionType::Console,
+            "token_exact",
+        );
+        let robocopy_rdp = reg.record_start(
+            8100,
+            4200,
+            r"C:\Windows\System32\robocopy.exe".into(),
+            "robocopy.exe C:\\data E:\\out".into(),
+            12_000,
+            Some("S-1-5-21-2002".into()),
+            Some("CORP\\bob".into()),
+            Some(2),
+            SessionType::Rdp,
+            "token_exact",
+        );
+
+        // Window 2 (t=220s): Bob's robocopy is STILL running and inherits parent guid across windows
+        let resolved_bob = reg.resolve_at(8100, 220_000).unwrap();
+        assert_eq!(resolved_bob.process_guid, robocopy_rdp.process_guid);
+        assert_eq!(resolved_bob.user_name.as_deref(), Some("CORP\\bob"));
+        assert_eq!(resolved_bob.session_type, SessionType::Rdp);
+        assert_eq!(resolved_bob.parent_process_guid, Some(explorer.process_guid.clone()));
+
+        // Bob exits at t=230s; OS reuses PID 8100 for Service account at t=260s
+        reg.record_stop(8100, 230_000);
+        let svc_reuse = reg.record_start(
+            8100,
+            500,
+            r"C:\Windows\System32\svchost.exe".into(),
+            "svchost.exe -k netsvcs".into(),
+            260_000,
+            Some("S-1-5-18".into()),
+            Some("NT AUTHORITY\\SYSTEM".into()),
+            Some(0),
+            SessionType::Service,
+            "token_exact",
+        );
+
+        // Historical query at t=225s still resolves Bob, query at t=270s resolves SYSTEM (never mixing PIDs)
+        assert_eq!(reg.resolve_at(8100, 225_000).unwrap().process_guid, robocopy_rdp.process_guid);
+        assert_eq!(reg.resolve_at(8100, 270_000).unwrap().process_guid, svc_reuse.process_guid);
+        assert_ne!(robocopy_rdp.process_guid, svc_reuse.process_guid);
     }
 }

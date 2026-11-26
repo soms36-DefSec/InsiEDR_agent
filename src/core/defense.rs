@@ -24,8 +24,9 @@ pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
             format!("Failed to open service {service_name}: {e}")
         })?;
 
-        // SDDL string granting full control only to LocalSystem (SY) and Builtin Admins (BA) read-only/query
-        let sddl = "D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWRPWPDTLORC;;;SY)";
+        // SDDL string granting control (query/start/stop/pause) to LocalSystem (SY) and Builtin Admins (BA)
+        // while keeping standard Authenticated Users (AU) strictly read/query-only.
+        let sddl = "D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPDTLORC;;;BA)(A;;CCLCSWRPWPDTLORC;;;SY)";
         let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
 
         let mut sec_desc: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR(std::ptr::null_mut());

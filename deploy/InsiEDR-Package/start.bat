@@ -1,11 +1,15 @@
 @echo off
-echo [*] Starting InsiEDR Sensor in background...
-tasklist /FI "IMAGENAME eq insiedr-service.exe" | findstr /i "insiedr-service.exe" >nul
-if %errorlevel% equ 0 (
-    echo [!] InsiEDR Sensor is ALREADY running!
-) else (
-    powershell -Command "Start-Process -FilePath 'C:\Program Files\InsiEDR\insiedr-service.exe' -WindowStyle Hidden"
-    timeout /t 2 /nobreak >nul
-    echo [✓] InsiEDR Sensor started successfully in background.
+setlocal
+echo [*] Starting InsiEDR Windows Service under SCM...
+sc start InsiEDR
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Failed starting InsiEDR service under SCM.
+    exit /b 1
 )
-pause
+"C:\Program Files\InsiEDR\insiedr-updater.exe" --check-service --service-name InsiEDR --expected-version 2.0.0 --timeout-secs 30
+if %errorlevel% neq 0 (
+    echo [-] ERROR: InsiEDR service did not reach healthy RUNNING state with expected version.
+    exit /b 1
+)
+echo [+] InsiEDR Sensor service started and verified under SCM.
+exit /b 0

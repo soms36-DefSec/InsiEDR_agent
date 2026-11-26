@@ -1,17 +1,11 @@
 @echo off
+setlocal
 echo ==========================================================
-echo    InsiEDR Endpoint Sensor Status Check
+echo    InsiEDR Endpoint Sensor Status Check (SCM + Live IPC)
 echo ==========================================================
 echo.
-tasklist /FI "IMAGENAME eq insiedr-service.exe" | findstr /i "insiedr-service.exe" >nul
-if %errorlevel% equ 0 (
-    echo [✓] InsiEDR Sensor is RUNNING and ACTIVELY COLLECTING!
-    echo.
-    echo Active Sensor Process:
-    tasklist /FI "IMAGENAME eq insiedr*"
-) else (
-    echo [-] InsiEDR Sensor is NOT running.
-    echo [!] Run start.bat or install.bat as administrator to start it.
+sc query InsiEDR
+if exist "C:\Program Files\InsiEDR\insiedr-updater.exe" (
+    "C:\Program Files\InsiEDR\insiedr-updater.exe" --check-service --service-name InsiEDR --timeout-secs 5
 )
-echo.
-pause
+exit /b %errorlevel%

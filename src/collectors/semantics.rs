@@ -5,44 +5,38 @@
 //! `event_count` is an event stream: file-integrity's AUDIT entries, for example,
 //! are recomputed snapshots. Unknown collectors default to unsuppressed delivery.
 
+use crate::collectors::CollectorId;
 use crate::protocol::payload::CollectorResult;
 use serde_json::Value;
 
 pub fn is_security_event_collector(name: &str) -> bool {
-    !matches!(
-        name,
-        "activity-monitor"
-            | "http"
-            | "clipboard-monitor"
-            | "decoy-monitor"
-            | "dns-monitor"
-            | "driver-monitor"
-            | "email-monitor"
-            | "file-integrity-monitor"
-            | "keystroke-collector"
-            | "logon"
-            | "lsass-monitor"
-            | "named-pipe-monitor"
-            | "network"
-            | "persistence-monitor"
-            | "process-watcher"
-            | "short-Term_EDR_Feature"
-            | "devices"
-            | "usn-monitor"
-            | "wmi-activity"
-            | "memory-scanner"
-    )
+    is_security_event_collector_id(CollectorId::parse(name))
+}
+
+pub fn is_security_event_collector_id(id: Option<CollectorId>) -> bool {
+    match id {
+        None => true,
+        Some(CollectorId::IoaAlerts | CollectorId::WindowSummary) => true,
+        Some(_) => false,
+    }
 }
 
 /// True for newly collected event batches, including identical consecutive ones.
 pub fn has_security_events(name: &str, result: &CollectorResult) -> bool {
-    if is_security_event_collector(name) || !result.metrics.is_object() {
+    has_security_events_id(CollectorId::parse(name), result)
+}
+
+pub fn has_security_events_id(id: Option<CollectorId>, result: &CollectorResult) -> bool {
+    if is_security_event_collector_id(id) || !result.metrics.is_object() {
         return true;
+    }
+    if result.status == "unsupported" {
+        return false;
     }
 
     let metrics = &result.metrics;
-    match name {
-        "process-watcher" => metrics
+    match id {
+        Some(CollectorId::ProcessWatcher) => metrics
             .get("etw_lifecycle_events")
             .map(|events| {
                 !events.is_object()
@@ -52,15 +46,76 @@ pub fn has_security_events(name: &str, result: &CollectorResult) -> bool {
                     )
             })
             .unwrap_or(false),
-        "dns-monitor" => {
-            active(metrics, "total_queries_captured") || nonempty(metrics, "recent_queries")
+        Some(CollectorId::Network) => {
+            active(metrics, "connections_opened")
+                || active(metrics, "connections_closed")
+                || nonempty(metrics, "flow_events")
+        }
+        Some(CollectorId::DnsMonitor) => {
+            active(metrics, "total_queries_captured")
+                || active(metrics, "dns_failures_count")
+                || nonempty(metrics, "recent_queries")
         }
         // This count is a per-collection delta, not a cumulative clipboard counter.
-        "clipboard-monitor" => active(metrics, "clipboard_copy_count"),
-        "usn-monitor" => active(metrics, "usn_records_captured"),
-        "lsass-monitor" => active(metrics, "event_count"),
-        "wmi-activity" => active(metrics, "total_queries_captured"),
-        "file-integrity-monitor" => metrics
+        Some(CollectorId::ClipboardMonitor) => {
+            active(metrics, "clipboard_changes") || active(metrics, "clipboard_copy_count")
+        }
+        Some(CollectorId::UsnMonitor) => active(metrics, "usn_records_captured"),
+        Some(CollectorId::Devices) => active(metrics, "transitions_count") || nonempty(metrics, "events"),
+        Some(CollectorId::DataMovement) => {
+            active(metrics, "events_count")
+                || active(metrics, "attempted_transfers")
+                || active(metrics, "completed_transfers")
+                || active(metrics, "canceled_transfers")
+                || active(metrics, "cloud_sync_staged")
+                || active(metrics, "smb_transfers")
+                || active(metrics, "archive_staged")
+                || active(metrics, "rdp_channel_transfers")
+                || active(metrics, "bluetooth_transfers")
+                || nonempty(metrics, "events")
+        }
+        Some(CollectorId::PrintMonitor) => {
+            active(metrics, "print_jobs_submitted")
+                || active(metrics, "print_jobs_completed")
+                || active(metrics, "print_jobs_canceled")
+                || nonempty(metrics, "events")
+        }
+        Some(CollectorId::LsassMonitor) => active(metrics, "event_count"),
+        Some(CollectorId::WmiActivity) => active(metrics, "total_queries_captured"),
+        Some(CollectorId::SensorHealth) => {
+            active(metrics, "coverage_gap")
+                || active(metrics, "total_dropped_events")
+                || active(metrics, "hub_lagged_events")
+                || active(metrics, "ioa_lagged_events")
+        }
+        Some(CollectorId::Http) => {
+            active(metrics, "browser_upload_attempts")
+                || active(metrics, "cloud_storage_uploads")
+                || active(metrics, "browser_paste_events")
+                || nonempty(metrics, "extension_events")
+        }
+        Some(CollectorId::EmailMonitor) => {
+            active(metrics, "confirmed_sends")
+                || active(metrics, "outbound_attachment_count")
+                || nonempty(metrics, "events")
+        }
+        Some(CollectorId::PersistenceMonitor) => {
+            active(metrics, "entries_added")
+                || active(metrics, "entries_removed")
+                || active(metrics, "entries_modified")
+                || nonempty(metrics, "changes")
+        }
+        Some(CollectorId::DriverMonitor) => {
+            active(metrics, "drivers_loaded")
+                || active(metrics, "drivers_unloaded")
+                || nonempty(metrics, "events")
+        }
+        Some(CollectorId::NamedPipeMonitor) => {
+            active(metrics, "pipes_opened")
+                || active(metrics, "pipes_closed")
+                || nonempty(metrics, "events")
+        }
+        Some(CollectorId::FileIntegrityMonitor) => metrics
             .get("integrity_events")
             .map(|events| match events.as_array() {
                 // AUDIT entries contain path/hash state, not file-access events.
@@ -76,19 +131,30 @@ pub fn has_security_events(name: &str, result: &CollectorResult) -> bool {
 
 /// Active alerts stay visible on every cycle; zero/false baselines remain state.
 pub fn has_active_threat(name: &str, result: &CollectorResult) -> bool {
+    has_active_threat_id(CollectorId::parse(name), result)
+}
+
+pub fn has_active_threat_id(id: Option<CollectorId>, result: &CollectorResult) -> bool {
     if result.status == "critical" {
         return true;
     }
+    if result.status == "unsupported" {
+        return false;
+    }
 
     let metrics = &result.metrics;
-    match name {
-        "process-watcher" => any_active(
+    match id {
+        Some(CollectorId::ProcessWatcher) => any_active(
             metrics,
             &["tunneling_process_count", "executables_from_temp_folder"],
         ),
-        "dns-monitor" => any_active(metrics, &["tunneling_detected", "suspicious_queries_count"]),
-        "decoy-monitor" => any_active(metrics, &["threat_triggered", "events_recorded"]),
-        "memory-scanner" => {
+        Some(CollectorId::DnsMonitor) => {
+            any_active(metrics, &["tunneling_detected", "suspicious_queries_count"])
+        }
+        Some(CollectorId::DecoyMonitor) => {
+            any_active(metrics, &["threat_triggered", "events_recorded"])
+        }
+        Some(CollectorId::MemoryScanner) => {
             any_active(
                 metrics,
                 &[
@@ -99,8 +165,8 @@ pub fn has_active_threat(name: &str, result: &CollectorResult) -> bool {
                 ],
             ) || nonempty(metrics, "sample_threats")
         }
-        "logon" => any_active(metrics, &["failed_logons", "after_hours_logon"]),
-        "short-Term_EDR_Feature" => any_active(
+        Some(CollectorId::Logon) => any_active(metrics, &["failed_logons", "after_hours_logon"]),
+        Some(CollectorId::ShortTermEdrFeature) => any_active(
             metrics,
             &[
                 "edr_failed_auth_ratio_window",
@@ -109,14 +175,14 @@ pub fn has_active_threat(name: &str, result: &CollectorResult) -> bool {
                 "off_hours_auth_count",
             ],
         ),
-        "http" => any_active(
+        Some(CollectorId::Http) => any_active(
             metrics,
             &["suspicious_url_count", "watchlisted_domain_hits"],
         ),
-        "devices" => active(metrics, "unauthorized_usb_detected"),
-        "persistence-monitor" => active(metrics, "modifications_detected"),
-        "lsass-monitor" => active(metrics, "credential_dumping_suspected"),
-        "wmi-activity" => active(metrics, "lateral_movement_suspected"),
+        Some(CollectorId::Devices) => active(metrics, "unauthorized_usb_detected"),
+        Some(CollectorId::PersistenceMonitor) => active(metrics, "modifications_detected"),
+        Some(CollectorId::LsassMonitor) => active(metrics, "credential_dumping_suspected"),
+        Some(CollectorId::WmiActivity) => active(metrics, "lateral_movement_suspected"),
         _ => false,
     }
 }
@@ -374,13 +440,21 @@ mod tests {
     #[test]
     fn per_cycle_clipboard_and_other_event_counts_bypass() {
         for (name, field) in [
+            ("clipboard-monitor", "clipboard_changes"),
             ("clipboard-monitor", "clipboard_copy_count"),
             ("usn-monitor", "usn_records_captured"),
             ("lsass-monitor", "event_count"),
             ("wmi-activity", "total_queries_captured"),
+            ("sensor-health", "total_dropped_events"),
         ] {
             let collected = result(name, json!({field: 1}));
-            assert!(has_security_events(name, &collected), "{name}");
+            assert!(has_security_events(name, &collected), "{name}:{field}");
         }
+
+        let mut unsupported = result("lsass-monitor", json!({"coverage_status": "unavailable"}));
+        unsupported.status = "unsupported".to_string();
+        unsupported.success = false;
+        assert!(!has_security_events("lsass-monitor", &unsupported));
+        assert!(!has_active_threat("lsass-monitor", &unsupported));
     }
 }
