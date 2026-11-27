@@ -1262,24 +1262,151 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn write_fixture_marker_atomic(dir: &Path, name: &str, contents: &str) {
+        let tmp_path = dir.join(format!("{name}.tmp"));
+        let final_path = dir.join(name);
+        let _ = fs::write(&tmp_path, contents);
+        let _ = fs::rename(&tmp_path, &final_path);
+    }
+
+    fn helper_test_filter_name() -> String {
+        let mod_prefix = module_path!()
+            .split_once("::")
+            .map(|(_, rest)| rest)
+            .unwrap_or(module_path!());
+        format!("{mod_prefix}::probe_timeout_fixture_helper")
+    }
+
+    fn assert_pid_terminated(pid: u32, label: &str) {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+        const STILL_ACTIVE_CODE: u32 = 259;
+
+        unsafe {
+            if let Ok(handle) = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let wait_res = WaitForSingleObject(handle, 1500);
+                let mut exit_code = 0u32;
+                let got_exit = GetExitCodeProcess(handle, &mut exit_code).is_ok();
+                let _ = CloseHandle(handle);
+                assert!(
+                    wait_res == WAIT_OBJECT_0 && (!got_exit || exit_code != STILL_ACTIVE_CODE),
+                    "{label} PID {pid} remained active after timeout kill (wait={wait_res:?}, got_exit={got_exit}, exit_code={exit_code})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_timeout_fixture_helper() {
+        let Ok(role) = std::env::var("INSIEDR_TIMEOUT_FIXTURE_ROLE") else {
+            return;
+        };
+        let dir = PathBuf::from(
+            std::env::var("INSIEDR_TIMEOUT_FIXTURE_DIR")
+                .expect("INSIEDR_TIMEOUT_FIXTURE_DIR must be set for timeout fixture helper"),
+        );
+
+        match role.as_str() {
+            "grandchild" => {
+                write_fixture_marker_atomic(&dir, "grandchild.pid", &std::process::id().to_string());
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "parent" => {
+                let exe = std::env::current_exe().expect("current_exe required");
+                let helper = helper_test_filter_name();
+                let mut grandchild = Command::new(&exe)
+                    .args([helper.as_str(), "--exact", "--nocapture"])
+                    .env("INSIEDR_TIMEOUT_FIXTURE_ROLE", "grandchild")
+                    .env("INSIEDR_TIMEOUT_FIXTURE_DIR", &dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .expect("spawn grandchild timeout fixture");
+
+                let grandchild_pid_path = dir.join("grandchild.pid");
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while !grandchild_pid_path.exists() && Instant::now() < wait_deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(
+                    grandchild_pid_path.exists(),
+                    "grandchild fixture must signal PID before parent signals readiness"
+                );
+
+                write_fixture_marker_atomic(&dir, "parent.pid", &std::process::id().to_string());
+                write_fixture_marker_atomic(&dir, "ready", "ready");
+                let _ = std::io::Write::write_all(&mut std::io::stdout(), b"READY\n");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+
+                std::thread::sleep(Duration::from_secs(30));
+                let _ = grandchild.kill();
+                let _ = grandchild.wait();
+            }
+            other => panic!("unexpected INSIEDR_TIMEOUT_FIXTURE_ROLE={other}"),
+        }
+    }
+
     #[test]
     fn run_command_with_timeout_kills_hanging_probe() {
+        let tmp = std::env::temp_dir().join(format!("insiedr_to_tree_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        let exe = std::env::current_exe().expect("current_exe required");
+        let helper = helper_test_filter_name();
+        let timeout = Duration::from_millis(600);
+
         let start = std::time::Instant::now();
         let res = run_command_with_timeout(
-            Path::new("cmd"),
-            &["/C", "ping -n 20 127.0.0.1 >nul"],
-            &[],
-            Duration::from_millis(150),
+            &exe,
+            &[helper.as_str(), "--exact", "--nocapture"],
+            &[
+                ("INSIEDR_TIMEOUT_FIXTURE_ROLE", "parent"),
+                ("INSIEDR_TIMEOUT_FIXTURE_DIR", &tmp_str),
+            ],
+            timeout,
         );
         let elapsed = start.elapsed();
+
+        let ready_exists = tmp.join("ready").exists();
+        let parent_pid: u32 = fs::read_to_string(tmp.join("parent.pid"))
+            .expect("parent fixture must have written parent.pid before timeout")
+            .trim()
+            .parse()
+            .expect("valid parent PID");
+        let grandchild_pid: u32 = fs::read_to_string(tmp.join("grandchild.pid"))
+            .expect("grandchild fixture must have written grandchild.pid before timeout")
+            .trim()
+            .parse()
+            .expect("valid grandchild PID");
+
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(ready_exists, "local child process must signal readiness before timeout");
         assert!(res.is_err(), "Hanging probe must fail on timeout");
         let msg = res.unwrap_err();
         assert!(msg.contains("timed out") && msg.contains("terminated"), "got: {msg}");
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "Timeout must wait until deadline (~{:?}), exited too early in {:?}",
+            timeout,
+            elapsed
+        );
         assert!(
             elapsed < Duration::from_secs(4),
             "Timeout + kill should finish quickly, took {:?}",
             elapsed
         );
+        assert_pid_terminated(parent_pid, "probe parent");
+        assert_pid_terminated(grandchild_pid, "probe grandchild");
     }
 
     #[test]
