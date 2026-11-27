@@ -2214,3 +2214,278 @@ fn regression_policy_persistence_diagnostics_spool_and_manifest_canonical_bindin
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarted_lkg_readiness() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use insiedr_core::core::updater::{
+        apply_binary_update_with_ops, canonical_manifest_message, run_command_with_timeout,
+        sha256_hex as up_sha256, ArtifactKind, BinaryUpdateRequest, BinaryUpdateStatus,
+        ServiceLifecycleOps, SignedUpdateManifest,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::path::Path;
+    use std::process::Output;
+    use std::time::Duration;
+
+    let service_bin = Path::new(env!("CARGO_BIN_EXE_insiedr-service"));
+
+    let tmp = std::env::temp_dir().join(format!("insiedr_real_upd_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let key_b64 = STANDARD.encode([0x55u8; 32]);
+    let ok_spool = tmp.join("ok_spool.db");
+    let bad_spool_dir = tmp.join("bad_spool_is_a_directory");
+    std::fs::create_dir_all(&bad_spool_dir).unwrap();
+
+    let ok_cfg_path = tmp.join("agent_ok.json");
+    let bad_cfg_path = tmp.join("agent_bad_spool.json");
+    std::fs::write(
+        &ok_cfg_path,
+        serde_json::json!({
+            "server_url": "https://edr.example.invalid",
+            "aes_key_base64": key_b64,
+            "spool_db_path": ok_spool.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_cfg_path,
+        serde_json::json!({
+            "server_url": "https://edr.example.invalid",
+            "aes_key_base64": key_b64,
+            "spool_db_path": bad_spool_dir.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Verify real binary candidate passes --version even with broken spool config, yet fails --self-check
+    let bad_cfg_str = bad_cfg_path.to_string_lossy().to_string();
+    let ok_cfg_str = ok_cfg_path.to_string_lossy().to_string();
+    let ver_out = run_command_with_timeout(
+        service_bin,
+        &["--version"],
+        &[("INSIEDR_CONFIG_PATH", &bad_cfg_str)],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(ver_out.status.success(), "candidate --version must succeed");
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("2.0.0"));
+
+    let bad_init = run_command_with_timeout(
+        service_bin,
+        &["--self-check"],
+        &[("INSIEDR_CONFIG_PATH", &bad_cfg_str)],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(
+        !bad_init.status.success(),
+        "candidate --self-check must fail when SqliteSpooler cannot initialize"
+    );
+
+    // Lightweight PE-prefixed staging artifacts so unoptimized debug hashing/ReplaceFileW runs fast
+    // while all version/self-check probes execute the real compiled insiedr-service.exe subprocess.
+    let mut lkg_bytes = vec![0x90u8; 4096];
+    let lkg_hdr = b"MZ\x90\x00LKG_2.0.0_OK!";
+    lkg_bytes[..lkg_hdr.len()].copy_from_slice(lkg_hdr);
+    let mut bad_bytes = vec![0x90u8; 4096];
+    let bad_hdr = b"MZ\x90\x00CAND_BAD_INIT";
+    bad_bytes[..bad_hdr.len()].copy_from_slice(bad_hdr);
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+
+    let sign_manifest = |bytes: &[u8], pub_at: &str| {
+        let mut m = SignedUpdateManifest {
+            artifact_kind: ArtifactKind::BinaryPackage,
+            version: "2.0.0".into(),
+            min_compatible_version: Some("2.0.0".into()),
+            published_at: pub_at.into(),
+            sha256: up_sha256(bytes),
+            size_bytes: bytes.len() as u64,
+            signature_scheme: "ed25519".into(),
+            signature_hex: String::new(),
+            require_authenticode: false,
+        };
+        let sig = kp.sign(&canonical_manifest_message(&m));
+        m.signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        m
+    };
+
+    let target_exe = tmp.join("insiedr-service.exe");
+    let lkg_stage = tmp.join("lkg.exe");
+    let cand_stage = tmp.join("cand.exe");
+    std::fs::write(&target_exe, &lkg_bytes).unwrap();
+    std::fs::write(&lkg_stage, &lkg_bytes).unwrap();
+    std::fs::write(&cand_stage, &bad_bytes).unwrap();
+
+    struct SubprocessHarnessOps {
+        service_bin: std::path::PathBuf,
+        target_path: std::path::PathBuf,
+        lkg_sha: String,
+        lkg_cfg: String,
+        cand_cfg: String,
+        fail_lkg_restart: bool,
+        events: Vec<String>,
+    }
+
+    impl SubprocessHarnessOps {
+        fn active_cfg(&self) -> &str {
+            let cur = std::fs::read(&self.target_path).unwrap_or_default();
+            if up_sha256(&cur) == self.lkg_sha {
+                &self.lkg_cfg
+            } else {
+                &self.cand_cfg
+            }
+        }
+    }
+
+    impl ServiceLifecycleOps for SubprocessHarnessOps {
+        fn stop_service(&mut self, service_name: &str, _timeout: Duration) -> Result<(), String> {
+            self.events.push(format!("stop:{service_name}"));
+            Ok(())
+        }
+
+        fn start_service(&mut self, service_name: &str) -> Result<(), String> {
+            let cur = std::fs::read(&self.target_path).unwrap_or_default();
+            let role = if up_sha256(&cur) == self.lkg_sha {
+                "lkg"
+            } else {
+                "candidate"
+            };
+            self.events.push(format!("start:{service_name}:{role}"));
+            if role == "lkg" && self.fail_lkg_restart {
+                return Err("Simulated LKG start failure".to_string());
+            }
+            Ok(())
+        }
+
+        fn verify_ready(
+            &mut self,
+            service_name: &str,
+            expected_version: Option<&str>,
+            timeout: Duration,
+        ) -> Result<serde_json::Value, String> {
+            let cfg = self.active_cfg().to_string();
+            let role = if cfg == self.lkg_cfg { "lkg" } else { "candidate" };
+            let out = run_command_with_timeout(
+                &self.service_bin,
+                &["--self-check"],
+                &[("INSIEDR_CONFIG_PATH", &cfg)],
+                timeout,
+            )?;
+            self.events
+                .push(format!("ready_check:{service_name}:{role}:{}", out.status.success()));
+            if !out.status.success() {
+                return Err(format!(
+                    "Service '{service_name}' ({role}) failed spool initialization: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(exp) = expected_version {
+                if !stdout.contains(exp) {
+                    return Err(format!("Expected version '{exp}', got '{}'", stdout.trim()));
+                }
+            }
+            Ok(serde_json::json!({"ok": true, "ready": true, "version": "2.0.0"}))
+        }
+
+        fn run_probe(
+            &mut self,
+            _binary_path: &Path,
+            args: &[&str],
+            timeout: Duration,
+        ) -> Result<Output, String> {
+            let cfg = self.active_cfg().to_string();
+            run_command_with_timeout(
+                &self.service_bin,
+                args,
+                &[("INSIEDR_CONFIG_PATH", &cfg)],
+                timeout,
+            )
+        }
+    }
+
+    let m_lkg = sign_manifest(&lkg_bytes, "2026-11-27T09:00:00Z");
+    let m_cand = sign_manifest(&bad_bytes, "2026-11-27T09:15:00Z");
+
+    let mut ops = SubprocessHarnessOps {
+        service_bin: service_bin.to_path_buf(),
+        target_path: target_exe.clone(),
+        lkg_sha: up_sha256(&lkg_bytes),
+        lkg_cfg: ok_cfg_str.clone(),
+        cand_cfg: bad_cfg_str.clone(),
+        fail_lkg_restart: false,
+        events: Vec::new(),
+    };
+
+    // 1. Seed initial healthy LKG metadata cleanly
+    let seeded = apply_binary_update_with_ops(
+        &BinaryUpdateRequest {
+            manifest: &m_lkg,
+            staged_payload_path: &lkg_stage,
+            target_path: &target_exe,
+            service_name: Some("InsiEDR"),
+            skip_scm_check: false,
+            ed25519_pub_bytes: Some(pub_bytes),
+            hmac_key: None,
+            probe_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+        },
+        &mut ops,
+    )
+    .unwrap();
+    assert!(matches!(seeded, BinaryUpdateStatus::Applied { .. }));
+    assert!(ok_spool.exists(), "LKG --self-check should have initialized real SQLite spool");
+
+    // 2. Apply broken candidate -> passes --version, fails spool init -> restores LKG, restarts service, verifies LKG readiness
+    ops.events.clear();
+    let rb = apply_binary_update_with_ops(
+        &BinaryUpdateRequest {
+            manifest: &m_cand,
+            staged_payload_path: &cand_stage,
+            target_path: &target_exe,
+            service_name: Some("InsiEDR"),
+            skip_scm_check: false,
+            ed25519_pub_bytes: Some(pub_bytes),
+            hmac_key: None,
+            probe_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+        },
+        &mut ops,
+    )
+    .unwrap();
+    assert!(matches!(rb, BinaryUpdateStatus::RolledBackHealthy { .. }));
+    assert_eq!(up_sha256(&std::fs::read(&target_exe).unwrap()), ops.lkg_sha);
+    assert!(ops.events.contains(&"start:InsiEDR:candidate".to_string()));
+    assert!(ops.events.contains(&"ready_check:InsiEDR:candidate:false".to_string()));
+    assert!(ops.events.contains(&"start:InsiEDR:lkg".to_string()));
+    assert!(ops.events.contains(&"ready_check:InsiEDR:lkg:true".to_string()));
+
+    // 3. Restored file alone is INSUFFICIENT if restarted LKG service fails readiness
+    ops.fail_lkg_restart = true;
+    let err_rb = apply_binary_update_with_ops(
+        &BinaryUpdateRequest {
+            manifest: &m_cand,
+            staged_payload_path: &cand_stage,
+            target_path: &target_exe,
+            service_name: Some("InsiEDR"),
+            skip_scm_check: false,
+            ed25519_pub_bytes: Some(pub_bytes),
+            hmac_key: None,
+            probe_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+        },
+        &mut ops,
+    );
+    assert!(err_rb.is_err());
+    assert_eq!(up_sha256(&std::fs::read(&target_exe).unwrap()), ops.lkg_sha);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

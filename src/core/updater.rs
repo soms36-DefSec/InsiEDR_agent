@@ -4,7 +4,10 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -29,8 +32,15 @@ pub struct SignedUpdateManifest {
     pub require_authenticode: bool,
 }
 
+use std::os::windows::io::AsRawHandle;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LkgStateRecord {
@@ -654,8 +664,373 @@ pub fn query_service_ipc_status(pipe_name: &str) -> Result<serde_json::Value, St
         .map_err(|e| format!("Invalid status JSON from service IPC pipe: {e}"))
 }
 
+struct ProbeJobGuard(Option<HANDLE>);
+
+impl ProbeJobGuard {
+    fn create_and_assign(child: &std::process::Child) -> Self {
+        unsafe {
+            let Ok(job) = CreateJobObjectW(None, None) else {
+                return Self(None);
+            };
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return Self(None);
+            }
+            let proc_handle = HANDLE(child.as_raw_handle());
+            if AssignProcessToJobObject(job, proc_handle).is_err() {
+                let _ = CloseHandle(job);
+                return Self(None);
+            }
+            Self(Some(job))
+        }
+    }
+
+    fn terminate_tree(&mut self, child: &mut std::process::Child) {
+        if let Some(job) = self.0.take() {
+            unsafe {
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ProbeJobGuard {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+/// Executes `program` with `args` and optional `env_overrides`, killing the child process
+/// tree via a Win32 Job Object if it does not exit before `timeout`.
+pub fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    env_overrides: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning probe {:?} {:?}: {e}", program, args))?;
+    let mut job = ProbeJobGuard::create_and_assign(&child);
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    job.terminate_tree(&mut child);
+                    drop(out_handle);
+                    drop(err_handle);
+                    return Err(format!(
+                        "Probe {:?} {:?} timed out after {:?} and was terminated",
+                        program, args, timeout
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                job.terminate_tree(&mut child);
+                drop(out_handle);
+                drop(err_handle);
+                return Err(format!("Failed polling probe {:?}: {e}", program));
+            }
+        }
+    }
+}
+
+pub trait ServiceLifecycleOps {
+    fn stop_service(&mut self, service_name: &str, timeout: Duration) -> Result<(), String>;
+    fn start_service(&mut self, service_name: &str) -> Result<(), String>;
+    fn verify_ready(
+        &mut self,
+        service_name: &str,
+        expected_version: Option<&str>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String>;
+    fn run_probe(
+        &mut self,
+        binary_path: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output, String>;
+}
+
+pub struct LiveScmServiceOps;
+
+impl ServiceLifecycleOps for LiveScmServiceOps {
+    fn stop_service(&mut self, service_name: &str, timeout: Duration) -> Result<(), String> {
+        stop_scm_service(service_name, timeout)
+    }
+
+    fn start_service(&mut self, service_name: &str) -> Result<(), String> {
+        start_scm_service(service_name)
+    }
+
+    fn verify_ready(
+        &mut self,
+        service_name: &str,
+        expected_version: Option<&str>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        verify_service_running_and_version(service_name, expected_version, timeout)
+    }
+
+    fn run_probe(
+        &mut self,
+        binary_path: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output, String> {
+        run_command_with_timeout(binary_path, args, &[], timeout)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinaryUpdateStatus {
+    Applied {
+        version: String,
+        sha256: String,
+        lkg_preserved: bool,
+    },
+    RolledBackHealthy {
+        failed_version: String,
+        restored_version: Option<String>,
+        reason: String,
+    },
+}
+
+pub struct BinaryUpdateRequest<'a> {
+    pub manifest: &'a SignedUpdateManifest,
+    pub staged_payload_path: &'a Path,
+    pub target_path: &'a Path,
+    pub service_name: Option<&'a str>,
+    pub skip_scm_check: bool,
+    pub ed25519_pub_bytes: Option<&'a [u8]>,
+    pub hmac_key: Option<&'a [u8]>,
+    pub probe_timeout: Duration,
+    pub ready_timeout: Duration,
+}
+
+fn verify_candidate_version_probe<O: ServiceLifecycleOps>(
+    ops: &mut O,
+    binary_path: &Path,
+    expected_version: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let out = ops.run_probe(binary_path, &["--version"], timeout)?;
+    if !out.status.success() {
+        return Err(format!(
+            "Applied binary --version returned non-zero status {:?}",
+            out.status.code()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.contains(expected_version.trim()) {
+        return Err(format!(
+            "Applied binary reported '{}', expected '{}'",
+            stdout.trim(),
+            expected_version
+        ));
+    }
+    Ok(())
+}
+
+/// Applies a verified binary update atomically, binds candidate success to full service readiness
+/// (not `--version` alone), bounds candidate probes with termination on timeout, and on rollback
+/// restarts the LKG service and verifies LKG readiness within `ready_timeout`.
+pub fn apply_binary_update_with_ops<O: ServiceLifecycleOps>(
+    req: &BinaryUpdateRequest<'_>,
+    ops: &mut O,
+) -> Result<BinaryUpdateStatus, String> {
+    if req.manifest.artifact_kind != ArtifactKind::BinaryPackage {
+        return Err("apply_binary_update_with_ops requires ArtifactKind::BinaryPackage".to_string());
+    }
+    if req.service_name.is_none() && !req.skip_scm_check {
+        return Err(
+            "Refusing BinaryPackage install without service name (or explicit skip_scm_check)"
+                .to_string(),
+        );
+    }
+
+    let _ = recover_interrupted_update(req.target_path)?;
+    let pre_state = read_lkg_state_strict(&lkg_meta_path(req.target_path))?;
+    let current_ver = pre_state.as_ref().map(|s| s.active_version.as_str());
+    verify_signed_artifact(
+        req.manifest,
+        req.staged_payload_path,
+        current_ver,
+        req.ed25519_pub_bytes,
+        req.hmac_key,
+    )?;
+
+    if let Some(svc) = req.service_name {
+        if let Err(e) = ops.stop_service(svc, Duration::from_secs(15)) {
+            eprintln!("[Updater] Warning stopping service '{svc}' before swap: {e}");
+        }
+    }
+
+    let apply_res = apply_verified_artifact_atomic(
+        req.manifest,
+        req.staged_payload_path,
+        req.target_path,
+        req.ed25519_pub_bytes,
+        req.hmac_key,
+        |p| {
+            let bytes = fs::read(p).map_err(|e| format!("Failed reading applied binary: {e}"))?;
+            if bytes.len() < 4096 || !bytes.starts_with(b"MZ") {
+                return Err("Applied binary failed PE header sanity check".to_string());
+            }
+            if req.manifest.require_authenticode {
+                let status = query_pe_signature_status(&p.to_string_lossy());
+                if status != "signed_valid" {
+                    return Err(format!("Applied binary Authenticode check failed ({status})"));
+                }
+            }
+            verify_candidate_version_probe(ops, p, &req.manifest.version, req.probe_timeout)?;
+
+            if let Some(svc) = req.service_name {
+                if let Err(e) = ops.start_service(svc) {
+                    let _ = ops.stop_service(svc, Duration::from_secs(10));
+                    return Err(format!("Service '{svc}' failed starting under SCM: {e}"));
+                }
+                if let Err(e) =
+                    ops.verify_ready(svc, Some(&req.manifest.version), req.ready_timeout)
+                {
+                    let _ = ops.stop_service(svc, Duration::from_secs(10));
+                    return Err(e);
+                }
+            } else {
+                let sc_out = ops.run_probe(p, &["--self-check"], req.ready_timeout)?;
+                if !sc_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&sc_out.stderr);
+                    return Err(format!(
+                        "Applied binary --self-check failed spool/init (status={:?}): {}",
+                        sc_out.status.code(),
+                        stderr.trim()
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    match apply_res {
+        Ok(UpdateApplyOutcome::Applied {
+            version,
+            sha256,
+            lkg_preserved,
+        }) => Ok(BinaryUpdateStatus::Applied {
+            version,
+            sha256,
+            lkg_preserved,
+        }),
+        Ok(UpdateApplyOutcome::RolledBackAfterFailedCheck {
+            failed_version,
+            restored_version,
+            reason,
+        }) => {
+            if let Some(svc) = req.service_name {
+                let _ = ops.stop_service(svc, Duration::from_secs(10));
+                ops.start_service(svc).map_err(|e| {
+                    format!(
+                        "Candidate '{}' failed ({}); LKG file restored, but restarting LKG service '{}' failed: {e}",
+                        failed_version, reason, svc
+                    )
+                })?;
+                ops.verify_ready(svc, restored_version.as_deref(), req.ready_timeout)
+                    .map_err(|e| {
+                        format!(
+                            "Candidate '{}' failed ({}); LKG file restored, but LKG service '{}' did not reach ready state within {:?}: {e}",
+                            failed_version, reason, svc, req.ready_timeout
+                        )
+                    })?;
+            } else {
+                let sc_out = ops
+                    .run_probe(req.target_path, &["--self-check"], req.ready_timeout)
+                    .map_err(|e| {
+                        format!(
+                            "Candidate '{}' failed ({}); LKG file restored, but LKG self-check failed: {e}",
+                            failed_version, reason
+                        )
+                    })?;
+                if !sc_out.status.success() {
+                    return Err(format!(
+                        "Candidate '{}' failed ({}); LKG file restored, but LKG --self-check exited {:?}",
+                        failed_version,
+                        reason,
+                        sc_out.status.code()
+                    ));
+                }
+            }
+            Ok(BinaryUpdateStatus::RolledBackHealthy {
+                failed_version,
+                restored_version,
+                reason,
+            })
+        }
+        Err(apply_err) => {
+            let _ = recover_interrupted_update(req.target_path);
+            if let Some(svc) = req.service_name {
+                let _ = ops.start_service(svc);
+                let _ = ops.verify_ready(svc, current_ver, req.ready_timeout);
+            }
+            Err(apply_err)
+        }
+    }
+}
+
 /// Verifies that the installed service reaches `SERVICE_RUNNING` under SCM AND actively reports
-/// `expected_version` via its live status probe.
+/// `ready == true` and `expected_version` via its live status probe.
 pub fn verify_service_running_and_version_with<Q, P>(
     service_name: &str,
     expected_version: Option<&str>,
@@ -675,9 +1050,10 @@ where
             Ok(state) if state == SCM_RUNNING => match probe_ipc_fn() {
                 Ok(val) => {
                     let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                     let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                    if !ok || ver.trim().is_empty() {
-                        last_err = format!("Service status probe unhealthy/missing version: {val}");
+                    if !ok || !ready || ver.trim().is_empty() {
+                        last_err = format!("Service status probe not ready or missing version: {val}");
                     } else if let Some(exp) = expected_version {
                         if ver.trim() != exp.trim() {
                             return Err(format!(
@@ -846,13 +1222,22 @@ mod tests {
         assert!(outcome.is_some());
         assert_eq!(fs::read(&target).unwrap(), lkg_bytes);
 
-        // SCM health + version probe rejects stopped service & mismatched version, accepts matching version
+        // SCM health + version + ready probe rejects stopped service, ready=false, & mismatched version, accepts matching version
         assert!(verify_service_running_and_version_with(
             "InsiEDR",
             Some("2.0.0"),
             std::time::Duration::ZERO,
             |_| Ok(1), // SERVICE_STOPPED
-            || Ok(serde_json::json!({"ok": true, "version": "2.0.0"})),
+            || Ok(serde_json::json!({"ok": true, "ready": true, "version": "2.0.0"})),
+        )
+        .is_err());
+
+        assert!(verify_service_running_and_version_with(
+            "InsiEDR",
+            Some("2.0.0"),
+            std::time::Duration::ZERO,
+            |_| Ok(4), // SERVICE_RUNNING but ready == false (e.g. spool still initializing/failed)
+            || Ok(serde_json::json!({"ok": true, "ready": false, "version": "2.0.0"})),
         )
         .is_err());
 
@@ -861,7 +1246,7 @@ mod tests {
             Some("2.0.0"),
             std::time::Duration::ZERO,
             |_| Ok(4), // SERVICE_RUNNING
-            || Ok(serde_json::json!({"ok": true, "version": "1.0.0"})),
+            || Ok(serde_json::json!({"ok": true, "ready": true, "version": "1.0.0"})),
         )
         .is_err());
 
@@ -870,9 +1255,280 @@ mod tests {
             Some("2.0.0"),
             std::time::Duration::ZERO,
             |_| Ok(4),
-            || Ok(serde_json::json!({"ok": true, "version": "2.0.0"})),
+            || Ok(serde_json::json!({"ok": true, "ready": true, "version": "2.0.0"})),
         );
         assert!(ok_res.is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hanging_probe() {
+        let start = std::time::Instant::now();
+        let res = run_command_with_timeout(
+            Path::new("cmd"),
+            &["/C", "ping -n 20 127.0.0.1 >nul"],
+            &[],
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "Hanging probe must fail on timeout");
+        let msg = res.unwrap_err();
+        assert!(msg.contains("timed out") && msg.contains("terminated"), "got: {msg}");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Timeout + kill should finish quickly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn updater_restores_lkg_restarts_service_and_requires_lkg_readiness_within_deadline() {
+        use std::os::windows::process::ExitStatusExt;
+
+        struct MockOps {
+            events: Vec<String>,
+            installed_ver: String,
+            probe_timeout_for_v2: bool,
+            candidate_ready: bool,
+            lkg_starts: bool,
+            lkg_ready: bool,
+            target_path: PathBuf,
+        }
+
+        impl MockOps {
+            fn on_disk_version(&self) -> String {
+                let b = fs::read(&self.target_path).unwrap_or_default();
+                if b.get(2..7) == Some(b"2.0.0") {
+                    "2.0.0".to_string()
+                } else {
+                    "1.0.0".to_string()
+                }
+            }
+        }
+
+        impl ServiceLifecycleOps for MockOps {
+            fn stop_service(&mut self, service_name: &str, _timeout: Duration) -> Result<(), String> {
+                self.events.push(format!("stop:{service_name}"));
+                Ok(())
+            }
+            fn start_service(&mut self, service_name: &str) -> Result<(), String> {
+                self.installed_ver = self.on_disk_version();
+                self.events.push(format!("start:{service_name}:{}", self.installed_ver));
+                if self.installed_ver == "1.0.0" && !self.lkg_starts {
+                    return Err("LKG service failed to start".to_string());
+                }
+                Ok(())
+            }
+            fn verify_ready(
+                &mut self,
+                service_name: &str,
+                expected_version: Option<&str>,
+                _timeout: Duration,
+            ) -> Result<serde_json::Value, String> {
+                self.events
+                    .push(format!("verify_ready:{service_name}:{:?}", expected_version));
+                let cur = self.installed_ver.clone();
+                let ready = if cur == "2.0.0" {
+                    self.candidate_ready
+                } else {
+                    self.lkg_ready
+                };
+                if !ready {
+                    return Err(format!("Service '{service_name}' v{cur} failed spool initialization"));
+                }
+                if let Some(exp) = expected_version {
+                    if cur != exp {
+                        return Err(format!("Version mismatch: {cur} != {exp}"));
+                    }
+                }
+                Ok(serde_json::json!({"ok": true, "ready": true, "version": cur}))
+            }
+            fn run_probe(
+                &mut self,
+                _binary_path: &Path,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> Result<Output, String> {
+                let ver = self.on_disk_version();
+                self.events.push(format!("probe:{}:{ver}", args.join(" ")));
+                if ver == "2.0.0" && self.probe_timeout_for_v2 {
+                    return Err("Probe timed out and was terminated".to_string());
+                }
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: format!("insiedr-service {ver}\n").into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("insiedr_bin_rb_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("insiedr-service.exe");
+
+        let mut v1_bytes = b"MZ1.0.0".to_vec();
+        v1_bytes.resize(4096, 0x90);
+        let mut v2_bytes = b"MZ2.0.0".to_vec();
+        v2_bytes.resize(4096, 0xCC);
+        fs::write(&target, &v1_bytes).unwrap();
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+
+        let v1_stage = tmp.join("v1.exe");
+        fs::write(&v1_stage, &v1_bytes).unwrap();
+        let mut m1 = SignedUpdateManifest {
+            artifact_kind: ArtifactKind::BinaryPackage,
+            version: "1.0.0".into(),
+            min_compatible_version: None,
+            published_at: "2026-11-27T09:00:00Z".into(),
+            sha256: sha256_hex(&v1_bytes),
+            size_bytes: v1_bytes.len() as u64,
+            signature_scheme: "ed25519".into(),
+            signature_hex: String::new(),
+            require_authenticode: false,
+        };
+        let sig1 = kp.sign(&canonical_manifest_message(&m1));
+        m1.signature_hex = sig1.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        // Establish initial healthy 1.0.0 LKG metadata cleanly
+        let mut init_ops = MockOps {
+            events: Vec::new(),
+            installed_ver: "1.0.0".into(),
+            probe_timeout_for_v2: false,
+            candidate_ready: true,
+            lkg_starts: true,
+            lkg_ready: true,
+            target_path: target.clone(),
+        };
+        let init_res = apply_binary_update_with_ops(
+            &BinaryUpdateRequest {
+                manifest: &m1,
+                staged_payload_path: &v1_stage,
+                target_path: &target,
+                service_name: Some("InsiEDR"),
+                skip_scm_check: false,
+                ed25519_pub_bytes: Some(pub_bytes),
+                hmac_key: None,
+                probe_timeout: Duration::from_secs(2),
+                ready_timeout: Duration::from_secs(2),
+            },
+            &mut init_ops,
+        )
+        .unwrap();
+        assert!(matches!(init_res, BinaryUpdateStatus::Applied { .. }));
+
+        let v2_stage = tmp.join("v2.exe");
+        fs::write(&v2_stage, &v2_bytes).unwrap();
+        let mut m2 = SignedUpdateManifest {
+            artifact_kind: ArtifactKind::BinaryPackage,
+            version: "2.0.0".into(),
+            min_compatible_version: Some("1.0.0".into()),
+            published_at: "2026-11-27T09:10:00Z".into(),
+            sha256: sha256_hex(&v2_bytes),
+            size_bytes: v2_bytes.len() as u64,
+            signature_scheme: "ed25519".into(),
+            signature_hex: String::new(),
+            require_authenticode: false,
+        };
+        let sig2 = kp.sign(&canonical_manifest_message(&m2));
+        m2.signature_hex = sig2.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        // 1. Candidate v2.0.0 passes --version, starts, but fails spool init -> restores v1.0.0, restarts service, verifies v1.0.0 ready
+        let mut rb_ops = MockOps {
+            events: Vec::new(),
+            installed_ver: "1.0.0".into(),
+            probe_timeout_for_v2: false,
+            candidate_ready: false,
+            lkg_starts: true,
+            lkg_ready: true,
+            target_path: target.clone(),
+        };
+        let rb_res = apply_binary_update_with_ops(
+            &BinaryUpdateRequest {
+                manifest: &m2,
+                staged_payload_path: &v2_stage,
+                target_path: &target,
+                service_name: Some("InsiEDR"),
+                skip_scm_check: false,
+                ed25519_pub_bytes: Some(pub_bytes),
+                hmac_key: None,
+                probe_timeout: Duration::from_secs(2),
+                ready_timeout: Duration::from_secs(2),
+            },
+            &mut rb_ops,
+        )
+        .unwrap();
+        assert!(matches!(
+            rb_res,
+            BinaryUpdateStatus::RolledBackHealthy {
+                ref failed_version,
+                restored_version: Some(ref rv),
+                ..
+            } if failed_version == "2.0.0" && rv == "1.0.0"
+        ));
+        assert_eq!(fs::read(&target).unwrap(), v1_bytes);
+        assert!(rb_ops.events.contains(&"probe:--version:2.0.0".to_string()));
+        assert!(rb_ops.events.contains(&"start:InsiEDR:1.0.0".to_string()));
+        assert!(rb_ops.events.contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
+
+        // 2. Restored file alone is INSUFFICIENT: if LKG service does not become ready, updater MUST return Err
+        let mut fail_lkg_ops = MockOps {
+            events: Vec::new(),
+            installed_ver: "1.0.0".into(),
+            probe_timeout_for_v2: false,
+            candidate_ready: false,
+            lkg_starts: true,
+            lkg_ready: false,
+            target_path: target.clone(),
+        };
+        let fail_res = apply_binary_update_with_ops(
+            &BinaryUpdateRequest {
+                manifest: &m2,
+                staged_payload_path: &v2_stage,
+                target_path: &target,
+                service_name: Some("InsiEDR"),
+                skip_scm_check: false,
+                ed25519_pub_bytes: Some(pub_bytes),
+                hmac_key: None,
+                probe_timeout: Duration::from_secs(2),
+                ready_timeout: Duration::from_secs(2),
+            },
+            &mut fail_lkg_ops,
+        );
+        assert!(fail_res.is_err());
+        assert_eq!(fs::read(&target).unwrap(), v1_bytes);
+
+        // 3. Probe timeout for v2.0.0 aborts update, restores v1.0.0, restarts LKG, and verifies v1.0.0 ready
+        let mut to_ops = MockOps {
+            events: Vec::new(),
+            installed_ver: "1.0.0".into(),
+            probe_timeout_for_v2: true,
+            candidate_ready: true,
+            lkg_starts: true,
+            lkg_ready: true,
+            target_path: target.clone(),
+        };
+        let to_res = apply_binary_update_with_ops(
+            &BinaryUpdateRequest {
+                manifest: &m2,
+                staged_payload_path: &v2_stage,
+                target_path: &target,
+                service_name: Some("InsiEDR"),
+                skip_scm_check: false,
+                ed25519_pub_bytes: Some(pub_bytes),
+                hmac_key: None,
+                probe_timeout: Duration::from_secs(2),
+                ready_timeout: Duration::from_secs(2),
+            },
+            &mut to_ops,
+        )
+        .unwrap();
+        assert!(matches!(to_res, BinaryUpdateStatus::RolledBackHealthy { .. }));
+        assert!(to_ops.events.contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

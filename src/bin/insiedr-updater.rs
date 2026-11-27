@@ -1,10 +1,10 @@
-use insiedr_core::collectors::process_watcher::query_pe_signature_status;
 use insiedr_core::core::config::AgentConfig;
 use insiedr_core::core::diagnostics::collect_redacted_diagnostics;
 use insiedr_core::core::updater::{
-    apply_verified_artifact_atomic, decode_ed25519_pubkey_hex, recover_interrupted_update,
-    rollback_to_lkg, start_scm_service, stop_scm_service, verify_service_running_and_version,
-    verify_signed_artifact, ArtifactKind, SignedUpdateManifest, UpdateApplyOutcome,
+    apply_binary_update_with_ops, apply_verified_artifact_atomic, decode_ed25519_pubkey_hex,
+    recover_interrupted_update, rollback_to_lkg, start_scm_service, stop_scm_service,
+    verify_service_running_and_version, verify_signed_artifact, ArtifactKind, BinaryUpdateRequest,
+    BinaryUpdateStatus, LiveScmServiceOps, SignedUpdateManifest, UpdateApplyOutcome,
 };
 use insiedr_core::engine::policy_matrix::PolicyMatrix;
 use std::env;
@@ -184,111 +184,88 @@ fn main() {
                         .then(|| "InsiEDR".to_string())
                     })
                 };
-                if manifest.artifact_kind == ArtifactKind::BinaryPackage
-                    && svc_name_opt.is_none()
-                    && !skip_scm_check
-                {
-                    eprintln!("[Updater] Refusing BinaryPackage install without --service-name <name> (or explicit --skip-scm-check for non-service binaries)");
-                    std::process::exit(2);
-                }
-                if let Some(ref svc) = svc_name_opt {
-                    if let Err(e) = stop_scm_service(svc, Duration::from_secs(15)) {
-                        eprintln!("[Updater] Warning stopping service '{svc}' before swap: {e}");
-                    }
-                }
-                match apply_verified_artifact_atomic(
-                    &manifest,
-                    &pp,
-                    &tp,
-                    ed25519_pub.as_deref(),
-                    hmac_key.as_deref(),
-                    |p| match manifest.artifact_kind {
-                        ArtifactKind::PolicyBundle => {
+                if manifest.artifact_kind == ArtifactKind::PolicyBundle {
+                    match apply_verified_artifact_atomic(
+                        &manifest,
+                        &pp,
+                        &tp,
+                        ed25519_pub.as_deref(),
+                        hmac_key.as_deref(),
+                        |p| {
                             let raw = fs::read_to_string(p)
                                 .map_err(|e| format!("Failed reading applied policy bundle: {e}"))?;
                             serde_json::from_str::<PolicyMatrix>(&raw)
                                 .map(|_| ())
                                 .map_err(|e| format!("Invalid PolicyMatrix JSON after swap: {e}"))
+                        },
+                    ) {
+                        Ok(UpdateApplyOutcome::Applied {
+                            version,
+                            sha256,
+                            lkg_preserved,
+                        }) => {
+                            println!(
+                                "[Updater] Applied and verified policy bundle version='{}' sha256={} lkg_preserved={}",
+                                version, sha256, lkg_preserved
+                            );
                         }
-                        ArtifactKind::BinaryPackage => {
-                            let bytes = fs::read(p)
-                                .map_err(|e| format!("Failed reading applied binary: {e}"))?;
-                            if bytes.len() < 4096 || !bytes.starts_with(b"MZ") {
-                                return Err("Applied binary failed PE header sanity check".to_string());
-                            }
-                            if manifest.require_authenticode {
-                                let status = query_pe_signature_status(&p.to_string_lossy());
-                                if status != "signed_valid" {
-                                    return Err(format!("Applied binary Authenticode check failed ({status})"));
-                                }
-                            }
-                            if let Some(ref svc) = svc_name_opt {
-                                if let Err(e) = start_scm_service(svc) {
-                                    let _ = stop_scm_service(svc, Duration::from_secs(10));
-                                    return Err(format!("Service '{svc}' failed starting under SCM: {e}"));
-                                }
-                                if let Err(e) = verify_service_running_and_version(
-                                    svc,
-                                    Some(&manifest.version),
-                                    Duration::from_secs(timeout_secs),
-                                ) {
-                                    let _ = stop_scm_service(svc, Duration::from_secs(10));
-                                    return Err(e);
-                                }
-                            } else {
-                                let out = std::process::Command::new(p)
-                                    .arg("--version")
-                                    .output()
-                                    .map_err(|e| format!("Applied binary --version probe failed: {e}"))?;
-                                if !out.status.success() {
-                                    return Err(format!(
-                                        "Applied binary --version returned non-zero status {:?}",
-                                        out.status.code()
-                                    ));
-                                }
-                                let stdout = String::from_utf8_lossy(&out.stdout);
-                                if !stdout.contains(manifest.version.trim()) {
-                                    return Err(format!(
-                                        "Applied binary reported '{}', expected '{}'",
-                                        stdout.trim(),
-                                        manifest.version
-                                    ));
-                                }
-                            }
-                            Ok(())
+                        Ok(UpdateApplyOutcome::RolledBackAfterFailedCheck {
+                            failed_version,
+                            restored_version,
+                            reason,
+                        }) => {
+                            eprintln!(
+                                "[Updater] FAILED policy validation for '{}' (rolled back to {:?}): {}",
+                                failed_version, restored_version, reason
+                            );
+                            std::process::exit(1);
                         }
-                    },
-                ) {
-                    Ok(UpdateApplyOutcome::Applied {
-                        version,
-                        sha256,
-                        lkg_preserved,
-                    }) => {
-                        println!(
-                            "[Updater] Applied and verified healthy update version='{}' sha256={} lkg_preserved={}",
-                            version, sha256, lkg_preserved
-                        );
+                        Err(e) => {
+                            eprintln!("[Updater] Policy apply failed: {e}");
+                            std::process::exit(1);
+                        }
                     }
-                    Ok(UpdateApplyOutcome::RolledBackAfterFailedCheck {
-                        failed_version,
-                        restored_version,
-                        reason,
-                    }) => {
-                        if let Some(ref svc) = svc_name_opt {
-                            let _ = start_scm_service(svc);
+                } else {
+                    let probe_timeout = Duration::from_secs(timeout_secs.min(15));
+                    let ready_timeout = Duration::from_secs(timeout_secs);
+                    let mut live_ops = LiveScmServiceOps;
+                    let req = BinaryUpdateRequest {
+                        manifest: &manifest,
+                        staged_payload_path: &pp,
+                        target_path: &tp,
+                        service_name: svc_name_opt.as_deref(),
+                        skip_scm_check,
+                        ed25519_pub_bytes: ed25519_pub.as_deref(),
+                        hmac_key: hmac_key.as_deref(),
+                        probe_timeout,
+                        ready_timeout,
+                    };
+                    match apply_binary_update_with_ops(&req, &mut live_ops) {
+                        Ok(BinaryUpdateStatus::Applied {
+                            version,
+                            sha256,
+                            lkg_preserved,
+                        }) => {
+                            println!(
+                                "[Updater] Applied and verified healthy update version='{}' sha256={} lkg_preserved={}",
+                                version, sha256, lkg_preserved
+                            );
                         }
-                        eprintln!(
-                            "[Updater] FAILED health check for '{}' (rolled back to {:?}): {}",
-                            failed_version, restored_version, reason
-                        );
-                        std::process::exit(1);
-                    }
-                    Err(e) => {
-                        if let Some(ref svc) = svc_name_opt {
-                            let _ = start_scm_service(svc);
+                        Ok(BinaryUpdateStatus::RolledBackHealthy {
+                            failed_version,
+                            restored_version,
+                            reason,
+                        }) => {
+                            eprintln!(
+                                "[Updater] FAILED readiness check for '{}' ({}); rolled back to {:?} and verified LKG service readiness",
+                                failed_version, reason, restored_version
+                            );
+                            std::process::exit(1);
                         }
-                        eprintln!("[Updater] Apply failed: {e}");
-                        std::process::exit(1);
+                        Err(e) => {
+                            eprintln!("[Updater] Binary update failed: {e}");
+                            std::process::exit(1);
+                        }
                     }
                 }
             }

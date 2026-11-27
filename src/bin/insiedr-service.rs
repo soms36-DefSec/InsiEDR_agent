@@ -65,6 +65,7 @@ const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVICE_NAME: &str = "InsiEDR";
 
 static SCM_MANAGED: AtomicBool = AtomicBool::new(false);
+static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 static SCM_STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
 static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
@@ -380,11 +381,92 @@ fn print_version() {
     println!("insiedr-service {AGENT_VERSION}");
 }
 
+#[allow(clippy::type_complexity)]
+fn init_spooler_and_window(
+    config: &AgentConfig,
+) -> Result<
+    (
+        Arc<SqliteSpooler>,
+        String,
+        u64,
+        u64,
+        insiedr_core::core::window::WindowReducerState,
+        Vec<insiedr_core::core::window::SealedWindowRecord>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    insiedr_core::control::set_task_ledger_db(&config.spool_db_path);
+    let max_spool_bytes = config.spool_max_size_mb.saturating_mul(1024 * 1024);
+    let spooler = Arc::new(
+        SqliteSpooler::new(&config.spool_db_path, 50_000)?.with_byte_budget(max_spool_bytes),
+    );
+    let epoch = spooler.ensure_epoch()?;
+    let boot_generation = spooler.init_boot_generation(
+        insiedr_core::core::window::current_boot_time_unix_secs(),
+    )?;
+    let phase_offset_secs =
+        insiedr_core::core::window::enrollment_phase_offset_secs(&config.agent_id);
+    let (open_window, pending_sealed_windows) = {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prev_open = spooler.load_latest_open_window()?;
+        let (expired_sealed, active_win) = insiedr_core::core::window::reconcile_on_startup(
+            prev_open,
+            &config.agent_id,
+            boot_generation,
+            now_ms,
+            phase_offset_secs,
+            "v1.0",
+        );
+        let mut initial_sealed = Vec::new();
+        if let Some(sealed) = expired_sealed {
+            let mut snapshot = active_win.clone();
+            snapshot.window_id = sealed.window_id.clone();
+            snapshot.bounds = sealed.bounds;
+            snapshot.partial = sealed.partial;
+            snapshot.gap_reasons = sealed.gap_reasons.clone();
+            spooler.seal_window_atomic(&sealed, &snapshot, Some(&active_win))?;
+            println!(
+                "[Window] Reconciled expired window {} on startup (partial={}, gaps={:?})",
+                sealed.window_id, sealed.partial, sealed.gap_reasons
+            );
+            initial_sealed.push(sealed);
+        } else {
+            spooler.save_open_window_checkpoint(&active_win)?;
+        }
+        (active_win, initial_sealed)
+    };
+    Ok((
+        spooler,
+        epoch,
+        boot_generation,
+        phase_offset_secs,
+        open_window,
+        pending_sealed_windows,
+    ))
+}
+
+fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
+    let config = AgentConfig::load()?;
+    let (_spooler, epoch, boot_gen, _, _, _) = init_spooler_and_window(&config)?;
+    println!(
+        "insiedr-service {AGENT_VERSION} ready (spool={}, epoch={epoch}, boot_gen={boot_gen})",
+        config.spool_db_path
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         print_version();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--self-check") {
+        if let Err(e) = run_self_check() {
+            eprintln!("[SelfCheck] Initialization failed: {e}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -428,6 +510,7 @@ async fn run_sensor_runtime(
     once_mode: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    SERVICE_READY.store(false, AtomicOrdering::SeqCst);
     println!("=== InsiEDR Enterprise Agent v{} ({}) ===", AGENT_VERSION, if scm_managed { "SCM Service" } else { "Console" });
 
     // 0. Enable Windows Enterprise EDR Privileges (SeDebugPrivilege, SeSecurityPrivilege, SeBackupPrivilege)
@@ -555,6 +638,7 @@ async fn run_sensor_runtime(
                                             Some("insiedr-status-query") => {
                                                 let status_resp = serde_json::json!({
                                                     "ok": true,
+                                                    "ready": SERVICE_READY.load(AtomicOrdering::SeqCst),
                                                     "service": SERVICE_NAME,
                                                     "version": AGENT_VERSION,
                                                     "pid": std::process::id(),
@@ -678,46 +762,14 @@ async fn run_sensor_runtime(
     insiedr_core::engine::policy_matrix::set_active_policy_matrix(loaded_matrix);
 
     // 4. Initialize SQLite WAL Spooler & Durable Command Ledger
-    insiedr_core::control::set_task_ledger_db(&config.spool_db_path);
-    let max_spool_bytes = config.spool_max_size_mb.saturating_mul(1024 * 1024);
-    let spooler = Arc::new(
-        SqliteSpooler::new(&config.spool_db_path, 50_000)?.with_byte_budget(max_spool_bytes),
-    );
-    let epoch = spooler.ensure_epoch()?;
-    let boot_generation = spooler.init_boot_generation(
-        insiedr_core::core::window::current_boot_time_unix_secs(),
-    )?;
-    let phase_offset_secs =
-        insiedr_core::core::window::enrollment_phase_offset_secs(&config.agent_id);
-    let (mut open_window, mut pending_sealed_windows) = {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let prev_open = spooler.load_latest_open_window()?;
-        let (expired_sealed, active_win) = insiedr_core::core::window::reconcile_on_startup(
-            prev_open,
-            &config.agent_id,
-            boot_generation,
-            now_ms,
-            phase_offset_secs,
-            "v1.0",
-        );
-        let mut initial_sealed = Vec::new();
-        if let Some(sealed) = expired_sealed {
-            let mut snapshot = active_win.clone();
-            snapshot.window_id = sealed.window_id.clone();
-            snapshot.bounds = sealed.bounds;
-            snapshot.partial = sealed.partial;
-            snapshot.gap_reasons = sealed.gap_reasons.clone();
-            spooler.seal_window_atomic(&sealed, &snapshot, Some(&active_win))?;
-            println!(
-                "[Window] Reconciled expired window {} on startup (partial={}, gaps={:?})",
-                sealed.window_id, sealed.partial, sealed.gap_reasons
-            );
-            initial_sealed.push(sealed);
-        } else {
-            spooler.save_open_window_checkpoint(&active_win)?;
-        }
-        (active_win, initial_sealed)
-    };
+    let (
+        spooler,
+        epoch,
+        boot_generation,
+        phase_offset_secs,
+        mut open_window,
+        mut pending_sealed_windows,
+    ) = init_spooler_and_window(&config)?;
     println!(
         "[Spool] SQLite WAL queue & task ledger initialized ({}, epoch={}, boot_gen={}, phase={}s, budget={}MB)",
         config.spool_db_path, epoch, boot_generation, phase_offset_secs, config.spool_max_size_mb
@@ -834,6 +886,7 @@ async fn run_sensor_runtime(
         None
     };
 
+    SERVICE_READY.store(true, AtomicOrdering::SeqCst);
     if scm_managed {
         update_scm_status(SERVICE_RUNNING, 0, 0, true);
     }
@@ -1200,6 +1253,7 @@ async fn run_sensor_runtime(
         }
     }
 
+    SERVICE_READY.store(false, AtomicOrdering::SeqCst);
     if let Err(e) = spooler.save_open_window_checkpoint(&open_window) {
         eprintln!("[Window] Final shutdown checkpoint warning: {e}");
     }
