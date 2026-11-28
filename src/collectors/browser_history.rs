@@ -42,6 +42,13 @@ fn bridge() -> &'static Mutex<BrowserBridgeState> {
     BROWSER_BRIDGE.get_or_init(|| Mutex::new(BrowserBridgeState::default()))
 }
 
+pub fn has_pending_extension_events() -> bool {
+    bridge()
+        .lock()
+        .map(|st| !st.extension_events.is_empty())
+        .unwrap_or(false)
+}
+
 /// Classifies a domain / account tenant strictly into `corporate`, `personal`, or `unknown`
 /// so same-domain consumer vs corporate tenants (e.g. SharePoint/Google Workspace vs gmail) are separated.
 pub fn classify_account_tenant(

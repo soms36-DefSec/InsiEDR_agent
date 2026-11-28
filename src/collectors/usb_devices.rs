@@ -1289,6 +1289,10 @@ impl UsbDeviceCollector {
     }
 
     pub fn collect_from_events(&self, events: Vec<UsbPnpEvent>) -> CollectorResult {
+        self.collect_observations(events, true)
+    }
+
+    pub fn collect_observations(&self, events: Vec<UsbPnpEvent>, inventory: bool) -> CollectorResult {
         use chrono::Timelike;
         self.monitor.start_monitoring();
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1306,7 +1310,7 @@ impl UsbDeviceCollector {
             .count();
         let unauthorized = present.iter().any(|d| !d.approved)
             || events.iter().any(|e| !e.approved);
-        let usbstor_history = enumerate_usbstor_registry();
+        let registry_count = inventory.then(|| enumerate_usbstor_registry().len());
 
         let mut after_hours_usage = 0usize;
         let mut first_usage_hour: Option<u32> = None;
@@ -1353,7 +1357,7 @@ impl UsbDeviceCollector {
                 "events": events,
                 "transitions_count": arrivals + removals,
                 "unauthorized_usb_detected": unauthorized,
-                "usbstor_registry_count": usbstor_history.len(),
+                "usbstor_registry_count": registry_count,
                 "coverage_error": err_msg,
             }),
             QualityFlags {

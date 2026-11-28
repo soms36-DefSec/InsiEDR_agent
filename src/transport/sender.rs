@@ -9,7 +9,7 @@ use crate::protocol::heartbeat::{
     BatchControlDirective, HeartbeatRequest, HostMetrics, PiggybackedHeartbeat, TaskResultPayload,
 };
 use crate::protocol::payload::{
-    compress_zstd, BatchPriority, CollectorResult, QualityFlags, TelemetryBatch,
+    compress_zstd, BatchPriority, CollectorResult, QualityFlags, TelemetryBatch, TelemetryPayload,
 };
 use crate::protocol::proto::WireEnvelopeProto;
 use crate::protocol::{
@@ -420,25 +420,19 @@ pub fn pack_sealed_windows_with_control(
     heartbeat: Option<PiggybackedHeartbeat>,
     task_results: Option<Vec<TaskResultPayload>>,
 ) -> Result<Option<(String, usize, usize)>, String> {
-    if !config.recovery_packing_enabled {
-        return Ok(None);
-    }
     let pressure = spooler.pressure(
         config.spool_high_watermark_percent,
         config.spool_critical_watermark_percent,
     );
-    if pressure != SpoolPressure::Normal {
-        return Ok(None);
-    }
-    if !state.allow_background_replay || state.server_pressure_state != "normal" {
-        return Ok(None);
-    }
-
-    let max_k = config
-        .recovery_pack_max_windows
-        .clamp(1, DEFAULT_MAX_RECOVERY_WINDOWS)
-        .min(config.batch_max_events.max(1));
-
+    let replay = config.recovery_packing_enabled && config.use_batch_ingest
+        && state.allow_background_replay && state.server_pressure_state == "normal"
+        && pressure == SpoolPressure::Normal;
+    let max_k = if replay {
+        config.recovery_pack_max_windows.clamp(1, DEFAULT_MAX_RECOVERY_WINDOWS)
+            .min(config.batch_max_events.max(1))
+    } else {
+        1
+    };
     let candidates = spooler
         .list_pending_sealed_windows(max_k)
         .map_err(|e| format!("failed listing sealed windows: {e}"))?;
@@ -488,20 +482,54 @@ pub fn pack_sealed_windows_with_control(
     let mut captured_wire_bytes = 0usize;
 
     spooler
-        .freeze_batch_atomic_wire(
+        .freeze_wire_for_endpoint(
             &batch_id,
             count,
-            BatchPriority::Background.spool_level(),
+            BatchPriority::Normal.spool_level(),
             &chosen_ids,
             None,
+            config.use_batch_ingest,
             |epoch, seq_start| {
+                if !config.use_batch_ingest {
+                    let record = &chosen_results[0];
+                    let created_at = record.collected_at.clone();
+                    let (wire, binary, headers) = match config.serialization_format {
+                        SerializationFormat::Json => {
+                            let mut payload = TelemetryPayload::with_username(
+                                config.agent_id.clone(), hostname.into(), username.into(),
+                                batch_id.clone(), created_at.clone(),
+                            );
+                            payload.add_collector(record.clone());
+                            let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
+                            let (env, headers) = encrypt_wire_bytes_for_config(
+                                config, &batch_id, &raw, created_at,
+                            )?;
+                            (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
+                        }
+                        SerializationFormat::Protobuf => {
+                            let batch = TelemetryBatch::from_collectors(
+                                batch_id.clone(), config.agent_id.clone(), epoch.into(),
+                                hostname.into(), username.into(), BatchPriority::Normal,
+                                seq_start, &chosen_results,
+                            );
+                            let (env, headers) = encrypt_wire_proto_for_config(
+                                config, &batch_id, &batch.to_protobuf_bytes(), created_at,
+                                "", CONTENT_FORMAT_PROTOBUF,
+                            )?;
+                            (env.encode_to_vec(), true, headers)
+                        }
+                    };
+                    let headers = serde_json::to_string(&headers).map_err(|e| e.to_string())?;
+                    captured_wire_bytes = wire.len() + headers.len();
+                    return Ok((wire, binary, headers));
+                }
                 let (wire_payload, is_proto, hdr_json, _decoded, wire_len) =
                     build_frozen_batch_wire_for_config(
                         config,
                         &batch_id,
                         epoch,
                         seq_start,
-                        BatchPriority::Background,
+                        BatchPriority::Normal,
                         hostname,
                         username,
                         &chosen_results,
@@ -917,7 +945,7 @@ pub async fn execute_scheduled_slot<F>(
             None
         };
 
-        let packed_now = if !has_existing_pending {
+        let packed_now = if !has_existing_pending && (config.use_batch_ingest || staged_tasks_for_pack.is_none()) {
             match pack_sealed_windows_with_control(
                 config,
                 spooler,
@@ -1159,16 +1187,17 @@ pub async fn run_unified_sender_loop<F>(
     transport: Arc<InsiTransportClient>,
     state_cache: Arc<AsyncMutex<TelemetryStateCache>>,
     status_provider: HostStatusProvider,
-    phase_offset_secs: u64,
+    phase_offset_secs: impl Into<Option<u64>>,
     mut cmd_rx: mpsc::Receiver<SenderCommand>,
     mut sample_host_metrics: F,
 ) where
     F: FnMut() -> (Option<f32>, Option<f32>) + Send + 'static,
 {
     let mut runtime = SenderRuntimeState::new();
+    let phase_offset_secs = phase_offset_secs.into();
     let initial_wait = duration_until_next_slot(
         Utc::now().timestamp_millis(),
-        phase_offset_secs,
+        phase_offset_secs.unwrap_or_default(),
         config.window_interval_secs,
     );
     let mut next_slot = TokioInstant::now() + initial_wait;
@@ -1177,7 +1206,7 @@ pub async fn run_unified_sender_loop<F>(
         let now_inst = TokioInstant::now();
         let sleep_dur = next_slot.saturating_duration_since(now_inst);
         tokio::select! {
-            _ = tokio::time::sleep(sleep_dur) => {
+            _ = tokio::time::sleep(sleep_dur), if phase_offset_secs.is_some() => {
                 execute_scheduled_slot(
                     &config,
                     &spooler,
@@ -1189,7 +1218,7 @@ pub async fn run_unified_sender_loop<F>(
                 ).await;
                 let wait = duration_until_next_slot(
                     Utc::now().timestamp_millis(),
-                    phase_offset_secs,
+                    phase_offset_secs.unwrap_or_default(),
                     config.window_interval_secs,
                 );
                 next_slot = TokioInstant::now() + wait;

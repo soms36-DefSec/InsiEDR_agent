@@ -198,11 +198,7 @@ impl CollectorId {
     }
 
     pub const fn cadence_secs(self) -> u64 {
-        match self.tier() {
-            CollectionTier::Routine => 180,
-            CollectionTier::Inventory => 900,
-            CollectionTier::Memory => 1800,
-        }
+        crate::core::window::WINDOW_DURATION_SECS as u64
     }
 
     pub const fn declaration(self) -> SourceDeclaration {
@@ -393,7 +389,7 @@ impl CollectorId {
                 &["SeDebugPrivilege"],
                 "Capped at 25 processes and 2000 regions/process; protected PPL processes skipped",
                 "memory_security",
-                "25 procs x 2000 regions / 30m",
+                "25 procs x 2000 regions / window",
             ),
             Self::IoaAlerts => (
                 InputMode::Subscription,

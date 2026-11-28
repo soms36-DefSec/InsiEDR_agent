@@ -890,6 +890,23 @@ impl SqliteSpooler {
     where
         F: FnOnce(&str, u64) -> Result<(Vec<u8>, bool, String), String>,
     {
+        self.freeze_wire_for_endpoint(batch_id, event_count, priority, member_window_ids,
+            state_json, true, build_wire)
+    }
+
+    pub(crate) fn freeze_wire_for_endpoint<F>(
+        &self,
+        batch_id: &str,
+        event_count: usize,
+        priority: i32,
+        member_window_ids: &[String],
+        state_json: Option<&str>,
+        use_batch_ingest: bool,
+        build_wire: F,
+    ) -> SqlResult<(String, u64, u64)>
+    where
+        F: FnOnce(&str, u64) -> Result<(Vec<u8>, bool, String), String>,
+    {
         let count_u64 = (event_count as u64).max(1);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -972,7 +989,7 @@ impl SqliteSpooler {
              (payload_id, envelope_json, headers_json, priority, created_at, retry_count,
               state_json, endpoint_kind, quarantined, byte_len, expected_event_count,
               sequence_start, sequence_end, member_window_ids_json, wire_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'batch', 0, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?13, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 batch_id,
                 envelope_json,
@@ -986,15 +1003,19 @@ impl SqliteSpooler {
                 seq_end as i64,
                 member_json,
                 wire_blob,
+                if use_batch_ingest { "batch" } else { "legacy" },
             ],
         )?;
 
         for wid in member_window_ids {
-            tx.execute(
+            let claimed = tx.execute(
                 "UPDATE window_state SET status = 'frozen', batch_id = ?1, updated_at = ?2
                  WHERE window_id = ?3 AND status = 'sealed'",
                 params![batch_id, now, wid],
             )?;
+            if claimed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
         }
 
         tx.commit()?;

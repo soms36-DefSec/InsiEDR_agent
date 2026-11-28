@@ -211,10 +211,14 @@ impl WindowReducerState {
     }
 
     pub fn increment_counter(&mut self, key: &str, amount: u64) {
-        *self.counters.entry(key.to_string()).or_insert(0) += amount;
+        let count = self.counters.entry(key.to_string()).or_default();
+        *count = count.saturating_add(amount);
     }
 
     pub fn latch_peak(&mut self, key: &str, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         let entry = self.latched_peaks.entry(key.to_string()).or_insert(value);
         if value > *entry {
             *entry = value;
@@ -224,6 +228,111 @@ impl WindowReducerState {
     pub fn latch_flag(&mut self, key: &str, active: bool) {
         let entry = self.latched_flags.entry(key.to_string()).or_insert(false);
         *entry |= active;
+    }
+
+    /// Fold metric leaves under stable collector-qualified paths. Array entries are
+    /// observations of one field. Identifiers and timestamps are evidence metadata.
+    fn latch_metrics(&mut self, path: &str, field: &str, value: &serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::Object(fields) => {
+                for (name, child) in fields {
+                    if matches!(name.as_str(), "filesystems" | "collector_capabilities")
+                        || child.is_null()
+                    {
+                        continue;
+                    }
+                    self.latch_metrics(&format!("{path}.{name}"), name, child);
+                }
+            }
+            Value::Array(values) if field == "keystroke_timings" => {
+                for pair in values.iter().filter_map(Value::as_array) {
+                    for (sample, name) in pair.iter().zip(["dwell_ms", "flight_ms"]) {
+                        if let Some(ms) = sample.as_f64() {
+                            self.latch_peak(&format!("{path}.{name}"), ms);
+                        }
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for item in values {
+                    self.latch_metrics(path, field, item);
+                }
+            }
+            Value::Number(n) => {
+                if !matches!(
+                    field,
+                    "pid"
+                        | "ppid"
+                        | "parent_pid"
+                        | "offending_pid"
+                        | "record_number"
+                        | "base_address"
+                        | "image_base"
+                        | "exit_code"
+                        | "device_number"
+                        | "partition_number"
+                        | "attributes"
+                        | "clipboard_sequence"
+                        | "file_key"
+                        | "file_object"
+                        | "file_ref"
+                        | "parent_ref"
+                        | "usn"
+                        | "reason"
+                        | "state"
+                        | "type"
+                        | "status"
+                        | "next_usn"
+                        | "security_log_cursor"
+                        | "start_ms"
+                        | "end_ms"
+                        | "timestamp_ms"
+                        | "last_input_tick"
+                        | "mount_generation"
+                ) && !field.ends_with("_id")
+                {
+                    if let Some(v) = n.as_f64() {
+                        self.latch_peak(path, v);
+                    }
+                }
+            }
+            Value::Bool(active) => self.latch_flag(path, *active),
+            Value::String(state) => {
+                // Only collector state fields can create categorical flags. Free-text
+                // evidence (paths, command lines, usernames) never becomes a map key.
+                if matches!(
+                    field,
+                    "incident_state"
+                        | "trigger_reason"
+                        | "threat_type"
+                        | "severity"
+                        | "signature_status"
+                        | "trust_state"
+                        | "destination_trust"
+                        | "destination_channel"
+                        | "operation_outcome"
+                        | "event_action"
+                        | "session_type"
+                        | "sensitivity_provenance"
+                        | "printer_kind"
+                        | "kind"
+                        | "state"
+                        | "action"
+                        | "op"
+                        | "outcome"
+                        | "tenant_class"
+                ) || field.ends_with("_status")
+                {
+                    match state.to_ascii_lowercase().as_str() {
+                        "yes" | "true" => self.latch_flag(path, true),
+                        "no" | "false" => self.latch_flag(path, false),
+                        _ => self.latch_flag(&format!("{path}={state}"), true),
+                    }
+                }
+            }
+            Value::Null => {}
+        }
     }
 
     pub fn add_delta(&mut self, key: &str, delta: f64) {
@@ -320,6 +429,28 @@ impl WindowReducerState {
             return;
         }
 
+        let m = &res.metrics;
+        let soft_unavailable = (id == CollectorId::DnsMonitor
+            && m.get("etw_realtime_active").and_then(|v| v.as_bool()) == Some(false))
+            || (id == CollectorId::ShortTermEdrFeature
+                && m.get("security_log_status").and_then(|v| v.as_str()) == Some("unavailable"));
+        if soft_unavailable {
+            self.source_health
+                .insert(col_key.clone(), "unavailable".to_string());
+            self.last_valid_observations.insert(
+                col_key.clone(),
+                LastObservation {
+                    source_id: col_key,
+                    observed_at: res.collected_at.clone(),
+                    value: serde_json::Value::Null,
+                    valid: false,
+                },
+            );
+            return;
+        }
+
+        self.latch_metrics(id.as_str(), "", &res.metrics);
+        self.latch_flag(&format!("{}.critical", id.as_str()), res.status == "critical");
         let health = if res.quality.partial {
             "partial".to_string()
         } else {
@@ -335,8 +466,6 @@ impl WindowReducerState {
                 valid: true,
             },
         );
-
-        let m = &res.metrics;
         let u64_at = |obj: &serde_json::Value, key: &str| -> Option<u64> {
             obj.get(key)
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
@@ -425,11 +554,6 @@ impl WindowReducerState {
                 }
             }
             CollectorId::DnsMonitor => {
-                if bool_at(m, "etw_realtime_active") == Some(false) {
-                    self.source_health
-                        .insert("dns-monitor".to_string(), "unavailable".to_string());
-                    return;
-                }
                 if let Some(q) = u64_at(m, "total_queries_captured") {
                     self.increment_counter("dns_queries", q);
                 }
@@ -456,6 +580,15 @@ impl WindowReducerState {
                 }
                 if let Some(ends) = u64_at(m, "session_ends") {
                     self.increment_counter("session_ends", ends);
+                }
+                if let Some(lo) = u64_at(m, "logoff_count") {
+                    self.increment_counter("logoffs_observed", lo);
+                }
+                if let Some(rr) = u64_at(m, "rdp_reconnects") {
+                    self.increment_counter("rdp_reconnects", rr);
+                }
+                if let Some(rd) = u64_at(m, "rdp_disconnects") {
+                    self.increment_counter("rdp_disconnects", rd);
                 }
                 if let Some(cs) = f64_at(m, "concurrent_sessions") {
                     self.latch_peak("peak_concurrent_sessions", cs);
@@ -485,8 +618,15 @@ impl WindowReducerState {
                 if let Some(sl) = f64_at(m, "successful_logons").or_else(|| f64_at(m, "total_events")) {
                     self.latch_peak("peak_logon_events_window", sl);
                 }
-                if let Some(ah) = bool_at(m, "after_hours_logon") {
+                if let Some(ah) = bool_at(m, "after_hours_logon")
+                    .or_else(|| f64_at(m, "after_hours_logon").map(|count| count > 0.0))
+                {
                     self.latch_flag("after_hours_logon", ah);
+                }
+                if let Some(wl) = bool_at(m, "weekend_logon")
+                    .or_else(|| f64_at(m, "weekend_logon").map(|count| count > 0.0))
+                {
+                    self.latch_flag("weekend_logon", wl);
                 }
                 if let Some(arr) = m.get("recent_events").and_then(|v| v.as_array()) {
                     for ev in arr {
@@ -497,13 +637,13 @@ impl WindowReducerState {
                 }
             }
             CollectorId::ShortTermEdrFeature => {
-                if m.get("security_log_status").and_then(|v| v.as_str()) == Some("unavailable") {
-                    self.source_health.insert(
-                        "short-Term_EDR_Feature".to_string(),
-                        "unavailable".to_string(),
-                    );
-                } else if let Some(r) = f64_at(m, "edr_failed_auth_ratio_window") {
+                if let Some(r) = f64_at(m, "edr_failed_auth_ratio_window") {
                     self.latch_peak("peak_failed_auth_ratio_300s", r);
+                }
+                if let Some(oh) = bool_at(m, "off_hours_auth_count")
+                    .or_else(|| f64_at(m, "off_hours_auth_count").map(|count| count > 0.0))
+                {
+                    self.latch_flag("off_hours_auth_detected", oh);
                 }
             }
             CollectorId::Http => {
@@ -512,26 +652,25 @@ impl WindowReducerState {
                 }
                 if let Some(s) = f64_at(m, "suspicious_url_count") {
                     self.latch_peak("peak_suspicious_urls", s);
+                    self.latch_flag("suspicious_url_detected", s > 0.0);
                 }
                 if let Some(w) = f64_at(m, "watchlisted_domain_hits") {
                     self.latch_peak("peak_watchlist_hits", w);
+                    self.latch_flag("watchlist_domain_hit", w > 0.0);
                 }
                 if m.get("browser_extension_status").and_then(|v| v.as_str()) == Some("unavailable") {
                     self.source_health
                         .insert("http-browser-extension".to_string(), "unavailable".to_string());
                 } else {
-                    self.increment_counter(
-                        "browser_upload_attempts",
-                        u64_at(m, "browser_upload_attempts").unwrap_or(0),
-                    );
-                    self.increment_counter(
-                        "confirmed_browser_uploads",
-                        u64_at(m, "cloud_storage_uploads").unwrap_or(0),
-                    );
+                    let attempts = u64_at(m, "browser_upload_attempts").unwrap_or(0);
+                    let confirmed = u64_at(m, "cloud_storage_uploads").unwrap_or(0);
+                    self.increment_counter("browser_upload_attempts", attempts);
+                    self.increment_counter("confirmed_browser_uploads", confirmed);
                     self.increment_counter(
                         "browser_paste_events",
                         u64_at(m, "browser_paste_events").unwrap_or(0),
                     );
+                    self.latch_flag("browser_upload_detected", attempts > 0 || confirmed > 0);
                 }
                 if let Some(arr) = m.get("extension_events").and_then(|v| v.as_array()) {
                     for ev in arr {
@@ -597,8 +736,16 @@ impl WindowReducerState {
                 }
             }
             CollectorId::KeystrokeCollector => {
-                if let Some(sc) = u64_at(m, "sample_count") {
+                if let Some(sc) = u64_at(m, "sample_count")
+                    .or_else(|| u64_at(m, "dwell_sample_count"))
+                {
                     self.increment_counter("keystroke_samples", sc);
+                }
+                if let Some(bc) = u64_at(m, "backspace_count") {
+                    self.increment_counter("keystroke_backspaces", bc);
+                }
+                if let Some(tk) = u64_at(m, "total_keys_sampled") {
+                    self.increment_counter("keystroke_total_keys", tk);
                 }
             }
             CollectorId::PersistenceMonitor => {
@@ -650,6 +797,10 @@ impl WindowReducerState {
                 if let Some(c) = u64_at(m, "pipes_closed") {
                     self.increment_counter("pipes_closed", c);
                 }
+                if let Some(susp) = f64_at(m, "suspicious_pipes_count") {
+                    self.latch_peak("peak_suspicious_pipes", susp);
+                    self.latch_flag("suspicious_pipe_detected", susp > 0.0);
+                }
                 if let Some(arr) = m.get("events").and_then(|v| v.as_array()) {
                     for ev in arr {
                         if let Some(eid) = ev.get("event_id").and_then(|v| v.as_str()) {
@@ -666,12 +817,19 @@ impl WindowReducerState {
                 if let Some(cnt) = f64_at(m, "event_count") {
                     self.latch_peak("peak_fim_audited_files", cnt);
                 }
+                let mut fim_changed = false;
+                let mut saw_fim_counter = false;
                 for key in ["files_modified", "files_added", "files_deleted"] {
                     if let Some(v) = u64_at(m, key) {
+                        saw_fim_counter = true;
                         if v > 0 {
+                            fim_changed = true;
                             self.increment_counter(&format!("fim_{key}"), v);
                         }
                     }
+                }
+                if saw_fim_counter {
+                    self.latch_flag("fim_modifications_detected", fim_changed);
                 }
                 if let Some(arr) = m.get("integrity_events").and_then(|v| v.as_array()) {
                     for ev in arr {
@@ -687,32 +845,36 @@ impl WindowReducerState {
                 if let Some(r) = u64_at(m, "usn_records_captured") {
                     self.increment_counter("usn_records_captured", r);
                 }
+                if let Some(days) = m.get("daily_file_deletes_utc").and_then(|v| v.as_object()) {
+                    let deletes: u64 = days.values().filter_map(|v| v.as_u64()).sum();
+                    if deletes > 0 {
+                        self.increment_counter("usn_file_deletes", deletes);
+                    }
+                }
                 if bool_at(m, "journal_gap_detected") == Some(true) {
                     self.add_gap_reason("usn_journal_gap");
                 }
             }
             CollectorId::DataMovement => {
+                let attempted = u64_at(m, "attempted_transfers").unwrap_or(0);
+                let completed = u64_at(m, "completed_transfers").unwrap_or(0);
+                let canceled = u64_at(m, "canceled_transfers").unwrap_or(0);
+                let failed = u64_at(m, "failed_transfers").unwrap_or(0);
+                let unk = u64_at(m, "unknown_transfers").unwrap_or(0);
                 self.increment_counter("file_creates", u64_at(m, "files_created").unwrap_or(0));
                 self.increment_counter("file_renames", u64_at(m, "files_renamed").unwrap_or(0));
                 self.increment_counter("file_deletes", u64_at(m, "files_deleted").unwrap_or(0));
-                self.increment_counter(
-                    "attempted_transfers",
-                    u64_at(m, "attempted_transfers").unwrap_or(0),
-                );
-                self.increment_counter(
-                    "completed_transfers",
-                    u64_at(m, "completed_transfers").unwrap_or(0),
-                );
-                self.increment_counter(
-                    "canceled_transfers",
-                    u64_at(m, "canceled_transfers").unwrap_or(0),
-                );
-                self.increment_counter("failed_transfers", u64_at(m, "failed_transfers").unwrap_or(0));
-                if let Some(unk) = u64_at(m, "unknown_transfers") {
-                    if unk > 0 {
-                        self.increment_counter("unknown_transfers", unk);
-                    }
+                self.increment_counter("attempted_transfers", attempted);
+                self.increment_counter("completed_transfers", completed);
+                self.increment_counter("canceled_transfers", canceled);
+                self.increment_counter("failed_transfers", failed);
+                if unk > 0 {
+                    self.increment_counter("unknown_transfers", unk);
                 }
+                self.latch_flag(
+                    "data_movement_active",
+                    attempted > 0 || completed > 0 || canceled > 0 || failed > 0 || unk > 0,
+                );
                 if let Some(b) = f64_at(m, "observed_bytes") {
                     self.add_delta("observed_bytes", b);
                 }
@@ -739,6 +901,7 @@ impl WindowReducerState {
             }
             CollectorId::PrintMonitor => {
                 if let Some(installed) = f64_at(m, "printers_installed") {
+                    self.latch_peak("peak_printers_installed", installed);
                     self.set_ending_gauge("ending_printers_installed", serde_json::json!(installed as u64));
                 }
                 if m.get("print_jobs_status").and_then(|v| v.as_str()) == Some("unavailable") {
@@ -774,6 +937,14 @@ impl WindowReducerState {
                 }
             }
             CollectorId::Devices => {
+                if let Some(n) = u64_at(m, "ending_connected")
+                    .or_else(|| u64_at(m, "usb_devices_count"))
+                {
+                    self.usb_peak_connected = self.usb_peak_connected.max(n);
+                    self.latch_peak("usb_peak_connected", self.usb_peak_connected as f64);
+                    self.latch_peak("devices.usb_devices_count", self.usb_peak_connected as f64);
+                    self.latch_flag("usb_active", n > 0 || self.usb_peak_connected > 0);
+                }
                 if let Some(unauth) = bool_at(m, "unauthorized_usb_detected") {
                     self.latch_flag("unauthorized_usb_detected", unauth);
                 }
@@ -781,6 +952,7 @@ impl WindowReducerState {
             CollectorId::IoaAlerts => {
                 if let Some(ac) = u64_at(m, "alert_count") {
                     self.increment_counter("ioa_alerts", ac);
+                    self.latch_flag("ioa_alert_triggered", ac > 0);
                     if ac > 0 {
                         self.latch_peak("max_security_severity", 90.0);
                     }
@@ -815,14 +987,24 @@ impl WindowReducerState {
                 }
             }
             CollectorId::MemoryScanner => {
+                let threat_flag = bool_at(m, "threats_detected") == Some(true)
+                    || f64_at(m, "threats_detected").is_some_and(|th| th > 0.0);
                 if let Some(th) = f64_at(m, "threats_detected") {
                     self.latch_peak("peak_memory_threats", th);
-                    if th > 0.0 {
-                        self.latch_peak("max_security_severity", 90.0);
-                    }
+                } else if m.get("threats_detected").is_some_and(|v| v.is_boolean()) {
+                    self.latch_peak("peak_memory_threats", if threat_flag { 1.0 } else { 0.0 });
                 }
-                if bool_at(m, "threats_detected") == Some(true) {
+                if m.get("threats_detected").is_some() {
+                    self.latch_flag("memory_threats_detected", threat_flag);
+                }
+                if threat_flag {
                     self.latch_peak("max_security_severity", 90.0);
+                }
+                if let Some(rp) = f64_at(m, "reflective_pe_injections") {
+                    self.latch_peak("peak_reflective_pe_injections", rp);
+                }
+                if let Some(hm) = f64_at(m, "phantom_hollowed_mappings") {
+                    self.latch_peak("peak_hollowed_mappings", hm);
                 }
                 if let Some(arr) = m.get("open_incident_ids").and_then(|v| v.as_array()) {
                     for iid in arr {
@@ -912,6 +1094,10 @@ impl WindowReducerState {
                 volumes,
                 approved,
             } => {
+                self.latch_flag("usb_active", true);
+                if let Some(approved) = approved {
+                    self.latch_flag("unauthorized_usb_detected", !approved);
+                }
                 // Pre-attached drive establishes presence with ZERO insertions
                 self.usb_ending_known = true;
                 self.present_usb_devices.insert(
@@ -931,6 +1117,8 @@ impl WindowReducerState {
                 self.usb_peak_connected = self
                     .usb_peak_connected
                     .max(self.present_usb_devices.len() as u64);
+                self.latch_peak("usb_peak_connected", self.usb_peak_connected as f64);
+                self.latch_peak("devices.usb_devices_count", self.usb_peak_connected as f64);
             }
             UsbTransition::Arrival {
                 device_id,
@@ -940,6 +1128,10 @@ impl WindowReducerState {
                 mount_generation,
             } => {
                 self.usb_ending_known = true;
+                self.latch_flag("usb_active", true);
+                if let Some(approved) = approved {
+                    self.latch_flag("unauthorized_usb_detected", !approved);
+                }
                 // Second partition/volume notification for the same already-present mount generation adds 0 extra insertions
                 let is_new_mount = match self.present_usb_devices.get(&device_id) {
                     Some(existing) if existing.mount_generation == mount_generation => false,
@@ -975,6 +1167,8 @@ impl WindowReducerState {
                 self.usb_peak_connected = self
                     .usb_peak_connected
                     .max(self.present_usb_devices.len() as u64);
+                self.latch_peak("usb_peak_connected", self.usb_peak_connected as f64);
+                self.latch_peak("devices.usb_devices_count", self.usb_peak_connected as f64);
             }
             UsbTransition::Removal { device_id } => {
                 self.usb_ending_known = true;
@@ -1100,6 +1294,12 @@ impl WindowReducerState {
                 .cloned()
                 .collect();
             next.usb_peak_connected = next.present_usb_devices.len() as u64;
+            next.latch_peak("usb_peak_connected", next.usb_peak_connected as f64);
+            next.latch_peak("devices.usb_devices_count", next.usb_peak_connected as f64);
+            next.latch_flag("usb_active", next.usb_peak_connected > 0);
+            if next.present_usb_devices.values().any(|device| device.approved == Some(false)) {
+                next.latch_flag("unauthorized_usb_detected", true);
+            }
         } else {
             next.usb_ending_known = false;
         }
@@ -1149,7 +1349,15 @@ pub fn reconcile_on_startup(
         Some(mut prev) => {
             let same_boot = prev.boot_generation == current_boot_gen;
             let same_window = prev.bounds.contains(now_ms);
-            if same_boot && same_window {
+            if same_window {
+                if !same_boot {
+                    prev.add_gap_reason("reboot_or_service_restart_during_window");
+                    prev.boot_generation = current_boot_gen;
+                    prev.counter_baselines.clear();
+                    prev.present_usb_devices.clear();
+                    prev.usb_ending_known = false;
+                    prev.carried_activity_intervals.clear();
+                }
                 return (None, prev);
             }
             if !same_boot {
@@ -1160,7 +1368,7 @@ pub fn reconcile_on_startup(
                 // Machine was down at boundary close -> ending boundary state is unknown
                 prev.usb_ending_known = false;
             }
-            let sealed = prev.into_sealed_record(now_ms);
+            let sealed = prev.into_sealed_record(prev.bounds.end_unix_ms.min(now_ms));
             let next_open = if same_boot {
                 prev.start_successor(target_bounds, current_boot_gen)
             } else {

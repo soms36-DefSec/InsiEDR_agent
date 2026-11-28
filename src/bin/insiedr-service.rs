@@ -26,27 +26,22 @@ use insiedr_core::collectors::usb_devices::{UsbDeviceCollector, UsbDeviceMonitor
 use insiedr_core::collectors::usn::UsnCollector;
 use insiedr_core::collectors::wmi_activity::WmiActivityCollector;
 use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
-use insiedr_core::collectors::{should_collect_for_pressure, Collector, CollectorId};
-use insiedr_core::core::config::{AgentConfig, SerializationFormat};
+use insiedr_core::collectors::{CollectionTier, Collector, CollectorId};
+use insiedr_core::core::config::AgentConfig;
+use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::state_cache::TelemetryStateCache;
-use insiedr_core::protocol::payload::{
-    BatchPriority, CollectorResult, QualityFlags, TelemetryBatch, TelemetryPayload,
-};
-use insiedr_core::protocol::CONTENT_FORMAT_PROTOBUF;
-use insiedr_core::spool::sqlite_spool::{SpoolPressure, SqliteSpooler};
+use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
+use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    build_frozen_batch_wire_for_config, drain_spool_slice, encrypt_wire_bytes_for_config,
-    encrypt_wire_proto_for_config, execute_scheduled_slot, run_unified_sender_loop,
-    HostStatusProvider, SenderCommand, SenderRuntimeState,
+    execute_scheduled_slot, run_unified_sender_loop, HostStatusProvider, SenderCommand,
+    SenderRuntimeState,
 };
-use prost::Message;
-use ring::rand::{SecureRandom, SystemRandom};
 use std::env;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
@@ -263,125 +258,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     update_scm_status(SERVICE_STOPPED, exit_code, 0, false);
 }
 
-fn random_u64() -> u64 {
-    let rng = SystemRandom::new();
-    let mut bytes = [0u8; 8];
-    if rng.fill(&mut bytes).is_ok() {
-        u64::from_le_bytes(bytes)
-    } else {
-        17
-    }
-}
-
-async fn spool_batch_chunks(
-    config: &AgentConfig,
-    spooler: &SqliteSpooler,
-    sender_tx: &mpsc::Sender<SenderCommand>,
-    once_mode: bool,
-    transport: &InsiTransportClient,
-    state_cache: &AsyncMutex<TelemetryStateCache>,
-    priority: BatchPriority,
-    hostname: &str,
-    username: &str,
-    items: &[CollectorResult],
-    member_window_ids: &[String],
-    commit_state_json: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if items.is_empty() {
-        return Ok(());
-    }
-
-    let mut chunks: Vec<&[CollectorResult]> = Vec::new();
-    let mut start = 0usize;
-    let mut approx_bytes = 0usize;
-    for (idx, item) in items.iter().enumerate() {
-        let est = serde_json::to_vec(item)
-            .map(|v| v.len())
-            .unwrap_or(512)
-            .saturating_add(128);
-        let would_overflow_count = (idx - start) >= config.batch_max_events;
-        let would_overflow_bytes =
-            (idx > start) && (approx_bytes + est > config.batch_max_uncompressed_bytes);
-        if would_overflow_count || would_overflow_bytes {
-            chunks.push(&items[start..idx]);
-            start = idx;
-            approx_bytes = 0;
-        }
-        approx_bytes = approx_bytes.saturating_add(est);
-    }
-    if start < items.len() {
-        chunks.push(&items[start..]);
-    }
-
-    let num_chunks = chunks.len();
-    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-        let batch_id = Uuid::new_v4().to_string();
-        let chunk_state = if chunk_idx + 1 == num_chunks {
-            commit_state_json
-        } else {
-            None
-        };
-        let window_refs: &[String] = if chunk_idx == 0 {
-            member_window_ids
-        } else {
-            &[]
-        };
-
-        loop {
-            let freeze_res = spooler.freeze_batch_atomic_wire(
-                &batch_id,
-                chunk.len(),
-                priority.spool_level(),
-                window_refs,
-                chunk_state,
-                |epoch, seq_start| {
-                    let (wire_payload, is_proto, hdr_json, _, _) =
-                        build_frozen_batch_wire_for_config(
-                            config,
-                            &batch_id,
-                            epoch,
-                            seq_start,
-                            priority,
-                            hostname,
-                            username,
-                            chunk,
-                            None,
-                            None,
-                        )?;
-                    Ok((wire_payload, is_proto, hdr_json))
-                },
-            );
-
-            match freeze_res {
-                Ok(_) => break,
-                Err(e) => {
-                    eprintln!("[Spool] Spool full/backpressure while freezing {batch_id}: {e}");
-                    let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-                    if once_mode {
-                        let mut rt = SenderRuntimeState::new();
-                        let _ = drain_spool_slice(
-                            config,
-                            spooler,
-                            transport,
-                            state_cache,
-                            &mut rt,
-                            None,
-                        )
-                        .await;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
-        }
-    }
-    if priority == BatchPriority::Critical {
-        let _ = sender_tx.try_send(SenderCommand::WakeCritical);
-    } else {
-        let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-    }
-    Ok(())
-}
-
 fn print_version() {
     println!("insiedr-service {AGENT_VERSION}");
 }
@@ -395,8 +271,7 @@ fn init_spooler_and_window(
         String,
         u64,
         u64,
-        insiedr_core::core::window::WindowReducerState,
-        Vec<insiedr_core::core::window::SealedWindowRecord>,
+        WindowReducerState,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -411,22 +286,18 @@ fn init_spooler_and_window(
     )?;
     let phase_offset_secs =
         insiedr_core::core::window::enrollment_phase_offset_secs(&config.agent_id);
-    let (open_window, pending_sealed_windows) = {
+    let open_window = {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let prev_open = spooler.load_latest_open_window()?;
         let (expired_sealed, active_win) = insiedr_core::core::window::reconcile_on_startup(
-            prev_open,
+            prev_open.clone(),
             &config.agent_id,
             boot_generation,
             now_ms,
             phase_offset_secs,
             "v1.0",
         );
-        let mut initial_sealed = Vec::new();
-        if let Some(sealed) = expired_sealed {
-            let mut snapshot = active_win.clone();
-            snapshot.window_id = sealed.window_id.clone();
-            snapshot.bounds = sealed.bounds;
+        if let (Some(sealed), Some(mut snapshot)) = (expired_sealed, prev_open) {
             snapshot.partial = sealed.partial;
             snapshot.gap_reasons = sealed.gap_reasons.clone();
             spooler.seal_window_atomic(&sealed, &snapshot, Some(&active_win))?;
@@ -434,11 +305,10 @@ fn init_spooler_and_window(
                 "[Window] Reconciled expired window {} on startup (partial={}, gaps={:?})",
                 sealed.window_id, sealed.partial, sealed.gap_reasons
             );
-            initial_sealed.push(sealed);
         } else {
             spooler.save_open_window_checkpoint(&active_win)?;
         }
-        (active_win, initial_sealed)
+        active_win
     };
     Ok((
         spooler,
@@ -446,13 +316,12 @@ fn init_spooler_and_window(
         boot_generation,
         phase_offset_secs,
         open_window,
-        pending_sealed_windows,
     ))
 }
 
 fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
     let config = AgentConfig::load()?;
-    let (_spooler, epoch, boot_gen, _, _, _) = init_spooler_and_window(&config)?;
+    let (_spooler, epoch, boot_gen, _, _) = init_spooler_and_window(&config)?;
     println!(
         "insiedr-service {AGENT_VERSION} ready (spool={}, epoch={epoch}, boot_gen={boot_gen})",
         config.spool_db_path
@@ -506,6 +375,183 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
         return Err(format!("StartServiceCtrlDispatcherW failed: {e}").into());
+    }
+    Ok(())
+}
+
+/// Serializes admission and rollover. A collector holds no window lock while probing Windows.
+struct ServiceWindow {
+    open: WindowReducerState,
+    accounted_until_ms: i64,
+    phase_offset_secs: u64,
+    spooler: Arc<SqliteSpooler>,
+    sender: mpsc::Sender<SenderCommand>,
+}
+
+impl ServiceWindow {
+    fn update_coverage(&mut self, now: i64) {
+        let end = self.open.bounds.end_unix_ms;
+        let covered_until = now.min(end);
+        let elapsed = covered_until.saturating_sub(self.accounted_until_ms).max(0) as u64;
+        self.open.covered_ms = self
+            .open
+            .covered_ms
+            .saturating_add(elapsed)
+            .min(WINDOW_DURATION_MS as u64);
+        self.accounted_until_ms = self.accounted_until_ms.max(covered_until);
+    }
+
+    /// Returns the open window without implicitly rolling over mid-cycle.
+    /// Rollover is coordinated at window boundaries after in-flight cycles complete.
+    fn active_mut(&mut self) -> &mut WindowReducerState {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.update_coverage(now);
+        &mut self.open
+    }
+
+    fn seal_open_window(&mut self, now: i64) -> rusqlite::Result<()> {
+        let end = self.open.bounds.end_unix_ms;
+        self.update_coverage(now);
+        let missed_boundary = now - end > 5_000;
+        if missed_boundary {
+            self.open.add_gap_reason("missed_window_boundary_or_sleep");
+            self.open.usb_ending_known = false;
+        }
+        if self.open.covered_ms < (WINDOW_DURATION_MS as u64).saturating_sub(1_000) {
+            self.open.add_gap_reason("incomplete_window_coverage");
+        }
+        let next_anchor = now.max(end);
+        let bounds = WindowBounds::for_timestamp_ms(next_anchor, self.phase_offset_secs);
+        let mut next = self.open.start_successor(bounds, self.open.boot_generation);
+        if bounds.start_unix_ms > end {
+            next.add_gap_reason("skipped_window_interval_after_sleep");
+        }
+        let sealed = self.open.into_sealed_record(end.min(now));
+        self.spooler.seal_window_atomic(&sealed, &self.open, Some(&next))?;
+        self.accounted_until_ms = if now < end || missed_boundary { now } else { end };
+        self.open = next;
+        RemovableVolumeWatcherManager::global().set_window_id(&self.open.window_id);
+        // A full channel already has a pending slot. SQLite owns every sealed record.
+        let _ = self.sender.try_send(SenderCommand::FlushOnce);
+        Ok(())
+    }
+}
+
+fn collect_cycle(
+    collectors: &[Box<dyn Collector>],
+    window: &Mutex<ServiceWindow>,
+    spooler: &SqliteSpooler,
+    autonomous_engine: &insiedr_core::engine::evaluator::AutonomousEngine,
+    inv_mem_due: bool,
+) -> rusqlite::Result<()> {
+    let usb_monitor = UsbDeviceMonitor::global();
+    let window_id = window.lock().unwrap().active_mut().window_id.clone();
+    // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
+    for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
+        let ts_ms = fio.timestamp.timestamp_millis();
+        let ts_iso = fio.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let is_usb = usb_monitor.resolve_path_to_usb(&fio.file_path, Some(&ts_iso)).is_some();
+        let op_mapped = match (is_usb, fio.op) {
+            (true, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::DestinationCreate,
+            (true, insiedr_core::etw::types::EtwFileOp::Write) => DataMovementOp::DestinationWrite,
+            (true, insiedr_core::etw::types::EtwFileOp::Rename) => DataMovementOp::DestinationRename,
+            (true, insiedr_core::etw::types::EtwFileOp::Delete) => DataMovementOp::DestinationDelete,
+            (true, insiedr_core::etw::types::EtwFileOp::Close) => DataMovementOp::DestinationClose,
+            (false, insiedr_core::etw::types::EtwFileOp::Read)
+            | (false, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::SourceRead,
+            _ => continue,
+        };
+        DataMovementEngine::global().ingest(
+            ObservedFileEvent {
+                event_id: Uuid::new_v4().to_string(),
+                timestamp_ms: ts_ms,
+                source_channel: FileEventChannel::EtwKernelFile,
+                op: op_mapped,
+                path: fio.file_path,
+                new_path: None,
+                file_key: (fio.file_key != 0).then_some(fio.file_key),
+                pid: Some(fio.pid),
+                process_name_hint: None,
+                bytes_delta: fio.io_size,
+                total_bytes: None,
+                sha256: None,
+                sensitivity_tag: None,
+                transfer_id: None,
+                error_reason: None,
+            },
+            &window_id,
+        );
+    }
+
+    let _ = usb_monitor.reconcile_from_os();
+    let (transitions, mut usb_events) = usb_monitor.drain_transitions();
+    if !transitions.is_empty() {
+        let id = {
+            let mut guard = window.lock().unwrap();
+            let active = guard.active_mut();
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            for transition in transitions {
+                active.apply_usb_transition(transition, &now);
+            }
+            active.window_id.clone()
+        };
+        RemovableVolumeWatcherManager::global().sync_watchers(&usb_monitor.mounted_usb_volumes(), &id);
+    }
+
+    for c in collectors {
+        let id = c.id();
+        let (window_id, due) = {
+            let mut guard = window.lock().unwrap();
+            let active = guard.active_mut();
+            let due = match id.tier() {
+                CollectionTier::Routine => true,
+                CollectionTier::Inventory | CollectionTier::Memory => {
+                    !active.window_collectors_seen.iter().any(|name| name == id.as_str())
+                        || inv_mem_due
+                        || (id == CollectorId::Http
+                            && insiedr_core::collectors::browser_history::has_pending_extension_events())
+                }
+            };
+            (active.window_id.clone(), due)
+        };
+        let live_usb = id == CollectorId::Devices && !usb_events.is_empty();
+        if !due && !live_usb {
+            continue;
+        }
+        let result = if id == CollectorId::Devices {
+            UsbDeviceCollector::new().collect_observations(std::mem::take(&mut usb_events), due)
+        } else {
+            c.collect_with_spool(Some(spooler), &window_id)
+        };
+        window.lock().unwrap().active_mut().ingest_collector_result(id, &result);
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ioa_alerts = autonomous_engine.drain_alerts();
+    if !ioa_alerts.is_empty() {
+        let alerts_count = ioa_alerts.len();
+        let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
+        let mut alert_res = CollectorResult::success(
+            "ioa-alerts",
+            &now,
+            serde_json::json!({
+                "alert_count": alerts_count,
+                "threats_detected": alerts_count,
+                "alerts": alerts_json,
+            }),
+            QualityFlags {
+                exact: true,
+                partial: false,
+                elevated: true,
+                heuristic: false,
+            },
+        );
+        alert_res.status = "critical".to_string();
+        window
+            .lock()
+            .unwrap()
+            .active_mut()
+            .ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
     }
     Ok(())
 }
@@ -782,7 +828,6 @@ async fn run_sensor_runtime(
         boot_generation,
         phase_offset_secs,
         mut open_window,
-        mut pending_sealed_windows,
     ) = init_spooler_and_window(&config)?;
     println!(
         "[Spool] SQLite WAL queue & task ledger initialized ({}, epoch={}, boot_gen={}, phase={}s, budget={}MB)",
@@ -861,41 +906,25 @@ async fn run_sensor_runtime(
     ];
 
     let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(config.snapshot_interval_secs)));
-    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(64);
-    let mut collection_interval = tokio::time::interval(Duration::from_secs(config.collection_interval_secs.max(1)));
-    collection_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let cpu_tracker = Arc::new(tokio::sync::Mutex::new(CpuTracker::new()));
-
-    let mut sender_handle = if !once_mode {
-        let sender_cfg = Arc::new(config.clone());
-        let sender_spool = spooler.clone();
-        let sender_transport = transport.clone();
-        let sender_cache = state_cache.clone();
-        let status_provider = HostStatusProvider {
-            local_ip: local_ip.clone(),
-            config_version: active_policy_version.clone(),
-        };
-        let mut sender_cpu = CpuTracker::new();
-        let handle = tokio::spawn(run_unified_sender_loop(
-            sender_cfg,
-            sender_spool,
-            sender_transport,
-            sender_cache,
-            status_provider,
-            phase_offset_secs,
-            sender_rx,
-            move || (sender_cpu.get_cpu_percent(), get_process_memory_mb()),
-        ));
-        println!(
-            "[Sender] Unified outbound sender active (profile={}, phase_offset={}s, recovery_packing={})",
-            config.egress_profile.as_str(),
-            phase_offset_secs,
-            config.recovery_packing_enabled
-        );
-        Some(handle)
-    } else {
+    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(1);
+    let window = Arc::new(Mutex::new(ServiceWindow {
+        open: open_window,
+        accounted_until_ms: chrono::Utc::now().timestamp_millis(),
+        phase_offset_secs,
+        spooler: spooler.clone(),
+        sender: sender_tx.clone(),
+    }));
+    let status_provider = HostStatusProvider { local_ip, config_version: active_policy_version };
+    let mut cpu_tracker = CpuTracker::new();
+    let sender_handle = if once_mode {
         drop(sender_rx);
         None
+    } else {
+        Some(tokio::spawn(run_unified_sender_loop(
+            Arc::new(config.clone()), spooler.clone(), transport.clone(), state_cache.clone(),
+            status_provider.clone(), None, sender_rx,
+            move || (cpu_tracker.get_cpu_percent(), get_process_memory_mb()),
+        )))
     };
 
     SERVICE_READY.store(true, AtomicOrdering::SeqCst);
@@ -903,416 +932,111 @@ async fn run_sensor_runtime(
         update_scm_status(SERVICE_RUNNING, 0, 0, true);
     }
 
-    // Stagger startup telemetry uploads across 0..5s flush jitter window
-    if !once_mode && !cfg!(test) {
-        let jitter_ms = if config.batch_flush_jitter_ms > 0 {
-            random_u64() % config.batch_flush_jitter_ms
-        } else {
-            0
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&config.agent_id, &mut hasher);
-        std::hash::Hash::hash(&std::time::SystemTime::now(), &mut hasher);
-        let startup_secs = (std::hash::Hasher::finish(&hasher) % 45) as u64;
-        if startup_secs > 0 || jitter_ms > 0 {
-            println!("[Jitter] Staggering initial collection start by {}s+{}ms to distribute fleet traffic", startup_secs, jitter_ms);
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(startup_secs) + Duration::from_millis(jitter_ms)) => {}
-                _ = shutdown_rx.changed() => {}
+    let collectors = Arc::new(collectors);
+    let mut cycles = tokio::task::JoinSet::new();
+    let sample_secs = config.collection_interval_secs.max(1);
+    let mut sample = tokio::time::interval(Duration::from_secs(sample_secs));
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut checkpoint = tokio::time::interval(Duration::from_secs(config.checkpoint_interval_secs.max(1)));
+    checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let inv_mem_interval_ms = (sample_secs.max(60) as i64) * 1_000;
+    let mut last_inv_mem_ms: i64 = 0;
+    let mut last_cycle_done_ms: i64 = 0;
+    while !*shutdown_rx.borrow() {
+        let bounds = window.lock().unwrap().active_mut().bounds;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if now_ms >= bounds.end_unix_ms {
+            while let Some(done) = cycles.join_next().await {
+                done??;
+                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
+            }
+            let now_after_join = chrono::Utc::now().timestamp_millis();
+            let missed_boundary = now_after_join - bounds.end_unix_ms > 5_000;
+            if !once_mode
+                && !missed_boundary
+                && now_after_join.saturating_sub(last_cycle_done_ms) >= 500
+            {
+                let inv_mem_due = now_after_join.saturating_sub(last_inv_mem_ms) >= 15_000;
+                if inv_mem_due {
+                    last_inv_mem_ms = now_after_join;
+                }
+                let collectors = collectors.clone();
+                let window_drain = window.clone();
+                let spooler_drain = spooler.clone();
+                let engine_drain = autonomous_engine.clone();
+                tokio::task::spawn_blocking(move || {
+                    collect_cycle(
+                        &collectors,
+                        &window_drain,
+                        &spooler_drain,
+                        &engine_drain,
+                        inv_mem_due,
+                    )
+                })
+                .await??;
+                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
+            }
+            let seal_now = chrono::Utc::now().timestamp_millis();
+            window.lock().unwrap().seal_open_window(seal_now)?;
+            if missed_boundary {
+                sample.reset_immediately();
+            } else {
+                sample.reset();
+            }
+            continue;
+        }
+        let wait_ms = bounds.end_unix_ms.saturating_sub(now_ms).max(0);
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) => continue,
+            _ = checkpoint.tick() => {
+                let mut guard = window.lock().unwrap();
+                if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()) {
+                    eprintln!("[Window] Checkpoint write warning: {e}");
+                }
+            }
+            Some(done) = cycles.join_next(), if !cycles.is_empty() => {
+                done??;
+                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
+                if once_mode { break; }
+            }
+            _ = sample.tick(), if cycles.is_empty() => {
+                let now_tick = chrono::Utc::now().timestamp_millis();
+                let inv_mem_due = now_tick.saturating_sub(last_inv_mem_ms) >= inv_mem_interval_ms;
+                if inv_mem_due {
+                    last_inv_mem_ms = now_tick;
+                }
+                let collectors = collectors.clone();
+                let window = window.clone();
+                let spooler = spooler.clone();
+                let engine = autonomous_engine.clone();
+                cycles.spawn_blocking(move || {
+                    collect_cycle(&collectors, &window, &spooler, &engine, inv_mem_due)
+                });
             }
         }
     }
-
-    // Tiered scheduling timestamps (initialized in past so first cycle collects complete baseline)
-    let mut last_inventory_run = Instant::now() - Duration::from_secs(3600);
-    let mut last_memory_run = Instant::now() - Duration::from_secs(3600);
-    let mut last_checkpoint_run = Instant::now();
-    let mut last_tick_instant = Instant::now();
-
-    // ─── Main Collection Loop ────────────────────────────────────────────────
-    // DESIGN PRINCIPLE: This loop ONLY observes and stages telemetry.
-    // It NEVER takes autonomous action against the host system.
-    // Response actions (isolate/kill/lock/rollback) happen ONLY in the heartbeat task
-    // when the server explicitly commands them via heartbeat task downlink.
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        tokio::select! {
-            _ = collection_interval.tick() => {}
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-        }
-        if config.batch_flush_jitter_ms > 0 && !once_mode {
-            let jitter_ms = random_u64() % config.batch_flush_jitter_ms;
-            if jitter_ms > 0 {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let payload_id = Uuid::new_v4().to_string();
-        let now_dt = chrono::Utc::now();
-        let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let now_ms = now_dt.timestamp_millis();
-        let mut pending = state_cache.lock().await.begin_batch(Instant::now());
-
-        let now_instant = Instant::now();
-        let elapsed_ms = now_instant.saturating_duration_since(last_tick_instant).as_millis() as u64;
-        last_tick_instant = now_instant;
-
-        let mut sealed_window_ids: Vec<String> = Vec::new();
-        if now_ms >= open_window.bounds.end_unix_ms {
-            if now_ms.saturating_sub(open_window.bounds.end_unix_ms) > 5_000 {
-                open_window.add_gap_reason("missed_window_boundary_or_sleep");
-            }
-            if open_window.covered_ms < (insiedr_core::core::window::WINDOW_DURATION_MS as u64).saturating_sub(15_000) {
-                open_window.add_gap_reason("incomplete_window_coverage");
-            }
-            let seal_ts = open_window.bounds.end_unix_ms.min(now_ms);
-            let sealed = open_window.into_sealed_record(seal_ts);
-            let next_bounds =
-                insiedr_core::core::window::WindowBounds::for_timestamp_ms(now_ms, phase_offset_secs);
-            let mut next_open = open_window.start_successor(next_bounds, boot_generation);
-            if next_bounds.start_unix_ms > open_window.bounds.end_unix_ms {
-                next_open.add_gap_reason("skipped_window_interval_after_sleep");
-            }
-            spooler.seal_window_atomic(&sealed, &open_window, Some(&next_open))?;
-            pending_sealed_windows.push(sealed);
-            open_window = next_open;
-            RemovableVolumeWatcherManager::global().set_window_id(&open_window.window_id);
-            last_checkpoint_run = now_instant;
-        }
-
-        open_window.covered_ms = open_window
-            .covered_ms
-            .saturating_add(elapsed_ms)
-            .min(insiedr_core::core::window::WINDOW_DURATION_MS as u64);
-
-        // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
-        for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
-            let ts_ms = fio.timestamp.timestamp_millis();
-            let ts_iso = fio.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let is_usb = usb_monitor.resolve_path_to_usb(&fio.file_path, Some(&ts_iso)).is_some();
-            let op_mapped = match (is_usb, fio.op) {
-                (true, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::DestinationCreate,
-                (true, insiedr_core::etw::types::EtwFileOp::Write) => DataMovementOp::DestinationWrite,
-                (true, insiedr_core::etw::types::EtwFileOp::Rename) => DataMovementOp::DestinationRename,
-                (true, insiedr_core::etw::types::EtwFileOp::Delete) => DataMovementOp::DestinationDelete,
-                (true, insiedr_core::etw::types::EtwFileOp::Close) => DataMovementOp::DestinationClose,
-                (false, insiedr_core::etw::types::EtwFileOp::Read)
-                | (false, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::SourceRead,
-                _ => continue,
-            };
-            DataMovementEngine::global().ingest(
-                ObservedFileEvent {
-                    event_id: Uuid::new_v4().to_string(),
-                    timestamp_ms: ts_ms,
-                    source_channel: FileEventChannel::EtwKernelFile,
-                    op: op_mapped,
-                    path: fio.file_path,
-                    new_path: None,
-                    file_key: (fio.file_key != 0).then_some(fio.file_key),
-                    pid: Some(fio.pid),
-                    process_name_hint: None,
-                    bytes_delta: fio.io_size,
-                    total_bytes: None,
-                    sha256: None,
-                    sensitivity_tag: None,
-                    transfer_id: None,
-                    error_reason: None,
-                },
-                &open_window.window_id,
-            );
-        }
-
-        let _ = usb_monitor.reconcile_from_os();
-        let (live_usb_tr, mut live_usb_events) = usb_monitor.drain_transitions();
-        if !live_usb_tr.is_empty() {
-            for tr in live_usb_tr {
-                open_window.apply_usb_transition(tr, &now);
-            }
-            RemovableVolumeWatcherManager::global()
-                .sync_watchers(&usb_monitor.mounted_usb_volumes(), &open_window.window_id);
-        }
-
-        let mut pending_win_results = Vec::new();
-        for sealed in pending_sealed_windows.drain(..) {
-            if !config.recovery_packing_enabled || once_mode {
-                sealed_window_ids.push(sealed.window_id.clone());
-                pending_win_results.push(sealed.into_collector_result(&config.hostname));
-            }
-        }
-
-        // Tier C (Inventory: Browser history, Persistence, USB) runs every 15 minutes (900s)
-        let run_inventory = once_mode || now_instant.duration_since(last_inventory_run) >= Duration::from_secs(900);
-        // Tier D (Heavy memory scanning) runs every 30 minutes (1800s)
-        let run_memory = once_mode || now_instant.duration_since(last_memory_run) >= Duration::from_secs(1800);
-
-        if run_inventory {
-            last_inventory_run = now_instant;
-        }
-        if run_memory {
-            last_memory_run = now_instant;
-        }
-
-        let active_username = insiedr_core::core::session::get_active_console_username()
-            .unwrap_or_else(|| config.username.clone());
-
-        let spool_pressure = spooler.pressure(
-            config.spool_high_watermark_percent,
-            config.spool_critical_watermark_percent,
-        );
-        if spool_pressure == SpoolPressure::Critical {
-            eprintln!("[Spool] Critical watermark reached ({} bytes used); skipping routine non-critical deltas", spooler.bytes_used());
-        }
-
-        // Step A: Collect Telemetry — pure passive observation, zero host interference
-        let mut telemetry = TelemetryPayload::with_username(
-            config.agent_id.clone(),
-            config.hostname.clone(),
-            active_username.clone(),
-            payload_id.clone(),
-            now.clone(),
-        );
-        for win_res in pending_win_results {
-            let guard = state_cache.lock().await;
-            if guard.stage_result(&mut pending, &win_res, true)? {
-                telemetry.add_collector(win_res);
-            }
-        }
-
-        for c in &collectors {
-            let has_live_usb = c.id() == CollectorId::Devices && !live_usb_events.is_empty();
-            if !has_live_usb
-                && !should_collect_for_pressure(
-                    c.id(),
-                    run_inventory,
-                    run_memory,
-                    spool_pressure,
-                    c.is_security_event_collector(),
-                )
-            {
-                continue;
-            }
-
-            let mut res = if c.id() == CollectorId::Devices {
-                UsbDeviceCollector::new().collect_from_events(std::mem::take(&mut live_usb_events))
-            } else {
-                c.collect_with_spool(Some(spooler.as_ref()), &open_window.window_id)
-            };
-            if res.hostname.is_empty() { res.hostname = config.hostname.clone(); }
-            open_window.ingest_collector_result(c.id(), &res);
-            println!("[Collector] {} → {}", res.name, res.status);
-            let bypass = has_live_usb
-                || !config.telemetry_optimization_enabled
-                || c.is_security_event_collector()
-                || c.has_security_events(&res)
-                || c.has_active_threat(&res);
-            let guard = state_cache.lock().await;
-            if guard.stage_result(&mut pending, &res, bypass)? {
-                telemetry.add_collector(res);
-            }
-        }
-
-        // Boundary 2a: Persist open window checkpoint at the configured checkpoint interval (default 5s)
-        if now_instant.duration_since(last_checkpoint_run)
-            >= Duration::from_secs(config.checkpoint_interval_secs)
-        {
-            if let Err(e) = spooler.save_open_window_checkpoint(&open_window) {
-                eprintln!("[Window] Checkpoint write warning: {e}");
-            }
-            last_checkpoint_run = now_instant;
-        }
-
-        // Drain pending IOA detections from AutonomousEngine and forward to SOC telemetry
-        let ioa_alerts = autonomous_engine.drain_alerts();
-        if !ioa_alerts.is_empty() {
-            let alerts_count = ioa_alerts.len();
-            let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
-            let mut alert_res = CollectorResult::success(
-                "ioa-alerts",
-                &now,
-                serde_json::json!({
-                    "alert_count": alerts_count,
-                    "threats_detected": alerts_count,
-                    "alerts": alerts_json,
-                }),
-                QualityFlags {
-                    exact: true,
-                    partial: false,
-                    elevated: true,
-                    heuristic: false,
-                },
-            );
-            alert_res.hostname = config.hostname.clone();
-            alert_res.status = "critical".to_string();
-            open_window.ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
-            println!("[AutonomousEngine] Flushed {} IOA security alert(s) into telemetry batch", alerts_count);
-            // Bypass optimization so IOA alerts are guaranteed never to be dropped by deduplication
-            let guard = state_cache.lock().await;
-            if guard.stage_result(&mut pending, &alert_res, true)? {
-                telemetry.add_collector(alert_res);
-            }
-        }
-
-        if !telemetry.collectors.is_empty() {
-            let state_json = serde_json::to_string(&pending)?;
-            if config.use_batch_ingest {
-                let (critical_items, normal_items) = insiedr_core::protocol::payload::split_priority_collectors(telemetry.collectors);
-                let crit_state = if normal_items.is_empty() {
-                    Some(state_json.as_str())
-                } else {
-                    None
-                };
-                if !critical_items.is_empty() {
-                    let crit_windows = if normal_items.is_empty() {
-                        &sealed_window_ids[..]
-                    } else {
-                        &[]
-                    };
-                    spool_batch_chunks(
-                        &config,
-                        &spooler,
-                        &sender_tx,
-                        once_mode,
-                        &transport,
-                        &state_cache,
-                        BatchPriority::Critical,
-                        &config.hostname,
-                        &active_username,
-                        &critical_items,
-                        crit_windows,
-                        crit_state,
-                    )
-                    .await?;
-                }
-                if !normal_items.is_empty() {
-                    spool_batch_chunks(
-                        &config,
-                        &spooler,
-                        &sender_tx,
-                        once_mode,
-                        &transport,
-                        &state_cache,
-                        BatchPriority::Normal,
-                        &config.hostname,
-                        &active_username,
-                        &normal_items,
-                        &sealed_window_ids,
-                        Some(state_json.as_str()),
-                    )
-                    .await?;
-                }
-            } else {
-                if config.serialization_format == SerializationFormat::Protobuf {
-                    let batch = TelemetryBatch::from_collectors(
-                        payload_id.clone(),
-                        config.agent_id.clone(),
-                        epoch.clone(),
-                        config.hostname.clone(),
-                        active_username.clone(),
-                        BatchPriority::Normal,
-                        1,
-                        &telemetry.collectors,
-                    );
-                    let raw_proto = batch.to_protobuf_bytes();
-                    let (env_proto, custom_headers) = encrypt_wire_proto_for_config(
-                        &config,
-                        &payload_id,
-                        &raw_proto,
-                        now,
-                        "",
-                        CONTENT_FORMAT_PROTOBUF,
-                    )?;
-                    let env_bytes = env_proto.encode_to_vec();
-                    let headers_json = serde_json::to_string(&custom_headers)?;
-                    loop {
-                        match spooler.enqueue_wire_with_state(&payload_id, &env_bytes, &headers_json, 1, Some(&state_json)) {
-                            Ok(()) => break,
-                            Err(e) => {
-                                eprintln!("[Spool] Cannot persist telemetry; collection paused until storage recovers: {e}");
-                                let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-                                tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                                    _ = shutdown_rx.changed() => {
-                                        if *shutdown_rx.borrow() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let plaintext_json = telemetry.to_canonical_json_bytes()?;
-                    let (envelope, custom_headers) =
-                        encrypt_wire_bytes_for_config(&config, &payload_id, &plaintext_json, now)?;
-                    let envelope_json = serde_json::to_string(&envelope)?;
-                    let headers_json = serde_json::to_string(&custom_headers)?;
-                    loop {
-                        match spooler.enqueue_with_state(&payload_id, &envelope_json, &headers_json, 1, Some(&state_json)) {
-                            Ok(()) => break,
-                            Err(e) => {
-                                eprintln!("[Spool] Cannot persist telemetry; collection paused until storage recovers: {e}");
-                                let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-                                tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                                    _ = shutdown_rx.changed() => {
-                                        if *shutdown_rx.borrow() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-            }
-            if once_mode {
-                let mut rt = SenderRuntimeState::new();
-                let mut once_cpu = cpu_tracker.lock().await;
-                let sp = HostStatusProvider {
-                    local_ip: local_ip.clone(),
-                    config_version: active_policy_version.clone(),
-                };
-                execute_scheduled_slot(
-                    &config,
-                    &spooler,
-                    &transport,
-                    &state_cache,
-                    &mut rt,
-                    &sp,
-                    || (once_cpu.get_cpu_percent(), get_process_memory_mb()),
-                )
-                .await;
-            }
-        } else {
-            println!("[Telemetry] Unchanged baseline; telemetry upload suppressed");
-        }
-
-        if once_mode || *shutdown_rx.borrow() {
-            break;
-        }
+    while let Some(done) = cycles.join_next().await {
+        done??;
     }
 
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
-    if let Err(e) = spooler.save_open_window_checkpoint(&open_window) {
-        eprintln!("[Window] Final shutdown checkpoint warning: {e}");
+    if once_mode {
+        window
+            .lock()
+            .unwrap()
+            .seal_open_window(chrono::Utc::now().timestamp_millis())?;
+    } else {
+        spooler.save_open_window_checkpoint(window.lock().unwrap().active_mut())?;
     }
-    let _ = sender_tx.send(SenderCommand::Shutdown).await;
-    if let Some(handle) = sender_handle.take() {
+    if let Some(handle) = sender_handle {
+        let _ = sender_tx.send(SenderCommand::Shutdown).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    } else {
+        let mut cpu = CpuTracker::new();
+        execute_scheduled_slot(&config, &spooler, &transport, &state_cache,
+            &mut SenderRuntimeState::new(), &status_provider,
+            || (cpu.get_cpu_percent(), get_process_memory_mb())).await;
     }
     if once_mode {
         println!("[Execution] One-shot cycle complete (--once). Exiting.");
