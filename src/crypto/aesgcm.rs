@@ -64,8 +64,8 @@ impl AesGcmEngine {
     }
 
     /// Encrypts plaintext bytes using AES-256-GCM with exact AAD = b"insiedr.agent.telemetry.v2".
-    /// Returns URL-safe Base64 encoded (nonce, ciphertext_with_tag).
-    pub fn encrypt(&self, plaintext: &[u8]) -> Result<(String, String), AesGcmError> {
+    /// Returns raw `(nonce_bytes, ciphertext_with_tag)`.
+    pub fn encrypt_raw(&self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), AesGcmError> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
@@ -80,27 +80,18 @@ impl AesGcmEngine {
             .seal_in_place_append_tag(Aad::from(AES_GCM_AAD), &mut in_out)
             .map_err(|_| AesGcmError::EncryptionError)?;
 
-        let nonce_b64 = URL_SAFE.encode(nonce_bytes);
-        let ciphertext_b64 = URL_SAFE.encode(&in_out);
-
-        Ok((nonce_b64, ciphertext_b64))
+        Ok((nonce_bytes.to_vec(), in_out))
     }
 
-    /// Decrypts URL-safe Base64 encoded nonce and ciphertext with verification of AAD and tag.
-    pub fn decrypt(&self, nonce_b64: &str, ciphertext_b64: &str) -> Result<Vec<u8>, AesGcmError> {
-        let nonce_raw = URL_SAFE
-            .decode(nonce_b64.trim())
-            .map_err(|e| AesGcmError::Base64Error(e.to_string()))?;
+    /// Decrypts raw `(nonce_bytes, ciphertext_with_tag)` with verification of AAD and tag.
+    pub fn decrypt_raw(&self, nonce_raw: &[u8], ciphertext_raw: &[u8]) -> Result<Vec<u8>, AesGcmError> {
         if nonce_raw.len() != NONCE_LEN {
             return Err(AesGcmError::DecryptionError);
         }
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        nonce_bytes.copy_from_slice(&nonce_raw);
+        nonce_bytes.copy_from_slice(nonce_raw);
 
-        let mut in_out = URL_SAFE
-            .decode(ciphertext_b64.trim())
-            .map_err(|e| AesGcmError::Base64Error(e.to_string()))?;
-
+        let mut in_out = ciphertext_raw.to_vec();
         let unbound_key = UnboundKey::new(&AES_256_GCM, &self.key)
             .map_err(|_| AesGcmError::DecryptionError)?;
         let mut opening_key = OpeningKey::new(unbound_key, SingleNonce(Some(nonce_bytes)));
@@ -110,6 +101,24 @@ impl AesGcmEngine {
             .map_err(|_| AesGcmError::DecryptionError)?;
 
         Ok(decrypted.to_vec())
+    }
+
+    /// Encrypts plaintext bytes using AES-256-GCM with exact AAD = b"insiedr.agent.telemetry.v2".
+    /// Returns URL-safe Base64 encoded (nonce, ciphertext_with_tag).
+    pub fn encrypt(&self, plaintext: &[u8]) -> Result<(String, String), AesGcmError> {
+        let (nonce_bytes, in_out) = self.encrypt_raw(plaintext)?;
+        Ok((URL_SAFE.encode(nonce_bytes), URL_SAFE.encode(&in_out)))
+    }
+
+    /// Decrypts URL-safe Base64 encoded nonce and ciphertext with verification of AAD and tag.
+    pub fn decrypt(&self, nonce_b64: &str, ciphertext_b64: &str) -> Result<Vec<u8>, AesGcmError> {
+        let nonce_raw = URL_SAFE
+            .decode(nonce_b64.trim())
+            .map_err(|e| AesGcmError::Base64Error(e.to_string()))?;
+        let in_out = URL_SAFE
+            .decode(ciphertext_b64.trim())
+            .map_err(|e| AesGcmError::Base64Error(e.to_string()))?;
+        self.decrypt_raw(&nonce_raw, &in_out)
     }
 }
 

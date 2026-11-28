@@ -28,6 +28,36 @@ impl EgressProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SerializationFormat {
+    Protobuf,
+    Json,
+}
+
+impl SerializationFormat {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" | "application/json" => Self::Json,
+            _ => Self::Protobuf,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Protobuf => "protobuf",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn content_type(&self) -> &'static str {
+        match self {
+            Self::Protobuf => crate::protocol::CONTENT_TYPE_PROTOBUF,
+            Self::Json => crate::protocol::CONTENT_TYPE_JSON,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ConfigFile {
     pub server_url: Option<String>,
@@ -66,6 +96,9 @@ pub struct ConfigFile {
     pub redact_command_lines: Option<bool>,
     pub policy_matrix_path: Option<String>,
     pub ed25519_public_key_hex: Option<String>,
+    pub serialization_format: Option<String>,
+    pub use_websocket_transport: Option<bool>,
+    pub tls_ca_cert_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +142,9 @@ pub struct AgentConfig {
     pub loaded_config_path: Option<PathBuf>,
     pub policy_matrix_path: String,
     pub ed25519_public_key_hex: Option<String>,
+    pub serialization_format: SerializationFormat,
+    pub use_websocket_transport: bool,
+    pub tls_ca_cert_path: Option<String>,
 }
 
 impl AgentConfig {
@@ -362,6 +398,36 @@ impl AgentConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let serialization_format = file_cfg
+            .serialization_format
+            .or_else(|| env::var("INSIEDR_SERIALIZATION_FORMAT").ok())
+            .map(|s| SerializationFormat::parse(&s))
+            .unwrap_or_else(|| {
+                if env::var("INSIEDR_JSON_FALLBACK")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false)
+                {
+                    SerializationFormat::Json
+                } else {
+                    SerializationFormat::Protobuf
+                }
+            });
+
+        let use_websocket_transport = file_cfg
+            .use_websocket_transport
+            .or_else(|| {
+                env::var("INSIEDR_USE_WEBSOCKET_TRANSPORT")
+                    .ok()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            })
+            .unwrap_or(false);
+
+        let tls_ca_cert_path = file_cfg
+            .tls_ca_cert_path
+            .or_else(|| env::var("INSIEDR_TLS_CA_CERT_PATH").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         // Parse AES Key: strictly required in production
         let b64_candidate = file_cfg.aes_key_base64
             .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok())
@@ -440,6 +506,9 @@ impl AgentConfig {
             loaded_config_path,
             policy_matrix_path,
             ed25519_public_key_hex,
+            serialization_format,
+            use_websocket_transport,
+            tls_ca_cert_path,
         })
     }
 

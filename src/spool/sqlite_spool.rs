@@ -31,6 +31,7 @@ pub struct SpooledRecord {
     pub id: i64,
     pub payload_id: String,
     pub envelope_json: String,
+    pub wire_bytes: Option<Vec<u8>>,
     pub headers_json: String,
     pub retry_count: i32,
     /// ACK-dependent state to commit only after this exact envelope is accepted.
@@ -218,7 +219,8 @@ impl SqliteSpooler {
                  expected_event_count INTEGER NOT NULL DEFAULT 0,
                  sequence_start INTEGER NOT NULL DEFAULT 0,
                  sequence_end INTEGER NOT NULL DEFAULT 0,
-                 member_window_ids_json TEXT
+                 member_window_ids_json TEXT,
+                 wire_bytes BLOB
              );
 
              CREATE TABLE IF NOT EXISTS agent_meta (
@@ -317,6 +319,7 @@ impl SqliteSpooler {
             ("sequence_start", "ALTER TABLE telemetry_spool ADD COLUMN sequence_start INTEGER NOT NULL DEFAULT 0;"),
             ("sequence_end", "ALTER TABLE telemetry_spool ADD COLUMN sequence_end INTEGER NOT NULL DEFAULT 0;"),
             ("member_window_ids_json", "ALTER TABLE telemetry_spool ADD COLUMN member_window_ids_json TEXT;"),
+            ("wire_bytes", "ALTER TABLE telemetry_spool ADD COLUMN wire_bytes BLOB;"),
         ] {
             if !existing_cols.contains(col) {
                 tx.execute_batch(ddl)?;
@@ -861,6 +864,32 @@ impl SqliteSpooler {
     where
         F: FnOnce(&str, u64) -> Result<(String, String), String>,
     {
+        self.freeze_batch_atomic_wire(
+            batch_id,
+            event_count,
+            priority,
+            member_window_ids,
+            state_json,
+            |epoch, seq_start| {
+                let (env_json, hdr_json) = build_wire(epoch, seq_start)?;
+                Ok((env_json.into_bytes(), false, hdr_json))
+            },
+        )
+    }
+
+    /// Binary-aware batch freeze supporting Protobuf (`is_binary = true`) and JSON (`is_binary = false`) wire envelopes.
+    pub fn freeze_batch_atomic_wire<F>(
+        &self,
+        batch_id: &str,
+        event_count: usize,
+        priority: i32,
+        member_window_ids: &[String],
+        state_json: Option<&str>,
+        build_wire: F,
+    ) -> SqlResult<(String, u64, u64)>
+    where
+        F: FnOnce(&str, u64) -> Result<(Vec<u8>, bool, String), String>,
+    {
         let count_u64 = (event_count as u64).max(1);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -904,11 +933,11 @@ impl SqliteSpooler {
         let seq_end = seq_start.saturating_add(count_u64).saturating_sub(1);
         let next_seq = seq_end.saturating_add(1);
 
-        let (envelope_json, headers_json) = build_wire(&epoch, seq_start).map_err(|msg| {
+        let (wire_payload, is_binary, headers_json) = build_wire(&epoch, seq_start).map_err(|msg| {
             rusqlite::Error::InvalidParameterName(format!("freeze_batch build_wire error: {msg}"))
         })?;
 
-        let record_bytes = envelope_json.len() + headers_json.len();
+        let record_bytes = wire_payload.len() + headers_json.len();
         if active_count >= effective_max_rows
             || (used_bytes as usize).saturating_add(record_bytes) > effective_max_bytes
         {
@@ -917,6 +946,15 @@ impl SqliteSpooler {
                 Some("telemetry spool byte budget exceeded during freeze; sequence NOT burned".into()),
             ));
         }
+
+        let (envelope_json, wire_blob): (String, Option<Vec<u8>>) = if is_binary {
+            (String::new(), Some(wire_payload))
+        } else {
+            let txt = String::from_utf8(wire_payload).map_err(|e| {
+                rusqlite::Error::InvalidParameterName(format!("non-UTF8 JSON envelope: {e}"))
+            })?;
+            (txt, None)
+        };
 
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let member_json = if member_window_ids.is_empty() {
@@ -933,8 +971,8 @@ impl SqliteSpooler {
             "INSERT INTO telemetry_spool
              (payload_id, envelope_json, headers_json, priority, created_at, retry_count,
               state_json, endpoint_kind, quarantined, byte_len, expected_event_count,
-              sequence_start, sequence_end, member_window_ids_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'batch', 0, ?7, ?8, ?9, ?10, ?11)",
+              sequence_start, sequence_end, member_window_ids_json, wire_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'batch', 0, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 batch_id,
                 envelope_json,
@@ -947,6 +985,7 @@ impl SqliteSpooler {
                 seq_start as i64,
                 seq_end as i64,
                 member_json,
+                wire_blob,
             ],
         )?;
 
@@ -1081,6 +1120,18 @@ impl SqliteSpooler {
         self.enqueue_internal(batch_id, envelope_json, headers_json, priority, state_json, "batch")
     }
 
+    /// Stages binary Protobuf wire bytes in `telemetry_spool` with ACK-dependent state.
+    pub fn enqueue_wire_with_state(
+        &self,
+        payload_id: &str,
+        wire_bytes: &[u8],
+        headers_json: &str,
+        priority: i32,
+        state_json: Option<&str>,
+    ) -> SqlResult<()> {
+        self.enqueue_internal_wire(payload_id, "", Some(wire_bytes), headers_json, priority, state_json, "legacy")
+    }
+
     fn enqueue_internal(
         &self,
         payload_id: &str,
@@ -1090,18 +1141,41 @@ impl SqliteSpooler {
         state_json: Option<&str>,
         endpoint_kind: &str,
     ) -> SqlResult<()> {
+        self.enqueue_internal_wire(
+            payload_id,
+            envelope_json,
+            None,
+            headers_json,
+            priority,
+            state_json,
+            endpoint_kind,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_internal_wire(
+        &self,
+        payload_id: &str,
+        envelope_json: &str,
+        wire_blob: Option<&[u8]>,
+        headers_json: &str,
+        priority: i32,
+        state_json: Option<&str>,
+        endpoint_kind: &str,
+    ) -> SqlResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing: Option<(String, String, Option<String>)> = tx
+        let existing: Option<(String, Option<Vec<u8>>, String, Option<String>)> = tx
             .query_row(
-                "SELECT envelope_json, headers_json, state_json FROM telemetry_spool WHERE payload_id = ?1",
+                "SELECT envelope_json, wire_bytes, headers_json, state_json FROM telemetry_spool WHERE payload_id = ?1",
                 params![payload_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((envelope, headers, state)) = existing {
+        if let Some((envelope, existing_wire, headers, state)) = existing {
             if envelope == envelope_json
+                && existing_wire.as_deref() == wire_blob
                 && headers == headers_json
                 && state.as_deref() == state_json
             {
@@ -1120,7 +1194,7 @@ impl SqliteSpooler {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let record_bytes = envelope_json.len() + headers_json.len();
+        let record_bytes = wire_blob.map(|b| b.len()).unwrap_or(envelope_json.len()) + headers_json.len();
         let (reserve_rows, reserve_bytes) = self.critical_reserve_limits();
         let max_rows = if priority < 2 {
             self.max_records.saturating_sub(reserve_rows)
@@ -1143,8 +1217,8 @@ impl SqliteSpooler {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         tx.execute(
             "INSERT INTO telemetry_spool
-             (payload_id, envelope_json, headers_json, priority, created_at, retry_count, state_json, endpoint_kind, quarantined, byte_len)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8)",
+             (payload_id, envelope_json, headers_json, priority, created_at, retry_count, state_json, endpoint_kind, quarantined, byte_len, wire_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9)",
             params![
                 payload_id,
                 envelope_json,
@@ -1154,6 +1228,7 @@ impl SqliteSpooler {
                 state_json,
                 endpoint_kind,
                 record_bytes as i64,
+                wire_blob,
             ],
         )?;
         tx.commit()?;
@@ -1167,7 +1242,7 @@ impl SqliteSpooler {
         let mut stmt = conn.prepare(
             "SELECT id, payload_id, envelope_json, headers_json, retry_count, state_json,
                     endpoint_kind, expected_event_count, sequence_start, sequence_end,
-                    member_window_ids_json, created_at
+                    member_window_ids_json, created_at, wire_bytes
              FROM telemetry_spool 
              WHERE quarantined = 0
              ORDER BY priority DESC, id ASC 
@@ -1188,6 +1263,7 @@ impl SqliteSpooler {
                 sequence_end: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
                 member_window_ids_json: row.get(10)?,
                 created_at: row.get(11)?,
+                wire_bytes: row.get(12)?,
             })
         })?;
 

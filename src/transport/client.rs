@@ -1,10 +1,13 @@
+use crate::core::config::AgentConfig;
 use crate::protocol::heartbeat::{
     BatchControlDirective, HeartbeatRequest, HeartbeatResponse, TaskResultPayload,
 };
 use crate::protocol::payload::compress_zstd;
 use crate::protocol::{
-    HEADER_AGENT_ID, HEADER_AUTHORIZATION, HEADER_ENROLLMENT_TOKEN, HEADER_PAYLOAD_ID,
+    CONTENT_TYPE_JSON, CONTENT_TYPE_PROTOBUF, HEADER_AGENT_ID, HEADER_AUTHORIZATION,
+    HEADER_ENROLLMENT_TOKEN, HEADER_PAYLOAD_ID,
 };
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Client;
 use std::collections::HashMap;
@@ -12,6 +15,44 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+pub const ALLOWED_TLS13_CIPHER_SUITES: [&str; 2] = [
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+];
+
+/// Builds a `rustls::ClientConfig` strictly enforcing TLS 1.3 and only the
+/// `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` cipher suites.
+pub fn build_tls13_client_config(ca_cert_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, String> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = ca_cert_pem {
+        let mut cursor = std::io::Cursor::new(pem);
+        let certs = rustls_pemfile::certs(&mut cursor)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed parsing CA PEM: {e}"))?;
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|e| format!("Failed adding CA certificate: {e}"))?;
+        }
+    }
+
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("Failed enforcing TLS 1.3 protocol version: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(cfg)
+}
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -32,12 +73,31 @@ impl std::fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct WsSessionKey {
+    url: String,
+    content_type: &'static str,
+    auth_header: Option<String>,
+}
+
+struct PooledWs {
+    stream: WsStream,
+    key: WsSessionKey,
+}
+
 #[derive(Clone)]
 pub struct InsiTransportClient {
     client: Client,
+    tls_config: Arc<rustls::ClientConfig>,
     server_base_url: String,
     agent_token: Arc<RwLock<Option<String>>>,
     http_attempts: Arc<AtomicUsize>,
+    ws_connect_count: Arc<AtomicUsize>,
+    ws_session: Arc<tokio::sync::Mutex<Option<PooledWs>>>,
+    use_websocket: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -112,8 +172,14 @@ struct TelemetryAcknowledgement {
 
 impl InsiTransportClient {
     pub fn new(server_base_url: &str) -> Self {
+        Self::with_ca_pem(server_base_url, None).expect("default TLS 1.3 client config must build")
+    }
+
+    pub fn with_ca_pem(server_base_url: &str, ca_cert_pem: Option<&[u8]>) -> Result<Self, String> {
         let base = server_base_url.trim_end_matches('/').to_string();
+        let tls_cfg = build_tls13_client_config(ca_cert_pem)?;
         let mut builder = Client::builder()
+            .use_preconfigured_tls(tls_cfg.clone())
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
             .pool_max_idle_per_host(5);
@@ -123,14 +189,47 @@ impl InsiTransportClient {
         {
             builder = builder.no_proxy();
         }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = builder.build().map_err(|e| format!("HTTP client build error: {e}"))?;
 
-        Self {
+        Ok(Self {
             client,
+            tls_config: Arc::new(tls_cfg),
             server_base_url: base,
             agent_token: Arc::new(RwLock::new(None)),
             http_attempts: Arc::new(AtomicUsize::new(0)),
-        }
+            ws_connect_count: Arc::new(AtomicUsize::new(0)),
+            ws_session: Arc::new(tokio::sync::Mutex::new(None)),
+            use_websocket: false,
+        })
+    }
+
+    pub fn ws_connect_count(&self) -> usize {
+        self.ws_connect_count.load(Ordering::SeqCst)
+    }
+
+    pub fn from_config(cfg: &AgentConfig) -> Self {
+        let ca_bytes = cfg
+            .tls_ca_cert_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok());
+        let mut client = Self::with_ca_pem(&cfg.server_url, ca_bytes.as_deref())
+            .unwrap_or_else(|_| Self::new(&cfg.server_url));
+        client.set_agent_token(cfg.agent_token.clone());
+        client.use_websocket = cfg.use_websocket_transport;
+        client
+    }
+
+    pub fn with_websocket_transport(mut self, enabled: bool) -> Self {
+        self.use_websocket = enabled;
+        self
+    }
+
+    pub fn uses_websocket(&self) -> bool {
+        self.use_websocket
+    }
+
+    pub fn tls_config(&self) -> &Arc<rustls::ClientConfig> {
+        &self.tls_config
     }
 
     pub fn http_request_count(&self) -> usize {
@@ -167,17 +266,35 @@ impl InsiTransportClient {
         }
     }
 
-    /// Transmits an encrypted telemetry envelope to `POST /api/logs`.
+    /// Transmits an encrypted JSON telemetry envelope to `POST /api/logs`.
     /// Only the explicit durable acceptance contract can release queued data.
     pub async fn send_telemetry(
         &self,
         envelope_json: &str,
         custom_headers: &HashMap<String, String>,
     ) -> Result<bool, TransportError> {
+        self.send_telemetry_wire(envelope_json.as_bytes(), false, custom_headers)
+            .await
+    }
+
+    /// Transmits an encrypted telemetry envelope (Protobuf or JSON) to `POST /api/logs`.
+    pub async fn send_telemetry_wire(
+        &self,
+        wire_bytes: &[u8],
+        is_protobuf: bool,
+        custom_headers: &HashMap<String, String>,
+    ) -> Result<bool, TransportError> {
         let url = format!("{}/api/logs", self.server_base_url);
 
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(if is_protobuf {
+                CONTENT_TYPE_PROTOBUF
+            } else {
+                CONTENT_TYPE_JSON
+            }),
+        );
 
         for (k, v) in custom_headers {
             let name = HeaderName::from_str(k).map_err(|_| {
@@ -203,7 +320,7 @@ impl InsiTransportClient {
             .client
             .post(&url)
             .headers(headers)
-            .body(envelope_json.to_string())
+            .body(wire_bytes.to_vec())
             .send()
             .await
             .map_err(TransportError::HttpError)?;
@@ -291,7 +408,7 @@ impl InsiTransportClient {
         }
     }
 
-    /// Uploads a TelemetryBatch or WireEnvelope-wrapped batch to `POST /api/v1/ingest/batch`.
+    /// Uploads a JSON TelemetryBatch or WireEnvelope-wrapped batch to `POST /api/v1/ingest/batch`.
     pub async fn send_batch(
         &self,
         body_json: &str,
@@ -301,9 +418,53 @@ impl InsiTransportClient {
         zstd_http_compress: bool,
         zstd_level: i32,
     ) -> Result<BatchUploadOutcome, TransportError> {
+        self.send_batch_wire(
+            body_json.as_bytes(),
+            false,
+            custom_headers,
+            expected_batch_id,
+            expected_event_count,
+            zstd_http_compress,
+            zstd_level,
+        )
+        .await
+    }
+
+    /// Uploads a Protobuf or JSON batch to `POST /api/v1/ingest/batch` (or WebSocket when configured)
+    /// setting `Content-Type: application/x-protobuf` for Protobuf payloads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_batch_wire(
+        &self,
+        body_bytes: &[u8],
+        is_protobuf: bool,
+        custom_headers: &HashMap<String, String>,
+        expected_batch_id: &str,
+        expected_event_count: Option<usize>,
+        zstd_http_compress: bool,
+        zstd_level: i32,
+    ) -> Result<BatchUploadOutcome, TransportError> {
+        if self.use_websocket {
+            return self
+                .send_batch_ws(
+                    body_bytes,
+                    is_protobuf,
+                    custom_headers,
+                    expected_batch_id,
+                    expected_event_count,
+                )
+                .await;
+        }
+
         let url = format!("{}/api/v1/ingest/batch", self.server_base_url);
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(if is_protobuf {
+                CONTENT_TYPE_PROTOBUF
+            } else {
+                CONTENT_TYPE_JSON
+            }),
+        );
 
         for (k, v) in custom_headers {
             let name = HeaderName::from_str(k).map_err(|_| {
@@ -317,7 +478,7 @@ impl InsiTransportClient {
         self.attach_bearer_if_configured(&mut headers);
 
         let wire_bytes = if zstd_http_compress {
-            let compressed = compress_zstd(body_json.as_bytes(), zstd_level).map_err(|e| {
+            let compressed = compress_zstd(body_bytes, zstd_level).map_err(|e| {
                 TransportError::SerializationError(format!("zstd compression failed: {e}"))
             })?;
             headers.insert(
@@ -326,7 +487,7 @@ impl InsiTransportClient {
             );
             compressed
         } else {
-            body_json.as_bytes().to_vec()
+            body_bytes.to_vec()
         };
 
         self.record_http_attempt();
@@ -348,8 +509,24 @@ impl InsiTransportClient {
             .map(|secs| secs.saturating_mul(1000));
         let body = resp.text().await.map_err(TransportError::HttpError)?;
 
+        Self::parse_batch_response(
+            status,
+            retry_after_hdr_ms,
+            &body,
+            expected_batch_id,
+            expected_event_count,
+        )
+    }
+
+    fn parse_batch_response(
+        status: u16,
+        retry_after_hdr_ms: Option<u64>,
+        body: &str,
+        expected_batch_id: &str,
+        expected_event_count: Option<usize>,
+    ) -> Result<BatchUploadOutcome, TransportError> {
         if status == 202 {
-            let ack: BatchAck = serde_json::from_str(&body).map_err(|_| {
+            let ack: BatchAck = serde_json::from_str(body).map_err(|_| {
                 TransportError::ServerRejected(status, "Invalid batch acknowledgment JSON".into())
             })?;
             let count_matches = expected_event_count
@@ -370,7 +547,7 @@ impl InsiTransportClient {
         }
 
         if status == 429 || status == 503 {
-            let body_retry_ms = serde_json::from_str::<serde_json::Value>(&body)
+            let body_retry_ms = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| v.get("retry_after_ms").and_then(|x| x.as_u64()));
             let retry_after_ms = body_retry_ms
@@ -379,25 +556,247 @@ impl InsiTransportClient {
                 .clamp(250, 120_000);
             return Ok(BatchUploadOutcome::Throttled {
                 retry_after_ms,
-                reason: body,
+                reason: body.to_string(),
             });
         }
 
         if status == 401 || status == 403 {
             return Ok(BatchUploadOutcome::AuthExpired {
                 status,
-                reason: body,
+                reason: body.to_string(),
             });
         }
 
         if status == 400 || status == 409 || status == 413 || status == 415 || status == 422 {
             return Ok(BatchUploadOutcome::PermanentRejected {
                 status,
-                reason: body,
+                reason: body.to_string(),
             });
         }
 
-        Err(TransportError::ServerRejected(status, body))
+        Err(TransportError::ServerRejected(status, body.to_string()))
+    }
+
+    fn parse_ws_reply_outcome(
+        reply_text: &str,
+        expected_batch_id: &str,
+        expected_event_count: Option<usize>,
+    ) -> Result<BatchUploadOutcome, TransportError> {
+        let val: serde_json::Value = serde_json::from_str(reply_text).map_err(|_| {
+            TransportError::ServerRejected(502, "Invalid WebSocket JSON acknowledgment".into())
+        })?;
+        let status_code = if let Some(code) = val.get("status_code").and_then(|v| v.as_u64()) {
+            code as u16
+        } else if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("status").and_then(|v| v.as_str()) == Some("durably_accepted")
+        {
+            202
+        } else {
+            400
+        };
+        let retry_ms = val.get("retry_after_ms").and_then(|v| v.as_u64());
+        Self::parse_batch_response(
+            status_code,
+            retry_ms,
+            reply_text,
+            expected_batch_id,
+            expected_event_count,
+        )
+    }
+
+    async fn read_ws_reply(ws_stream: &mut WsStream) -> Result<String, TransportError> {
+        loop {
+            match ws_stream.next().await {
+                Some(Ok(Message::Text(txt))) => return Ok(txt.to_string()),
+                Some(Ok(Message::Binary(bin))) => {
+                    return Ok(String::from_utf8_lossy(&bin).to_string());
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = ws_stream.send(Message::Pong(p)).await;
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(TransportError::ServerRejected(
+                        503,
+                        "WebSocket closed before acknowledgment".into(),
+                    ));
+                }
+                Some(Err(e)) => {
+                    return Err(TransportError::SerializationError(format!(
+                        "WebSocket read failed: {e}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn open_ws_stream(
+        &self,
+        ws_url: &str,
+        content_type: &'static str,
+        custom_headers: &HashMap<String, String>,
+        auth_header: Option<&str>,
+    ) -> Result<WsStream, TransportError> {
+        let mut req = ws_url.into_client_request().map_err(|e| {
+            TransportError::SerializationError(format!("Invalid WebSocket URL '{ws_url}': {e}"))
+        })?;
+        let hdrs = req.headers_mut();
+        hdrs.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        for (k, v) in custom_headers {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                hdrs.insert(name, val);
+            }
+        }
+        if !hdrs.contains_key(HEADER_AUTHORIZATION) {
+            if let Some(auth_val) = auth_header {
+                if let Ok(val) = HeaderValue::from_str(auth_val) {
+                    hdrs.insert(HEADER_AUTHORIZATION, val);
+                }
+            }
+        }
+
+        let connector = if ws_url.starts_with("wss://") {
+            Some(tokio_tungstenite::Connector::Rustls(self.tls_config.clone()))
+        } else {
+            None
+        };
+
+        self.ws_connect_count.fetch_add(1, Ordering::SeqCst);
+        let (ws_stream, _) =
+            tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)
+                .await
+                .map_err(|e| {
+                    TransportError::SerializationError(format!("WebSocket connect failed: {e}"))
+                })?;
+        Ok(ws_stream)
+    }
+
+    /// Uploads a Protobuf (binary frame) or JSON (text frame) batch over a persistent
+    /// WebSocket session (`ws://` or TLS 1.3 `wss://`), reusing open sessions across batches.
+    pub async fn send_batch_ws(
+        &self,
+        body_bytes: &[u8],
+        is_protobuf: bool,
+        custom_headers: &HashMap<String, String>,
+        expected_batch_id: &str,
+        expected_event_count: Option<usize>,
+    ) -> Result<BatchUploadOutcome, TransportError> {
+        let ws_base = if let Some(rest) = self.server_base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.server_base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.server_base_url.clone()
+        };
+        let ws_url = format!("{ws_base}/api/v1/ingest/ws");
+        let content_type = if is_protobuf {
+            CONTENT_TYPE_PROTOBUF
+        } else {
+            CONTENT_TYPE_JSON
+        };
+        let resolved_auth = custom_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_AUTHORIZATION))
+            .map(|(_, v)| v.clone())
+            .or_else(|| {
+                self.agent_token
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|tok| format!("Bearer {tok}")))
+            });
+        let session_key = WsSessionKey {
+            url: ws_url.clone(),
+            content_type,
+            auth_header: resolved_auth.clone(),
+        };
+
+        let make_frame = || {
+            if is_protobuf {
+                Message::Binary(body_bytes.to_vec().into())
+            } else {
+                Message::Text(String::from_utf8_lossy(body_bytes).into_owned().into())
+            }
+        };
+
+        let mut ws_guard = self.ws_session.lock().await;
+        let mut pooled = ws_guard.take().filter(|p| p.key == session_key);
+
+        if let Some(ref mut p) = pooled {
+            // Drain/detect whether the peer closed the idle stream before reusing it.
+            let mut drop_cached = false;
+            loop {
+                match p.stream.next().now_or_never() {
+                    None => break,
+                    Some(Some(Ok(Message::Ping(ping)))) => {
+                        if p.stream.send(Message::Pong(ping)).await.is_err() {
+                            drop_cached = true;
+                            break;
+                        }
+                    }
+                    Some(Some(Ok(Message::Pong(_)))) => {}
+                    Some(_) => {
+                        drop_cached = true;
+                        break;
+                    }
+                }
+            }
+            if drop_cached {
+                pooled = None;
+            }
+        }
+
+        self.record_http_attempt();
+
+        let (mut ws_stream, reply_text) = if let Some(p) = pooled {
+            let mut stream = p.stream;
+            let reused_result = match stream.send(make_frame()).await {
+                Ok(()) => Self::read_ws_reply(&mut stream).await,
+                Err(e) => Err(TransportError::SerializationError(format!(
+                    "WebSocket send failed: {e}"
+                ))),
+            };
+            match reused_result {
+                Ok(txt) => (stream, txt),
+                Err(_) => {
+                    // Transparent single reconnect if a pooled idle WS closed concurrently.
+                    let mut fresh = self
+                        .open_ws_stream(&ws_url, content_type, custom_headers, resolved_auth.as_deref())
+                        .await?;
+                    fresh.send(make_frame()).await.map_err(|e| {
+                        TransportError::SerializationError(format!("WebSocket send failed: {e}"))
+                    })?;
+                    let txt = Self::read_ws_reply(&mut fresh).await?;
+                    (fresh, txt)
+                }
+            }
+        } else {
+            let mut fresh = self
+                .open_ws_stream(&ws_url, content_type, custom_headers, resolved_auth.as_deref())
+                .await?;
+            fresh.send(make_frame()).await.map_err(|e| {
+                TransportError::SerializationError(format!("WebSocket send failed: {e}"))
+            })?;
+            let txt = Self::read_ws_reply(&mut fresh).await?;
+            (fresh, txt)
+        };
+
+        let outcome = Self::parse_ws_reply_outcome(
+            &reply_text,
+            expected_batch_id,
+            expected_event_count,
+        )?;
+        match outcome {
+            BatchUploadOutcome::AuthExpired { .. } => {
+                let _ = ws_stream.close(None).await;
+            }
+            _ => {
+                *ws_guard = Some(PooledWs {
+                    stream: ws_stream,
+                    key: session_key,
+                });
+            }
+        }
+        Ok(outcome)
     }
 
     /// Enrolls this endpoint via `POST /api/v1/agent/register` and stores the issued token.

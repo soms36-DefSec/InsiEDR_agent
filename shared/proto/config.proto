@@ -1,0 +1,63 @@
+syntax = "proto3";
+package insiedr.v1;
+
+enum ConfigEnvelopeDirection {
+  CONFIG_DIRECTION_UNSPECIFIED = 0;
+  CONFIG_DIRECTION_PUSH = 1;
+  CONFIG_DIRECTION_PULL = 2;
+}
+
+message PolicyRuleProto {
+  string id = 1;
+  string sensitivity = 2;
+  string channel = 3;
+  string destination_trust = 4;
+  string user_scope = 5;
+  string action = 6;
+  string reason = 7;
+}
+
+message PolicyMatrixProto {
+  string policy_version = 1;
+  bool audit_only_mode = 2;
+  uint64 warn_timeout_secs = 3;
+  string offline_warn_fallback = 4;
+  repeated PolicyRuleProto rules = 5;
+}
+
+message ConfigPullRequest {
+  string host_id = 1;
+  string current_config_version = 2;
+  int64 requested_at_ns = 3;
+  string nonce = 4;
+}
+
+message ConfigPayload {
+  string config_version = 1;
+  int64 issued_at_ns = 2;
+  int64 expires_at_ns = 3;
+  uint64 heartbeat_interval_seconds = 4;
+  uint32 batch_max_events = 5;
+  uint64 batch_max_uncompressed_bytes = 6;
+  uint64 batch_flush_interval_ms = 7;
+  string compression_algorithm = 8;
+  int32 compression_level = 9;
+  string serialization_format = 10;
+  PolicyMatrixProto policy_matrix = 11;
+  string raw_config_json = 12;
+}
+
+message ConfigEnvelope {
+  uint32 schema_version = 1;
+  string envelope_id = 2;
+  string host_id = 3;
+  ConfigEnvelopeDirection direction = 4;
+  int64 timestamp_ns = 5;
+  string signer_key_id = 6;
+  bytes payload_bytes = 7;
+  bytes ed25519_signature = 8;
+  oneof body {
+    ConfigPayload config_payload = 9;
+    ConfigPullRequest pull_request = 10;
+  }
+}

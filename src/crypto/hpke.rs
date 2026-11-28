@@ -53,6 +53,8 @@ impl hkdf::KeyType for HkdfKey {
     }
 }
 
+pub type HpkeRawCiphertext = (Vec<u8>, Vec<u8>, Vec<u8>);
+
 pub struct HpkeEngine {
     server_public_key: X25519PublicKey,
     server_public_key_bytes: [u8; 32],
@@ -107,11 +109,10 @@ impl HpkeEngine {
     }
 
     /// Encrypts telemetry with HPKE (X25519-HKDF-AES256GCM).
-    /// Returns (encapped_key_b64, nonce_b64, ciphertext_b64).
-    pub fn encrypt(&self, plaintext: &[u8]) -> Result<(String, String, String), HpkeError> {
+    /// Returns raw `(encapped_key, nonce, ciphertext)`.
+    pub fn encrypt_raw(&self, plaintext: &[u8]) -> Result<HpkeRawCiphertext, HpkeError> {
         use zeroize::Zeroize;
 
-        // 1. Generate ephemeral private key and public key
         let mut ephemeral_priv_bytes = [0u8; 32];
         self.rng
             .fill(&mut ephemeral_priv_bytes)
@@ -121,10 +122,8 @@ impl HpkeEngine {
         let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
         let ephemeral_pub_bytes = *ephemeral_public.as_bytes();
 
-        // 2. Diffie-Hellman Key Exchange with Server Public Key
         let shared_secret = ephemeral_secret.diffie_hellman(&self.server_public_key);
 
-        // 3. Derive 32-byte AES-GCM Key via HKDF-SHA256
         let mut derived_aes_key = Self::derive_symmetric_key(
             shared_secret.as_bytes(),
             &ephemeral_pub_bytes,
@@ -132,13 +131,11 @@ impl HpkeEngine {
             &self.key_id,
         )?;
 
-        // 4. Generate 12-byte random nonce
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
             .map_err(|_| HpkeError::EncryptionError)?;
 
-        // 5. Encrypt with AES-256-GCM using AAD = b"insiedr.hpke.telemetry.v2"
         let unbound_key = UnboundKey::new(&AES_256_GCM, &derived_aes_key)
             .map_err(|_| HpkeError::EncryptionError)?;
         derived_aes_key.zeroize();
@@ -149,11 +146,18 @@ impl HpkeEngine {
             .seal_in_place_append_tag(Aad::from(HPKE_AAD), &mut in_out)
             .map_err(|_| HpkeError::EncryptionError)?;
 
-        let encapped_key_b64 = URL_SAFE.encode(ephemeral_pub_bytes);
-        let nonce_b64 = URL_SAFE.encode(nonce_bytes);
-        let ciphertext_b64 = URL_SAFE.encode(&in_out);
+        Ok((ephemeral_pub_bytes.to_vec(), nonce_bytes.to_vec(), in_out))
+    }
 
-        Ok((encapped_key_b64, nonce_b64, ciphertext_b64))
+    /// Encrypts telemetry with HPKE (X25519-HKDF-AES256GCM).
+    /// Returns (encapped_key_b64, nonce_b64, ciphertext_b64).
+    pub fn encrypt(&self, plaintext: &[u8]) -> Result<(String, String, String), HpkeError> {
+        let (ephemeral_pub_bytes, nonce_bytes, in_out) = self.encrypt_raw(plaintext)?;
+        Ok((
+            URL_SAFE.encode(ephemeral_pub_bytes),
+            URL_SAFE.encode(nonce_bytes),
+            URL_SAFE.encode(&in_out),
+        ))
     }
 }
 

@@ -1,0 +1,215 @@
+syntax = "proto3";
+package insiedr.v1;
+
+import "alert.proto";
+
+message EventHeader {
+  string host_id = 1;
+  int64 timestamp_ns = 2;
+  uint32 schema_version = 3;
+  string event_uuid = 4;
+  uint64 sequence = 5;
+  string event_type = 6;
+  string event_action = 7;
+  string priority = 8;
+  string status = 9;
+  string user_name = 10;
+  string process_name = 11;
+}
+
+message ProcessEvent {
+  uint32 pid = 1;
+  uint32 parent_pid = 2;
+  string process_guid = 3;
+  string name = 4;
+  string image_path = 5;
+  string command_line = 6;
+  bool cmd_redacted = 7;
+  string user_sid = 8;
+  string user_name = 9;
+  uint32 session_id = 10;
+  string session_type = 11;
+  string signature_status = 12;
+  string source = 13;
+  string action = 14;
+  uint32 exit_code = 15;
+  int64 process_count = 16;
+  bytes extra_json = 17;
+}
+
+message NetworkEvent {
+  string action = 1;
+  string family = 2;
+  string local_addr = 3;
+  string remote_addr = 4;
+  uint32 pid = 5;
+  string process_name = 6;
+  string process_guid = 7;
+  string user_name = 8;
+  uint32 session_id = 9;
+  uint64 connections_opened = 10;
+  uint64 connections_closed = 11;
+  uint64 rx_bytes_delta = 12;
+  uint64 tx_bytes_delta = 13;
+  uint32 ending_active_connections = 14;
+  uint32 listening_sockets_count = 15;
+  bytes extra_json = 16;
+}
+
+message DnsEvent {
+  string query_name = 1;
+  uint32 query_type = 2;
+  string query_results = 3;
+  uint32 status = 4;
+  bool failed = 5;
+  uint32 pid = 6;
+  string process_name = 7;
+  string process_guid = 8;
+  string user_name = 9;
+  uint32 session_id = 10;
+  bool suspicious = 11;
+  bool tunneling_detected = 12;
+  uint64 total_queries_captured = 13;
+  bytes extra_json = 14;
+}
+
+message FileEvent {
+  string op = 1;
+  string path = 2;
+  string new_path = 3;
+  string sha256 = 4;
+  string old_sha256 = 5;
+  string target_type = 6;
+  uint32 pid = 7;
+  string process_name = 8;
+  uint64 bytes_delta = 9;
+  uint64 total_bytes = 10;
+  string channel = 11;
+  string sensitivity_tag = 12;
+  bytes extra_json = 13;
+}
+
+message RegistryEvent {
+  string action = 1;
+  string kind = 2;
+  string key_path = 3;
+  string value_name = 4;
+  string value_data = 5;
+  string old_value_data = 6;
+  uint32 entries_added = 7;
+  uint32 entries_removed = 8;
+  uint32 entries_modified = 9;
+  bool modifications_detected = 10;
+  bytes extra_json = 11;
+}
+
+message KeystrokePair {
+  double dwell_ms = 1;
+  double flight_ms = 2;
+}
+
+message KeystrokeDynamics {
+  uint32 session_id = 1;
+  string username = 2;
+  repeated KeystrokePair timings = 3;
+  uint32 backspace_count = 4;
+  uint32 total_keys_sampled = 5;
+  double mean_dwell_time_ms = 6;
+  double std_dwell_time_ms = 7;
+  double mean_flight_time_ms = 8;
+  double std_flight_time_ms = 9;
+  double typing_speed_cpm = 10;
+  double backspace_ratio = 11;
+  bytes extra_json = 12;
+}
+
+message GenericCollectorPayload {
+  bytes json_bytes = 1;
+}
+
+message QualityFlagsProto {
+  bool exact = 1;
+  bool partial = 2;
+  bool elevated = 3;
+  bool heuristic = 4;
+}
+
+message CollectorErrorProto {
+  string error_type = 1;
+  string message = 2;
+}
+
+message TelemetryEventProto {
+  EventHeader header = 1;
+  oneof payload {
+    ProcessEvent process = 2;
+    NetworkEvent network = 3;
+    DnsEvent dns = 4;
+    FileEvent file = 5;
+    RegistryEvent registry = 6;
+    KeystrokeDynamics keystroke = 7;
+    GenericCollectorPayload generic = 8;
+    AlertPayload alert = 9;
+  }
+  QualityFlagsProto quality = 10;
+  map<string, string> feature_quality = 11;
+  CollectorErrorProto error = 12;
+}
+
+message HostMetricsProto {
+  bool has_cpu_percent = 1;
+  float cpu_percent = 2;
+  string cpu_status = 3;
+  bool has_memory_mb = 4;
+  float memory_mb = 5;
+  string memory_status = 6;
+  uint64 spool_queue_depth = 7;
+}
+
+message PiggybackedHeartbeatProto {
+  string hostname = 1;
+  string ip_address = 2;
+  string agent_version = 3;
+  string status = 4;
+  HostMetricsProto metrics = 5;
+  string config_version = 6;
+}
+
+message TaskResultProto {
+  string agent_id = 1;
+  string task_id = 2;
+  string status = 3;
+  int32 exit_code = 4;
+  string message = 5;
+  string timestamp = 6;
+}
+
+message TelemetryBatchProto {
+  uint32 schema_version = 1;
+  string batch_id = 2;
+  string endpoint_id = 3;
+  string agent_epoch = 4;
+  string hostname = 5;
+  string username = 6;
+  uint64 sequence_start = 7;
+  uint64 sequence_end = 8;
+  uint32 event_count = 9;
+  string priority = 10;
+  repeated TelemetryEventProto events = 11;
+  PiggybackedHeartbeatProto heartbeat = 12;
+  repeated TaskResultProto task_results = 13;
+  int64 created_at_ns = 14;
+}
+
+message WireEnvelopeProto {
+  string protocol_version = 1;
+  string scheme = 2;
+  string key_id = 3;
+  string payload_id = 4;
+  string created_at = 5;
+  bytes nonce = 6;
+  bytes ciphertext = 7;
+  bytes encapped_key = 8;
+  string compression = 9;
+  string content_format = 10;
+}

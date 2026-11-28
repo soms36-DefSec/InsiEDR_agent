@@ -27,19 +27,21 @@ use insiedr_core::collectors::usn::UsnCollector;
 use insiedr_core::collectors::wmi_activity::WmiActivityCollector;
 use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
 use insiedr_core::collectors::{should_collect_for_pressure, Collector, CollectorId};
-use insiedr_core::core::config::AgentConfig;
+use insiedr_core::core::config::{AgentConfig, SerializationFormat};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::state_cache::TelemetryStateCache;
 use insiedr_core::protocol::payload::{
-    BatchPriority, CollectorResult, QualityFlags, TelemetryPayload,
+    BatchPriority, CollectorResult, QualityFlags, TelemetryBatch, TelemetryPayload,
 };
+use insiedr_core::protocol::CONTENT_FORMAT_PROTOBUF;
 use insiedr_core::spool::sqlite_spool::{SpoolPressure, SqliteSpooler};
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    build_frozen_batch_wire, drain_spool_slice, encrypt_wire_bytes_for_config,
-    execute_scheduled_slot, run_unified_sender_loop, HostStatusProvider, SenderCommand,
-    SenderRuntimeState,
+    build_frozen_batch_wire_for_config, drain_spool_slice, encrypt_wire_bytes_for_config,
+    encrypt_wire_proto_for_config, execute_scheduled_slot, run_unified_sender_loop,
+    HostStatusProvider, SenderCommand, SenderRuntimeState,
 };
+use prost::Message;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::env;
 use std::net::UdpSocket;
@@ -326,24 +328,27 @@ async fn spool_batch_chunks(
         };
 
         loop {
-            let freeze_res = spooler.freeze_batch_atomic(
+            let freeze_res = spooler.freeze_batch_atomic_wire(
                 &batch_id,
                 chunk.len(),
                 priority.spool_level(),
                 window_refs,
                 chunk_state,
                 |epoch, seq_start| {
-                    let (env_json, hdr_json, _, _) = build_frozen_batch_wire(
-                        config,
-                        &batch_id,
-                        epoch,
-                        seq_start,
-                        priority,
-                        hostname,
-                        username,
-                        chunk,
-                    )?;
-                    Ok((env_json, hdr_json))
+                    let (wire_payload, is_proto, hdr_json, _, _) =
+                        build_frozen_batch_wire_for_config(
+                            config,
+                            &batch_id,
+                            epoch,
+                            seq_start,
+                            priority,
+                            hostname,
+                            username,
+                            chunk,
+                            None,
+                            None,
+                        )?;
+                    Ok((wire_payload, is_proto, hdr_json))
                 },
             );
 
@@ -793,9 +798,7 @@ async fn run_sensor_runtime(
     }
 
     // 5. Initialize Transport Client (+ optional first-boot enrollment)
-    let transport = Arc::new(
-        InsiTransportClient::new(&config.server_url).with_agent_token(config.agent_token.clone()),
-    );
+    let transport = Arc::new(InsiTransportClient::from_config(&config));
     if config.agent_token.is_none() {
         if let Some(ref enroll_tok) = config.enrollment_token {
             match transport
@@ -1202,22 +1205,63 @@ async fn run_sensor_runtime(
                     .await?;
                 }
             } else {
-                let plaintext_json = telemetry.to_canonical_json_bytes()?;
-                let (envelope, custom_headers) =
-                    encrypt_wire_bytes_for_config(&config, &payload_id, &plaintext_json, now)?;
-                let envelope_json = serde_json::to_string(&envelope)?;
-                let headers_json = serde_json::to_string(&custom_headers)?;
-                loop {
-                    match spooler.enqueue_with_state(&payload_id, &envelope_json, &headers_json, 1, Some(&state_json)) {
-                        Ok(()) => break,
-                        Err(e) => {
-                            eprintln!("[Spool] Cannot persist telemetry; collection paused until storage recovers: {e}");
-                            let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                                _ = shutdown_rx.changed() => {
-                                    if *shutdown_rx.borrow() {
-                                        break;
+                if config.serialization_format == SerializationFormat::Protobuf {
+                    let batch = TelemetryBatch::from_collectors(
+                        payload_id.clone(),
+                        config.agent_id.clone(),
+                        epoch.clone(),
+                        config.hostname.clone(),
+                        active_username.clone(),
+                        BatchPriority::Normal,
+                        1,
+                        &telemetry.collectors,
+                    );
+                    let raw_proto = batch.to_protobuf_bytes();
+                    let (env_proto, custom_headers) = encrypt_wire_proto_for_config(
+                        &config,
+                        &payload_id,
+                        &raw_proto,
+                        now,
+                        "",
+                        CONTENT_FORMAT_PROTOBUF,
+                    )?;
+                    let env_bytes = env_proto.encode_to_vec();
+                    let headers_json = serde_json::to_string(&custom_headers)?;
+                    loop {
+                        match spooler.enqueue_wire_with_state(&payload_id, &env_bytes, &headers_json, 1, Some(&state_json)) {
+                            Ok(()) => break,
+                            Err(e) => {
+                                eprintln!("[Spool] Cannot persist telemetry; collection paused until storage recovers: {e}");
+                                let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                    _ = shutdown_rx.changed() => {
+                                        if *shutdown_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let plaintext_json = telemetry.to_canonical_json_bytes()?;
+                    let (envelope, custom_headers) =
+                        encrypt_wire_bytes_for_config(&config, &payload_id, &plaintext_json, now)?;
+                    let envelope_json = serde_json::to_string(&envelope)?;
+                    let headers_json = serde_json::to_string(&custom_headers)?;
+                    loop {
+                        match spooler.enqueue_with_state(&payload_id, &envelope_json, &headers_json, 1, Some(&state_json)) {
+                            Ok(()) => break,
+                            Err(e) => {
+                                eprintln!("[Spool] Cannot persist telemetry; collection paused until storage recovers: {e}");
+                                let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                    _ = shutdown_rx.changed() => {
+                                        if *shutdown_rx.borrow() {
+                                            break;
+                                        }
                                     }
                                 }
                             }

@@ -1,5 +1,5 @@
 use crate::collectors::CollectorId;
-use crate::core::config::{AgentConfig, EgressProfile};
+use crate::core::config::{AgentConfig, EgressProfile, SerializationFormat};
 use crate::core::session::ProcessRegistry;
 use crate::core::state_cache::{PendingState, TelemetryStateCache};
 use crate::crypto::aesgcm::AesGcmEngine;
@@ -11,13 +11,18 @@ use crate::protocol::heartbeat::{
 use crate::protocol::payload::{
     compress_zstd, BatchPriority, CollectorResult, QualityFlags, TelemetryBatch,
 };
+use crate::protocol::proto::WireEnvelopeProto;
 use crate::protocol::{
-    HEADER_AGENT_ID, HEADER_CRYPTO_SCHEME, HEADER_ENCAPPED_KEY, HEADER_KEY_ID,
-    HEADER_PAYLOAD_COMPRESSION, HEADER_PAYLOAD_ID, HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    CONTENT_FORMAT_JSON, CONTENT_FORMAT_PROTOBUF, CONTENT_TYPE_JSON, CONTENT_TYPE_PROTOBUF,
+    HEADER_AGENT_ID, HEADER_CONTENT_FORMAT, HEADER_CRYPTO_SCHEME, HEADER_ENCAPPED_KEY,
+    HEADER_KEY_ID, HEADER_PAYLOAD_COMPRESSION, HEADER_PAYLOAD_ID, HEADER_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use crate::spool::sqlite_spool::{SpoolPressure, SqliteSpooler};
 use crate::transport::client::{BatchUploadOutcome, InsiTransportClient, TransportError};
+use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use chrono::Utc;
+use prost::Message;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,8 +129,79 @@ pub fn encrypt_wire_bytes_for_config(
     Ok((envelope, custom_headers))
 }
 
+/// Encrypts raw plaintext bytes into a binary `WireEnvelopeProto` and matching HTTP/WS headers.
+pub fn encrypt_wire_proto_for_config(
+    config: &AgentConfig,
+    payload_id: &str,
+    plaintext: &[u8],
+    created_at: String,
+    compression: &str,
+    content_format: &str,
+) -> Result<(WireEnvelopeProto, HashMap<String, String>), String> {
+    let mut custom_headers = HashMap::new();
+    custom_headers.insert(
+        HEADER_PROTOCOL_VERSION.to_string(),
+        PROTOCOL_VERSION.to_string(),
+    );
+    custom_headers.insert(HEADER_AGENT_ID.to_string(), config.agent_id.clone());
+    custom_headers.insert(HEADER_PAYLOAD_ID.to_string(), payload_id.to_string());
+    custom_headers.insert(HEADER_KEY_ID.to_string(), config.key_id.clone());
+    custom_headers.insert("Content-Type".to_string(), CONTENT_TYPE_PROTOBUF.to_string());
+    custom_headers.insert(
+        HEADER_CONTENT_FORMAT.to_string(),
+        content_format.to_string(),
+    );
+    if !compression.is_empty() {
+        custom_headers.insert(
+            HEADER_PAYLOAD_COMPRESSION.to_string(),
+            compression.to_string(),
+        );
+    }
+
+    let envelope = if config.crypto_scheme == "hpke" {
+        let hpke = HpkeEngine::new(&config.hpke_server_pub_bytes, &config.key_id)
+            .map_err(|e| format!("HPKE init error: {e}"))?;
+        let (encapped_raw, nonce_raw, cipher_raw) = hpke
+            .encrypt_raw(plaintext)
+            .map_err(|e| format!("HPKE encrypt error: {e}"))?;
+        custom_headers.insert(HEADER_CRYPTO_SCHEME.to_string(), "hpke".to_string());
+        custom_headers.insert(
+            HEADER_ENCAPPED_KEY.to_string(),
+            URL_SAFE.encode(&encapped_raw),
+        );
+        WireEnvelopeProto::new_hpke_raw(
+            payload_id.to_string(),
+            config.key_id.clone(),
+            encapped_raw,
+            nonce_raw,
+            cipher_raw,
+            created_at,
+            compression.to_string(),
+            content_format.to_string(),
+        )
+    } else {
+        let aes = AesGcmEngine::new(&config.aes_key_bytes)
+            .map_err(|e| format!("AES init error: {e}"))?;
+        let (nonce_raw, cipher_raw) = aes
+            .encrypt_raw(plaintext)
+            .map_err(|e| format!("AES encrypt error: {e}"))?;
+        custom_headers.insert(HEADER_CRYPTO_SCHEME.to_string(), "aes-256-gcm".to_string());
+        WireEnvelopeProto::new_aesgcm_raw(
+            payload_id.to_string(),
+            config.key_id.clone(),
+            nonce_raw,
+            cipher_raw,
+            created_at,
+            compression.to_string(),
+            content_format.to_string(),
+        )
+    };
+    Ok((envelope, custom_headers))
+}
+
 /// Builds, zstd-compresses, encrypts, and size-verifies a `TelemetryBatch` within conservative
-/// `< 2 MiB` wire and `< 8 MiB` decoded server limits. Returns `(envelope_json, headers_json, decoded_bytes, wire_bytes)`.
+/// `< 2 MiB` wire and `< 8 MiB` decoded server limits using JSON encoding (backward-compatible helper).
+/// Returns `(envelope_json, headers_json, decoded_bytes, wire_bytes)`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_frozen_batch_wire(
     config: &AgentConfig,
@@ -194,6 +270,11 @@ pub fn build_frozen_batch_wire_with_control(
         encrypt_wire_bytes_for_config(config, batch_id, &compressed, created_at)?;
     envelope = envelope.with_compression("zstd");
     headers.insert(HEADER_PAYLOAD_COMPRESSION.to_string(), "zstd".to_string());
+    headers.insert("Content-Type".to_string(), CONTENT_TYPE_JSON.to_string());
+    headers.insert(
+        HEADER_CONTENT_FORMAT.to_string(),
+        CONTENT_FORMAT_JSON.to_string(),
+    );
     let envelope_json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     let headers_json = serde_json::to_string(&headers).map_err(|e| e.to_string())?;
     let wire_bytes = envelope_json.len() + headers_json.len();
@@ -203,6 +284,83 @@ pub fn build_frozen_batch_wire_with_control(
         ));
     }
     Ok((envelope_json, headers_json, decoded_bytes, wire_bytes))
+}
+
+/// Builds, zstd-compresses, encrypts, and size-verifies a `TelemetryBatch` in either Protobuf
+/// (default) or JSON (fallback) format depending on `config.serialization_format`.
+/// Returns `(wire_payload_bytes, is_protobuf, headers_json, decoded_bytes, wire_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_frozen_batch_wire_for_config(
+    config: &AgentConfig,
+    batch_id: &str,
+    epoch: &str,
+    seq_start: u64,
+    priority: BatchPriority,
+    hostname: &str,
+    username: &str,
+    events: &[CollectorResult],
+    heartbeat: Option<PiggybackedHeartbeat>,
+    task_results: Option<Vec<TaskResultPayload>>,
+) -> Result<(Vec<u8>, bool, String, usize, usize), String> {
+    if config.serialization_format == SerializationFormat::Json {
+        let (env_json, hdr_json, decoded, wire_len) = build_frozen_batch_wire_with_control(
+            config,
+            batch_id,
+            epoch,
+            seq_start,
+            priority,
+            hostname,
+            username,
+            events,
+            heartbeat,
+            task_results,
+        )?;
+        return Ok((env_json.into_bytes(), false, hdr_json, decoded, wire_len));
+    }
+
+    let mut batch = TelemetryBatch::from_collectors(
+        batch_id.to_string(),
+        config.agent_id.clone(),
+        epoch.to_string(),
+        hostname.to_string(),
+        username.to_string(),
+        priority,
+        seq_start,
+        events,
+    );
+    batch.heartbeat = heartbeat;
+    batch.task_results = task_results;
+    let raw_proto = batch.to_protobuf_bytes();
+    let decoded_bytes = raw_proto.len();
+    if decoded_bytes > MAX_DECODED_BATCH_BYTES {
+        return Err(format!(
+            "decoded protobuf batch size {decoded_bytes} exceeds cap {MAX_DECODED_BATCH_BYTES}"
+        ));
+    }
+    let compressed =
+        compress_zstd(&raw_proto, config.compression_level).map_err(|e| e.to_string())?;
+    let created_at = batch
+        .events
+        .first()
+        .map(|e| e.event_time.clone())
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let (envelope_proto, headers) = encrypt_wire_proto_for_config(
+        config,
+        batch_id,
+        &compressed,
+        created_at,
+        "zstd",
+        CONTENT_FORMAT_PROTOBUF,
+    )?;
+    let envelope_bytes = envelope_proto.encode_to_vec();
+    let headers_json = serde_json::to_string(&headers).map_err(|e| e.to_string())?;
+    let wire_bytes = envelope_bytes.len() + headers_json.len();
+    if wire_bytes > MAX_WIRE_BATCH_BYTES {
+        return Err(format!(
+            "encrypted protobuf wire batch size {wire_bytes} exceeds cap {MAX_WIRE_BATCH_BYTES}"
+        ));
+    }
+    Ok((envelope_bytes, true, headers_json, decoded_bytes, wire_bytes))
 }
 
 /// Computes the monotonic duration until the next deterministic 180s phase slot for this endpoint.
@@ -330,27 +488,28 @@ pub fn pack_sealed_windows_with_control(
     let mut captured_wire_bytes = 0usize;
 
     spooler
-        .freeze_batch_atomic(
+        .freeze_batch_atomic_wire(
             &batch_id,
             count,
             BatchPriority::Background.spool_level(),
             &chosen_ids,
             None,
             |epoch, seq_start| {
-                let (env_json, hdr_json, _decoded, wire_len) = build_frozen_batch_wire_with_control(
-                    config,
-                    &batch_id,
-                    epoch,
-                    seq_start,
-                    BatchPriority::Background,
-                    hostname,
-                    username,
-                    &chosen_results,
-                    heartbeat.clone(),
-                    task_results.clone(),
-                )?;
+                let (wire_payload, is_proto, hdr_json, _decoded, wire_len) =
+                    build_frozen_batch_wire_for_config(
+                        config,
+                        &batch_id,
+                        epoch,
+                        seq_start,
+                        BatchPriority::Background,
+                        hostname,
+                        username,
+                        &chosen_results,
+                        heartbeat.clone(),
+                        task_results.clone(),
+                    )?;
                 captured_wire_bytes = wire_len;
-                Ok((env_json, hdr_json))
+                Ok((wire_payload, is_proto, hdr_json))
             },
         )
         .map_err(|e| format!("freeze recovery batch failed: {e}"))?;
@@ -480,9 +639,19 @@ async fn drain_spool_slice_inner(
 
         if rec.endpoint_kind == "batch" {
             let expected_events = (rec.expected_event_count > 0).then_some(rec.expected_event_count);
+            let is_proto = rec.wire_bytes.is_some()
+                || headers
+                    .get("Content-Type")
+                    .or_else(|| headers.get("content-type"))
+                    .is_some_and(|v| v.contains(CONTENT_TYPE_PROTOBUF));
+            let wire_slice: &[u8] = match rec.wire_bytes {
+                Some(ref bytes) => bytes.as_slice(),
+                None => rec.envelope_json.as_bytes(),
+            };
             match transport
-                .send_batch(
-                    &rec.envelope_json,
+                .send_batch_wire(
+                    wire_slice,
+                    is_proto,
                     &headers,
                     &rec.payload_id,
                     expected_events,
@@ -588,7 +757,19 @@ async fn drain_spool_slice_inner(
                 }
             }
         } else {
-            if let Err(e) = transport.send_telemetry(&rec.envelope_json, &headers).await {
+            let is_proto = rec.wire_bytes.is_some()
+                || headers
+                    .get("Content-Type")
+                    .or_else(|| headers.get("content-type"))
+                    .is_some_and(|v| v.contains(CONTENT_TYPE_PROTOBUF));
+            let wire_slice: &[u8] = match rec.wire_bytes {
+                Some(ref bytes) => bytes.as_slice(),
+                None => rec.envelope_json.as_bytes(),
+            };
+            if let Err(e) = transport
+                .send_telemetry_wire(wire_slice, is_proto, &headers)
+                .await
+            {
                 let _ = spooler.increment_retry(rec.id);
                 let shift = rec.retry_count.clamp(0, 6) as u32;
                 let ms = (1000u64 << shift).min(60_000);
@@ -779,26 +960,27 @@ pub async fn execute_scheduled_slot<F>(
             );
             let task_batch_id = Uuid::new_v4().to_string();
             let pending_tasks_copy = runtime.pending_task_results.clone();
-            let freeze_res = spooler.freeze_batch_atomic(
+            let freeze_res = spooler.freeze_batch_atomic_wire(
                 &task_batch_id,
                 1,
                 BatchPriority::Normal.spool_level(),
                 &[],
                 None,
                 |epoch, seq_start| {
-                    let (env_json, hdr_json, _, _) = build_frozen_batch_wire_with_control(
-                        config,
-                        &task_batch_id,
-                        epoch,
-                        seq_start,
-                        BatchPriority::Normal,
-                        &config.hostname,
-                        &active_user,
-                        std::slice::from_ref(&status_ev),
-                        Some(piggy_hb.clone()),
-                        Some(pending_tasks_copy.clone()),
-                    )?;
-                    Ok((env_json, hdr_json))
+                    let (wire_payload, is_proto, hdr_json, _, _) =
+                        build_frozen_batch_wire_for_config(
+                            config,
+                            &task_batch_id,
+                            epoch,
+                            seq_start,
+                            BatchPriority::Normal,
+                            &config.hostname,
+                            &active_user,
+                            std::slice::from_ref(&status_ev),
+                            Some(piggy_hb.clone()),
+                            Some(pending_tasks_copy.clone()),
+                        )?;
+                    Ok((wire_payload, is_proto, hdr_json))
                 },
             );
             if freeze_res.is_ok() {
@@ -1228,6 +1410,7 @@ mod tests {
         let cfg = {
             let mut c = AgentConfig::test_default();
             c.egress_profile = EgressProfile::Strict;
+            c.serialization_format = SerializationFormat::Json;
             c.policy_matrix_path = std::env::temp_dir()
                 .join(format!("insiedr-strict-pol-{}.json", Uuid::new_v4()))
                 .to_string_lossy()
