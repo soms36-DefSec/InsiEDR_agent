@@ -572,10 +572,15 @@ async fn run_sensor_runtime(
     }
 
     // 3. Session 0 IPC Named Pipe Server (create first pipe instance synchronously before reporting SERVICE_RUNNING)
+    // Run the blocking ConnectNamedPipe accept loop on a dedicated OS thread rather than
+    // `tokio::task::spawn_blocking`, so Tokio runtime drop on `--once`/service stop cannot hang.
     let keystrokes_policy_enabled = config.keystroke_biometrics_enabled;
     let initial_pipe_server = insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME)
         .map_err(|e| format!("Failed creating Session 0 IPC pipe: {e}"))?;
-    tokio::task::spawn_blocking(move || {
+    let pipe_shutdown_rx = shutdown_rx.clone();
+    std::thread::Builder::new()
+        .name("insiedr-ipc-accept".to_string())
+        .spawn(move || {
         fn verify_broker_session(
             server: &insiedr_core::core::ipc::NamedPipeServer,
             val: &serde_json::Value,
@@ -627,6 +632,9 @@ async fn run_sensor_runtime(
 
         let mut next_server = Some(initial_pipe_server);
         loop {
+            if *pipe_shutdown_rx.borrow() {
+                break;
+            }
             let server_res = match next_server.take() {
                 Some(srv) => Ok(srv),
                 None => insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME),
@@ -757,7 +765,8 @@ async fn run_sensor_runtime(
                 }
             }
         }
-    });
+    })
+    .map_err(|e| format!("Failed spawning Session 0 IPC listener thread: {e}"))?;
     println!("[AMSI-IPC] Named Pipe Server active ({})", insiedr_core::core::ipc::IPC_PIPE_NAME);
 
     let loaded_matrix = insiedr_core::engine::policy_matrix::PolicyMatrix::load_or_default(
