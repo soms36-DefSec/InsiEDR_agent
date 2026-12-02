@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 
 echo ==========================================================
 echo    InsiEDR Enterprise Windows Native Sensor Uninstaller
@@ -28,7 +28,14 @@ if exist "C:\Program Files\InsiEDR\insiedr_amsi.dll" (
 )
 
 echo [*] Removing service and auto-start tasks...
-sc delete InsiEDR >nul 2>&1
+sc query InsiEDR >nul 2>&1
+if %errorlevel% equ 0 (
+    sc delete InsiEDR
+    if !errorlevel! neq 0 (
+        echo [-] ERROR: Windows refused to delete the InsiEDR service. Files were kept.
+        exit /b 1
+    )
+)
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1

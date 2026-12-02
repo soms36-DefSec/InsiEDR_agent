@@ -137,7 +137,7 @@ The configuration file `agent_config.json` is **already pre-configured** for the
   "server_url": "http://172.16.22.198",
   "crypto_scheme": "aes-256-gcm",
   "key_id": "default",
-  "aes_key_base64": "5Ui8tuHn2kDMrCreumXzRVRFjeUg6aB4DzpfBPAactc=",
+  "aes_key_base64": "REPLACE_WITH_BASE64_32_BYTE_KEY",
   "heartbeat_interval_secs": 5,
   "spool_db_path": "C:\\ProgramData\\InsiEDR\\spool.db"
 }

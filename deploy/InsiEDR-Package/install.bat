@@ -66,6 +66,14 @@ if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
     echo     unless SeSecurityPrivilege and Event Log Readers / Performance Log Users memberships are provisioned.
 )
 
+echo [*] Checking package contents before touching any existing installation...
+for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe agent_config.json) do (
+    if not exist "%~dp0%%F" (
+        echo [-] ERROR: Package is incomplete: %%F is missing. Nothing was changed.
+        exit /b 1
+    )
+)
+
 echo [*] Cleaning up any previous running instances...
 sc stop InsiEDR >nul 2>&1
 timeout /t 2 /nobreak >nul
@@ -117,6 +125,9 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 sc failure InsiEDR reset= 86400 actions= restart/5000/restart/10000/restart/30000 >nul 2>&1
+:: Also apply recovery actions when the service stops itself with an error, not only on a crash.
+sc failureflag InsiEDR 1 >nul 2>&1
+if %errorlevel% neq 0 echo [!] WARNING: Could not enable recovery for non-crash failures.
 
 sc start InsiEDR
 if %errorlevel% neq 0 (
@@ -126,7 +137,7 @@ if %errorlevel% neq 0 (
 
 if exist "%INSTALL_DIR%\insiedr-updater.exe" (
     "%INSTALL_DIR%\insiedr-updater.exe" --check-service --service-name InsiEDR --expected-version 2.0.0 --timeout-secs 30
-    if %errorlevel% neq 0 (
+    if !errorlevel! neq 0 (
         echo [-] ERROR: InsiEDR service failed post-start SCM running/version health verification. Installation failed.
         sc stop InsiEDR >nul 2>&1
         exit /b 1
@@ -138,7 +149,8 @@ if exist "%INSTALL_DIR%\insiedr-updater.exe" (
 )
 
 :: Unprivileged interactive per-session broker (no /rl HIGHEST elevation, runs cleanly per Console/RDP logon)
-schtasks /create /tn "InsiEDR-Broker" /tr "\"%INSTALL_DIR%\insiedr-broker.exe\"" /sc onlogon /f
+:: Principal S-1-5-32-545 = the built-in Users group, so the broker runs in every user's session, not only the installer's.
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $a=New-ScheduledTaskAction -Execute ([char]34+'%INSTALL_DIR%\insiedr-broker.exe'+[char]34); $t=New-ScheduledTaskTrigger -AtLogOn; $p=New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel; Register-ScheduledTask -TaskName 'InsiEDR-Broker' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null } catch { Write-Host $_; exit 1 }"
 if %errorlevel% neq 0 (
     echo [-] ERROR: Failed registering InsiEDR-Broker scheduled task.
     exit /b 1

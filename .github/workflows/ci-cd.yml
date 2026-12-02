@@ -86,8 +86,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path release
           Copy-Item ci-dist/insidedr_agent.exe release/
-          foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-watchdog.exe', 'insiedr_amsi.dll')) {
+          foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-watchdog.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
             Copy-Item -LiteralPath "target/release/$name" -Destination release -ErrorAction Stop
+          }
+          foreach ($name in @('agent_config.json', 'install.bat', 'uninstall.bat', 'start.bat', 'stop.bat', 'status.bat', 'README.txt', 'INSTRUCTIONS.txt')) {
+            Copy-Item -LiteralPath "deploy/InsiEDR-Package/$name" -Destination release -ErrorAction Stop
           }
           Get-ChildItem release -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } |

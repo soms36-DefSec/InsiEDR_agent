@@ -6,8 +6,11 @@ use windows::Win32::System::Services::{
     SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
 };
 
-/// Hardens the Windows Service DACL to prevent unauthorized stoppage or modification
-/// even by users in the local Administrators group.
+/// SYSTEM and Administrators keep full control (including delete and reconfigure), so authorized
+/// administrators can always repair or uninstall. Authenticated Users are query-only.
+const SERVICE_SDDL: &str = "D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)";
+
+/// Hardens the Windows Service DACL so standard users cannot stop or modify the service.
 pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
     let wide_name: Vec<u16> = service_name.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -24,10 +27,7 @@ pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
             format!("Failed to open service {service_name}: {e}")
         })?;
 
-        // SDDL string granting control (query/start/stop/pause) to LocalSystem (SY) and Builtin Admins (BA)
-        // while keeping standard Authenticated Users (AU) strictly read/query-only.
-        let sddl = "D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPDTLORC;;;BA)(A;;CCLCSWRPWPDTLORC;;;SY)";
-        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let wide_sddl: Vec<u16> = SERVICE_SDDL.encode_utf16().chain(Some(0)).collect();
 
         let mut sec_desc: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
         let conv_res = ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -54,5 +54,16 @@ pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
             let _ = CloseServiceHandle(scm);
             Err("ConvertStringSecurityDescriptor failed".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SERVICE_SDDL;
+
+    #[test]
+    fn administrators_keep_full_control_and_users_are_query_only() {
+        assert!(SERVICE_SDDL.contains("(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)"));
+        assert!(SERVICE_SDDL.contains("(A;;CCLCSWLOCRRC;;;AU)"));
     }
 }
