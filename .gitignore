@@ -14,7 +14,7 @@ venv/
 env/
 ENV/
 
-# PyInstaller build artifacts
+# Build artifacts
 build/
 dist/
 *.zip
@@ -23,7 +23,6 @@ dist/
 .env
 .env.local
 .env.*.local
-!.env.example
 insiedr_agent.ini
 agent_config.json
 !agent_config.json.example
