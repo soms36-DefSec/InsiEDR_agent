@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, Trans
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpoolPressure {
@@ -105,6 +105,15 @@ pub struct CursorUpdate<'a> {
     pub last_event_time: Option<&'a str>,
 }
 
+/// Rows nothing reads any more are kept this long for troubleshooting.
+const DONE_RETENTION_DAYS: i64 = 7;
+/// Batches the server permanently rejected.
+const QUARANTINE_RETENTION_DAYS: i64 = 30;
+/// Bounds each cleanup pass so it never holds the database for long.
+const CLEANUP_ROWS_PER_PASS: i64 = 5_000;
+/// Larger databases skip the startup check because it would delay the service start.
+const STARTUP_CHECK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 pub struct SqliteSpooler {
     conn: Mutex<Connection>,
     db_path: Option<PathBuf>,
@@ -112,6 +121,7 @@ pub struct SqliteSpooler {
     local_key: [u8; 32],
     max_records: usize,
     max_bytes: usize,
+    recovery_reasons: Mutex<Vec<&'static str>>,
 }
 
 fn acquire_single_writer_lock(db_path: &Path) -> SqlResult<File> {
@@ -154,6 +164,11 @@ fn load_or_create_local_key(db_path: Option<&Path>) -> [u8; 32] {
         }
     }
 
+    if key_path.exists() {
+        eprintln!("[Spool] Local key is unreadable; keeping it as .key.unreadable and creating a new one");
+        let _ = std::fs::rename(&key_path, path_with_suffix(&key_path, ".unreadable"));
+    }
+
     let mut raw = [0u8; 32];
     let rng = ring::rand::SystemRandom::new();
     if ring::rand::SecureRandom::fill(&rng, &mut raw).is_err() {
@@ -171,7 +186,278 @@ fn load_or_create_local_key(db_path: Option<&Path>) -> [u8; 32] {
     raw
 }
 
+fn rfc3339_days_ago(days: i64) -> String {
+    (Utc::now() - ChronoDuration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn is_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Keeps the newest damaged database as `<db>.corrupt` for salvage and support.
+fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let damaged = path_with_suffix(path, ".corrupt");
+    // The WAL moves first: a new database must never replay the old one's WAL.
+    for suffix in ["-wal", "-shm", ""] {
+        let from = path_with_suffix(path, suffix);
+        let to = path_with_suffix(&damaged, suffix);
+        if to.exists() {
+            std::fs::remove_file(&to)?;
+        }
+        if from.exists() {
+            std::fs::rename(&from, &to)?;
+        }
+    }
+    Ok(damaged)
+}
+
+/// Copies whatever is still readable. Each table is independent, so one bad table loses only itself.
+fn salvage(conn: &Connection, damaged: &Path) {
+    if let Err(e) = conn.execute("ATTACH DATABASE ?1 AS damaged", params![damaged.to_string_lossy()]) {
+        eprintln!("[Spool] Nothing could be read from the corrupt database: {e}");
+        return;
+    }
+    // The ledger stops an already executed server task from running again.
+    let _ = conn.execute_batch(crate::control::TASK_LEDGER_SCHEMA);
+    for (table, cols) in [
+        (
+            "task_ledger",
+            "task_id, command, status, exit_code, message, executed_at, expires_at",
+        ),
+        (
+            "source_cursors",
+            "source_id, partition_key, generation, cursor_value, last_event_time, updated_at",
+        ),
+        (
+            "telemetry_spool",
+            "payload_id, envelope_json, headers_json, priority, created_at, retry_count, state_json,
+             endpoint_kind, quarantined, quarantine_reason, byte_len, expected_event_count,
+             sequence_start, sequence_end, member_window_ids_json, wire_bytes",
+        ),
+        (
+            "window_state",
+            "window_id, endpoint_id, window_start_ms, window_end_ms, boot_generation, status, partial,
+             journal_cutoff_obs_id, batch_id, state_nonce_b64, state_blob_b64, sealed_summary_json,
+             updated_at, sealed_at",
+        ),
+    ] {
+        let sql = format!(
+            "INSERT OR IGNORE INTO main.{table} ({cols}) SELECT {cols} FROM damaged.{table} ORDER BY rowid"
+        );
+        match conn.execute(&sql, []) {
+            Ok(n) => println!("[Spool] Salvaged {n} row(s) from {table}"),
+            Err(e) => eprintln!("[Spool] Could not salvage {table}: {e}"),
+        }
+    }
+    // A frozen window whose batch was lost has not been sent, so it is packed again.
+    let _ = conn.execute(
+        "UPDATE main.window_state SET status = 'sealed', batch_id = NULL
+         WHERE status = 'frozen' AND batch_id NOT IN (SELECT payload_id FROM main.telemetry_spool)",
+        [],
+    );
+    let _ = conn.execute("DETACH DATABASE damaged", []);
+}
+
+/// Opens the database, checks it and brings the schema up to date.
+fn open_database(path: &Path) -> SqlResult<Connection> {
+    let mut conn = Connection::open(path)?;
+
+    // Enterprise SQLite Performance & Durability Configuration
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_size_limit = 67108864;",
+    )?;
+
+    if std::fs::metadata(path).is_ok_and(|m| m.len() <= STARTUP_CHECK_MAX_BYTES) {
+        let check: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(check),
+            ));
+        }
+    }
+
+    // Serialize schema upgrades with other spool handles. Existing envelopes
+    // remain replayable when upgrading from a schema without ACK metadata.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS telemetry_spool (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             payload_id TEXT UNIQUE NOT NULL,
+             envelope_json TEXT NOT NULL,
+             headers_json TEXT NOT NULL,
+             priority INTEGER DEFAULT 1,
+             created_at TEXT NOT NULL,
+             retry_count INTEGER DEFAULT 0,
+             state_json TEXT,
+             endpoint_kind TEXT NOT NULL DEFAULT 'legacy',
+             quarantined INTEGER NOT NULL DEFAULT 0,
+             quarantine_reason TEXT,
+             byte_len INTEGER NOT NULL DEFAULT 0,
+             expected_event_count INTEGER NOT NULL DEFAULT 0,
+             sequence_start INTEGER NOT NULL DEFAULT 0,
+             sequence_end INTEGER NOT NULL DEFAULT 0,
+             member_window_ids_json TEXT,
+             wire_bytes BLOB
+         );
+
+         CREATE TABLE IF NOT EXISTS agent_meta (
+             name TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS source_cursors (
+             source_id TEXT NOT NULL,
+             partition_key TEXT NOT NULL,
+             generation TEXT NOT NULL,
+             cursor_value TEXT NOT NULL,
+             last_event_time TEXT,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (source_id, partition_key)
+         );
+
+         CREATE TABLE IF NOT EXISTS observations (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_id TEXT NOT NULL,
+             partition_key TEXT NOT NULL,
+             source_record_id TEXT NOT NULL,
+             occurred_at TEXT NOT NULL,
+             observed_at TEXT NOT NULL,
+             window_id TEXT NOT NULL,
+             coverage_status TEXT NOT NULL,
+             sealed_nonce_b64 TEXT NOT NULL,
+             sealed_payload_b64 TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             UNIQUE (source_id, partition_key, source_record_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS window_state (
+             window_id TEXT PRIMARY KEY,
+             endpoint_id TEXT NOT NULL,
+             window_start_ms INTEGER NOT NULL,
+             window_end_ms INTEGER NOT NULL,
+             boot_generation INTEGER NOT NULL,
+             status TEXT NOT NULL DEFAULT 'open',
+             partial INTEGER NOT NULL DEFAULT 0,
+             journal_cutoff_obs_id INTEGER NOT NULL DEFAULT 0,
+             batch_id TEXT,
+             state_nonce_b64 TEXT NOT NULL,
+             state_blob_b64 TEXT NOT NULL,
+             sealed_summary_json TEXT,
+             updated_at TEXT NOT NULL,
+             sealed_at TEXT
+         );
+
+         CREATE TABLE IF NOT EXISTS ack_receipts (
+             batch_id TEXT PRIMARY KEY,
+             endpoint_id TEXT NOT NULL,
+             accepted_events INTEGER NOT NULL,
+             sequence_start INTEGER NOT NULL,
+             sequence_end INTEGER NOT NULL,
+             acked_at TEXT NOT NULL,
+             expires_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS coverage_gaps (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_id TEXT NOT NULL,
+             partition_key TEXT NOT NULL,
+             gap_started_at TEXT,
+             gap_ended_at TEXT NOT NULL,
+             reason TEXT NOT NULL,
+             window_id TEXT,
+             reported INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_spool_created ON telemetry_spool(created_at);
+         CREATE INDEX IF NOT EXISTS idx_spool_priority ON telemetry_spool(priority DESC, id ASC);
+         CREATE INDEX IF NOT EXISTS idx_obs_window ON observations(window_id, id);
+         CREATE INDEX IF NOT EXISTS idx_window_status ON window_state(status, window_start_ms);
+         CREATE INDEX IF NOT EXISTS idx_receipts_expires ON ack_receipts(expires_at);
+         CREATE INDEX IF NOT EXISTS idx_gaps_unreported ON coverage_gaps(reported, id);",
+    )?;
+
+    let existing_cols = {
+        let mut stmt = tx.prepare("PRAGMA table_info(telemetry_spool)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut set = std::collections::HashSet::new();
+        for column in columns {
+            set.insert(column?);
+        }
+        set
+    };
+    for (col, ddl) in [
+        ("state_json", "ALTER TABLE telemetry_spool ADD COLUMN state_json TEXT;"),
+        ("endpoint_kind", "ALTER TABLE telemetry_spool ADD COLUMN endpoint_kind TEXT NOT NULL DEFAULT 'legacy';"),
+        ("quarantined", "ALTER TABLE telemetry_spool ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0;"),
+        ("quarantine_reason", "ALTER TABLE telemetry_spool ADD COLUMN quarantine_reason TEXT;"),
+        ("byte_len", "ALTER TABLE telemetry_spool ADD COLUMN byte_len INTEGER NOT NULL DEFAULT 0;"),
+        ("expected_event_count", "ALTER TABLE telemetry_spool ADD COLUMN expected_event_count INTEGER NOT NULL DEFAULT 0;"),
+        ("sequence_start", "ALTER TABLE telemetry_spool ADD COLUMN sequence_start INTEGER NOT NULL DEFAULT 0;"),
+        ("sequence_end", "ALTER TABLE telemetry_spool ADD COLUMN sequence_end INTEGER NOT NULL DEFAULT 0;"),
+        ("member_window_ids_json", "ALTER TABLE telemetry_spool ADD COLUMN member_window_ids_json TEXT;"),
+        ("wire_bytes", "ALTER TABLE telemetry_spool ADD COLUMN wire_bytes BLOB;"),
+    ] {
+        if !existing_cols.contains(col) {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_spool_active_priority
+         ON telemetry_spool(quarantined, priority DESC, id ASC);",
+    )?;
+
+    let existing_epoch: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agent_meta WHERE name = 'agent_epoch'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing_epoch.is_none() {
+        let epoch = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO agent_meta (name, value) VALUES ('agent_epoch', ?1)",
+            params![epoch],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO agent_meta (name, value) VALUES ('next_sequence', '1')",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO agent_meta (name, value) VALUES ('boot_generation', '0')",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(conn)
+}
+
 impl SqliteSpooler {
+    /// A panicking collector must not block the spool for the rest of the process.
+    /// An unfinished transaction is rolled back when it is dropped.
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What was lost or recovered since the last call, for the open window's gap reasons.
+    pub fn take_recovery_reasons(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.recovery_reasons.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn new<P: AsRef<Path>>(db_path: P, max_records: usize) -> SqlResult<Self> {
         let path_ref = db_path.as_ref();
         let is_memory = path_ref == Path::new(":memory:");
@@ -190,169 +476,21 @@ impl SqliteSpooler {
             None
         };
 
-        let mut conn = Connection::open(path_ref)?;
-
-        // Enterprise SQLite Performance & Durability Configuration
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-
-        // Serialize schema upgrades with other spool handles. Existing envelopes
-        // remain replayable when upgrading from a schema without ACK metadata.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS telemetry_spool (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 payload_id TEXT UNIQUE NOT NULL,
-                 envelope_json TEXT NOT NULL,
-                 headers_json TEXT NOT NULL,
-                 priority INTEGER DEFAULT 1,
-                 created_at TEXT NOT NULL,
-                 retry_count INTEGER DEFAULT 0,
-                 state_json TEXT,
-                 endpoint_kind TEXT NOT NULL DEFAULT 'legacy',
-                 quarantined INTEGER NOT NULL DEFAULT 0,
-                 quarantine_reason TEXT,
-                 byte_len INTEGER NOT NULL DEFAULT 0,
-                 expected_event_count INTEGER NOT NULL DEFAULT 0,
-                 sequence_start INTEGER NOT NULL DEFAULT 0,
-                 sequence_end INTEGER NOT NULL DEFAULT 0,
-                 member_window_ids_json TEXT,
-                 wire_bytes BLOB
-             );
-
-             CREATE TABLE IF NOT EXISTS agent_meta (
-                 name TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS source_cursors (
-                 source_id TEXT NOT NULL,
-                 partition_key TEXT NOT NULL,
-                 generation TEXT NOT NULL,
-                 cursor_value TEXT NOT NULL,
-                 last_event_time TEXT,
-                 updated_at TEXT NOT NULL,
-                 PRIMARY KEY (source_id, partition_key)
-             );
-
-             CREATE TABLE IF NOT EXISTS observations (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 source_id TEXT NOT NULL,
-                 partition_key TEXT NOT NULL,
-                 source_record_id TEXT NOT NULL,
-                 occurred_at TEXT NOT NULL,
-                 observed_at TEXT NOT NULL,
-                 window_id TEXT NOT NULL,
-                 coverage_status TEXT NOT NULL,
-                 sealed_nonce_b64 TEXT NOT NULL,
-                 sealed_payload_b64 TEXT NOT NULL,
-                 created_at TEXT NOT NULL,
-                 UNIQUE (source_id, partition_key, source_record_id)
-             );
-
-             CREATE TABLE IF NOT EXISTS window_state (
-                 window_id TEXT PRIMARY KEY,
-                 endpoint_id TEXT NOT NULL,
-                 window_start_ms INTEGER NOT NULL,
-                 window_end_ms INTEGER NOT NULL,
-                 boot_generation INTEGER NOT NULL,
-                 status TEXT NOT NULL DEFAULT 'open',
-                 partial INTEGER NOT NULL DEFAULT 0,
-                 journal_cutoff_obs_id INTEGER NOT NULL DEFAULT 0,
-                 batch_id TEXT,
-                 state_nonce_b64 TEXT NOT NULL,
-                 state_blob_b64 TEXT NOT NULL,
-                 sealed_summary_json TEXT,
-                 updated_at TEXT NOT NULL,
-                 sealed_at TEXT
-             );
-
-             CREATE TABLE IF NOT EXISTS ack_receipts (
-                 batch_id TEXT PRIMARY KEY,
-                 endpoint_id TEXT NOT NULL,
-                 accepted_events INTEGER NOT NULL,
-                 sequence_start INTEGER NOT NULL,
-                 sequence_end INTEGER NOT NULL,
-                 acked_at TEXT NOT NULL,
-                 expires_at TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS coverage_gaps (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 source_id TEXT NOT NULL,
-                 partition_key TEXT NOT NULL,
-                 gap_started_at TEXT,
-                 gap_ended_at TEXT NOT NULL,
-                 reason TEXT NOT NULL,
-                 window_id TEXT,
-                 reported INTEGER NOT NULL DEFAULT 0,
-                 created_at TEXT NOT NULL
-             );
-
-             CREATE INDEX IF NOT EXISTS idx_spool_created ON telemetry_spool(created_at);
-             CREATE INDEX IF NOT EXISTS idx_spool_priority ON telemetry_spool(priority DESC, id ASC);
-             CREATE INDEX IF NOT EXISTS idx_obs_window ON observations(window_id, id);
-             CREATE INDEX IF NOT EXISTS idx_window_status ON window_state(status, window_start_ms);
-             CREATE INDEX IF NOT EXISTS idx_receipts_expires ON ack_receipts(expires_at);
-             CREATE INDEX IF NOT EXISTS idx_gaps_unreported ON coverage_gaps(reported, id);",
-        )?;
-
-        let existing_cols = {
-            let mut stmt = tx.prepare("PRAGMA table_info(telemetry_spool)")?;
-            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut set = std::collections::HashSet::new();
-            for column in columns {
-                set.insert(column?);
+        let mut recovery_reasons = Vec::new();
+        let conn = match open_database(path_ref) {
+            Err(e) if !is_memory && is_corrupt(&e) => {
+                eprintln!("[Spool] Database is corrupt ({e}); moving it aside and starting a new one");
+                let damaged = move_aside(path_ref).map_err(|io| {
+                    eprintln!("[Spool] Could not move the corrupt database: {io}");
+                    e
+                })?;
+                let conn = open_database(path_ref)?;
+                salvage(&conn, &damaged);
+                recovery_reasons.push("spool_database_recovered");
+                conn
             }
-            set
+            other => other?,
         };
-        for (col, ddl) in [
-            ("state_json", "ALTER TABLE telemetry_spool ADD COLUMN state_json TEXT;"),
-            ("endpoint_kind", "ALTER TABLE telemetry_spool ADD COLUMN endpoint_kind TEXT NOT NULL DEFAULT 'legacy';"),
-            ("quarantined", "ALTER TABLE telemetry_spool ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0;"),
-            ("quarantine_reason", "ALTER TABLE telemetry_spool ADD COLUMN quarantine_reason TEXT;"),
-            ("byte_len", "ALTER TABLE telemetry_spool ADD COLUMN byte_len INTEGER NOT NULL DEFAULT 0;"),
-            ("expected_event_count", "ALTER TABLE telemetry_spool ADD COLUMN expected_event_count INTEGER NOT NULL DEFAULT 0;"),
-            ("sequence_start", "ALTER TABLE telemetry_spool ADD COLUMN sequence_start INTEGER NOT NULL DEFAULT 0;"),
-            ("sequence_end", "ALTER TABLE telemetry_spool ADD COLUMN sequence_end INTEGER NOT NULL DEFAULT 0;"),
-            ("member_window_ids_json", "ALTER TABLE telemetry_spool ADD COLUMN member_window_ids_json TEXT;"),
-            ("wire_bytes", "ALTER TABLE telemetry_spool ADD COLUMN wire_bytes BLOB;"),
-        ] {
-            if !existing_cols.contains(col) {
-                tx.execute_batch(ddl)?;
-            }
-        }
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_spool_active_priority
-             ON telemetry_spool(quarantined, priority DESC, id ASC);",
-        )?;
-
-        let existing_epoch: Option<String> = tx
-            .query_row(
-                "SELECT value FROM agent_meta WHERE name = 'agent_epoch'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing_epoch.is_none() {
-            let epoch = uuid::Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO agent_meta (name, value) VALUES ('agent_epoch', ?1)",
-                params![epoch],
-            )?;
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO agent_meta (name, value) VALUES ('next_sequence', '1')",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO agent_meta (name, value) VALUES ('boot_generation', '0')",
-            [],
-        )?;
-        tx.commit()?;
 
         let db_opt = if is_memory {
             None
@@ -368,6 +506,7 @@ impl SqliteSpooler {
             local_key,
             max_records,
             max_bytes: 1024 * 1024 * 1024,
+            recovery_reasons: Mutex::new(recovery_reasons),
         })
     }
 
@@ -401,7 +540,7 @@ impl SqliteSpooler {
 
     /// Detects OS boot transitions across restarts and advances `boot_generation`.
     pub fn init_boot_generation(&self, current_boot_time_secs: i64) -> SqlResult<u64> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prev_gen: u64 = tx
             .query_row(
@@ -442,7 +581,7 @@ impl SqliteSpooler {
     }
 
     pub fn ensure_epoch(&self) -> SqlResult<String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.query_row(
             "SELECT value FROM agent_meta WHERE name = 'agent_epoch'",
             [],
@@ -453,7 +592,7 @@ impl SqliteSpooler {
     /// Atomically reserves a monotonic [start_seq, start_seq + count - 1] range for this agent_epoch.
     pub fn reserve_sequence_range(&self, count: u64) -> SqlResult<(String, u64)> {
         let count = count.max(1);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let epoch: String = tx.query_row(
             "SELECT value FROM agent_meta WHERE name = 'agent_epoch'",
@@ -490,7 +629,7 @@ impl SqliteSpooler {
             None
         };
 
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut outcome = ObservationCommitOutcome::Duplicate;
@@ -568,7 +707,7 @@ impl SqliteSpooler {
     }
 
     pub fn load_cursor(&self, source_id: &str, partition_key: &str) -> SqlResult<Option<StoredCursor>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.query_row(
             "SELECT source_id, partition_key, generation, cursor_value, last_event_time, updated_at
              FROM source_cursors WHERE source_id = ?1 AND partition_key = ?2",
@@ -592,7 +731,7 @@ impl SqliteSpooler {
         after_obs_id: i64,
         window_id: Option<&str>,
     ) -> SqlResult<Vec<DecryptedObservation>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let rows_raw: Vec<(i64, String, String, String, String, String, String, String, String, String)> =
             if let Some(wid) = window_id {
                 let mut stmt = conn.prepare(
@@ -651,7 +790,7 @@ impl SqliteSpooler {
         window_id: Option<&str>,
     ) -> SqlResult<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.execute(
             "INSERT INTO coverage_gaps
              (source_id, partition_key, gap_started_at, gap_ended_at, reason, window_id, reported, created_at)
@@ -662,7 +801,7 @@ impl SqliteSpooler {
     }
 
     pub fn list_unreported_gaps(&self) -> SqlResult<Vec<CoverageGapRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT id, source_id, partition_key, gap_started_at, gap_ended_at, reason, window_id
              FROM coverage_gaps WHERE reported = 0 ORDER BY id ASC",
@@ -688,7 +827,7 @@ impl SqliteSpooler {
         })?;
         let (nonce_b64, blob_b64) = self.encrypt_local(&state_bytes)?;
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO window_state
@@ -743,7 +882,7 @@ impl SqliteSpooler {
         };
 
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO window_state
@@ -802,31 +941,45 @@ impl SqliteSpooler {
         Ok(())
     }
 
+    /// An open window that cannot be decrypted (lost key) is set aside, so it never blocks startup.
     pub fn load_latest_open_window(&self) -> SqlResult<Option<WindowReducerState>> {
-        let row: Option<(String, String)> = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT state_nonce_b64, state_blob_b64
-                 FROM window_state WHERE status = 'open'
-                 ORDER BY window_start_ms DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-        };
-        if let Some((nonce, blob)) = row {
-            let plain = self.decrypt_local(&nonce, &blob)?;
-            let state: WindowReducerState = serde_json::from_slice(&plain).map_err(|e| {
-                rusqlite::Error::InvalidParameterName(format!("window state decode error: {e}"))
-            })?;
-            Ok(Some(state))
-        } else {
-            Ok(None)
+        loop {
+            let row: Option<(String, String, String)> = self
+                .db()
+                .query_row(
+                    "SELECT window_id, state_nonce_b64, state_blob_b64
+                     FROM window_state WHERE status = 'open'
+                     ORDER BY window_start_ms DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((window_id, nonce, blob)) = row else {
+                return Ok(None);
+            };
+            let decoded: Result<WindowReducerState, String> = self
+                .decrypt_local(&nonce, &blob)
+                .map_err(|e| e.to_string())
+                .and_then(|plain| serde_json::from_slice(&plain).map_err(|e| e.to_string()));
+            match decoded {
+                Ok(state) => return Ok(Some(state)),
+                Err(e) => {
+                    eprintln!("[Spool] Open window {window_id} is unreadable and was set aside: {e}");
+                    self.db().execute(
+                        "UPDATE window_state SET status = 'unreadable', updated_at = ?2 WHERE window_id = ?1",
+                        params![window_id, rfc3339_days_ago(0)],
+                    )?;
+                    self.recovery_reasons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push("open_window_unreadable");
+                }
+            }
         }
     }
 
     pub fn list_windows_by_status(&self, status: &str, limit: usize) -> SqlResult<Vec<(String, serde_json::Value)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT window_id, COALESCE(sealed_summary_json, '{}')
              FROM window_state WHERE status = ?1
@@ -908,7 +1061,7 @@ impl SqliteSpooler {
         F: FnOnce(&str, u64) -> Result<(Vec<u8>, bool, String), String>,
     {
         let count_u64 = (event_count as u64).max(1);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let (active_count, used_bytes): (usize, i64) = tx.query_row(
@@ -1037,7 +1190,7 @@ impl SqliteSpooler {
         let expires = (now_dt + ChronoDuration::hours(retention_hours as i64))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let meta: Option<(i64, i64, Option<String>)> = tx
             .query_row(
@@ -1072,7 +1225,7 @@ impl SqliteSpooler {
             if let Ok(wids) = serde_json::from_str::<Vec<String>>(&raw) {
                 for wid in wids {
                     tx.execute(
-                        "UPDATE window_state SET status = 'acked', updated_at = ?1
+                        "UPDATE window_state SET status = 'acked', sealed_summary_json = NULL, updated_at = ?1
                          WHERE window_id = ?2",
                         params![now, wid],
                     )?;
@@ -1080,7 +1233,7 @@ impl SqliteSpooler {
             }
         }
         tx.execute(
-            "UPDATE window_state SET status = 'acked', updated_at = ?1 WHERE batch_id = ?2",
+            "UPDATE window_state SET status = 'acked', sealed_summary_json = NULL, updated_at = ?1 WHERE batch_id = ?2",
             params![now, batch_id],
         )?;
         tx.execute("DELETE FROM telemetry_spool WHERE id = ?1", params![row_id])?;
@@ -1089,7 +1242,7 @@ impl SqliteSpooler {
     }
 
     pub fn has_ack_receipt(&self, batch_id: &str) -> SqlResult<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let found: Option<String> = conn
             .query_row(
                 "SELECT batch_id FROM ack_receipts WHERE batch_id = ?1",
@@ -1102,8 +1255,56 @@ impl SqliteSpooler {
 
     pub fn purge_expired_receipts(&self) -> SqlResult<usize> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.execute("DELETE FROM ack_receipts WHERE expires_at < ?1", params![now])
+    }
+
+    /// Cleanup after each slot. Never deletes telemetry that is still waiting to be sent.
+    pub fn maintain(&self) {
+        let result = self.purge_expired_receipts().and_then(|_| self.purge_finished_rows());
+        if let Err(e) = result {
+            eprintln!("[Spool] Cleanup failed: {e}");
+        }
+    }
+
+    fn purge_finished_rows(&self) -> SqlResult<()> {
+        let done_before = rfc3339_days_ago(DONE_RETENTION_DAYS);
+        let quarantine_before = rfc3339_days_ago(QUARANTINE_RETENTION_DAYS);
+        let mut conn = self.db();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Ids grow with time, so looking only at the lowest ones avoids a full scan.
+        for table in ["observations", "coverage_gaps"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE created_at < ?1
+                     AND id IN (SELECT id FROM {table} ORDER BY id LIMIT ?2)"
+                ),
+                params![done_before, CLEANUP_ROWS_PER_PASS],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM window_state WHERE window_id IN (
+                 SELECT window_id FROM window_state
+                 WHERE status IN ('acked', 'unreadable') AND updated_at < ?1 LIMIT ?2)",
+            params![done_before, CLEANUP_ROWS_PER_PASS],
+        )?;
+        let rejected = tx.execute(
+            "DELETE FROM telemetry_spool WHERE quarantined = 1 AND (created_at < ?1 OR id IN (
+                 SELECT id FROM (
+                     SELECT id, SUM(byte_len) OVER (ORDER BY id DESC) AS newest_bytes
+                     FROM telemetry_spool WHERE quarantined = 1)
+                 WHERE newest_bytes > ?2))",
+            params![quarantine_before, (self.max_bytes / 10) as i64],
+        )?;
+        if rejected > 0 {
+            println!("[Spool] Removed {rejected} old batch(es) the server had rejected");
+        }
+        tx.execute(
+            "DELETE FROM window_state WHERE status = 'frozen' AND updated_at < ?1
+             AND batch_id NOT IN (SELECT payload_id FROM telemetry_spool)",
+            params![quarantine_before],
+        )?;
+        tx.commit()
     }
 
     /// Enqueues an encrypted envelope to the SQLite WAL spool with a priority level (1=normal, 2=high).
@@ -1184,7 +1385,7 @@ impl SqliteSpooler {
         state_json: Option<&str>,
         endpoint_kind: &str,
     ) -> SqlResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing: Option<(String, Option<Vec<u8>>, String, Option<String>)> = tx
@@ -1259,7 +1460,7 @@ impl SqliteSpooler {
 
     /// Fetches up to `limit` non-quarantined pending records ordered by priority DESC, id ASC.
     pub fn peek_batch(&self, limit: usize) -> SqlResult<Vec<SpooledRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT id, payload_id, envelope_json, headers_json, retry_count, state_json,
                     endpoint_kind, expected_event_count, sequence_start, sequence_end,
@@ -1297,14 +1498,14 @@ impl SqliteSpooler {
 
     /// Deletes a successfully acknowledged payload from the spool.
     pub fn acknowledge(&self, id: i64) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.execute("DELETE FROM telemetry_spool WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     /// Deletes a successfully acknowledged payload by its stable wire identity.
     pub fn acknowledge_payload(&self, payload_id: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.execute(
             "DELETE FROM telemetry_spool WHERE payload_id = ?1",
             params![payload_id],
@@ -1315,7 +1516,7 @@ impl SqliteSpooler {
     /// Quarantines a permanently rejected record (e.g., 409 conflict / 422 schema failure)
     /// so it never wedges head-of-line spool delivery while preserving audit evidence.
     pub fn quarantine(&self, id: i64, reason: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let trimmed: String = reason.chars().take(500).collect();
         conn.execute(
             "UPDATE telemetry_spool SET quarantined = 1, quarantine_reason = ?2 WHERE id = ?1",
@@ -1326,7 +1527,7 @@ impl SqliteSpooler {
 
     /// Increments retry count on transmission failure.
     pub fn increment_retry(&self, id: i64) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.execute(
             "UPDATE telemetry_spool SET retry_count = retry_count + 1 WHERE id = ?1",
             params![id],
@@ -1336,7 +1537,7 @@ impl SqliteSpooler {
 
     /// Returns the current number of active (non-quarantined) items in the spool.
     pub fn queue_depth(&self) -> usize {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.query_row(
             "SELECT COUNT(*) FROM telemetry_spool WHERE quarantined = 0",
             [],
@@ -1347,7 +1548,7 @@ impl SqliteSpooler {
 
     /// Returns total serialized bytes retained for active records in the spool.
     pub fn bytes_used(&self) -> usize {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let used: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(byte_len), 0) FROM telemetry_spool WHERE quarantined = 0",
@@ -1435,7 +1636,7 @@ impl SqliteSpooler {
     }
 
     pub fn health_metrics(&self) -> SpoolHealthMetrics {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let (_, critical_reserve_bytes) = self.critical_reserve_limits();
         Self::compute_health_metrics(&conn, self.db_path.as_deref(), critical_reserve_bytes)
     }
@@ -1483,7 +1684,7 @@ impl SqliteSpooler {
     }
 
     pub fn list_pending_sealed_windows(&self, limit: usize) -> SqlResult<Vec<(String, String, bool, serde_json::Value)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT window_id, COALESCE(sealed_at, updated_at), partial, COALESCE(sealed_summary_json, '{}')
              FROM window_state
@@ -1503,7 +1704,7 @@ impl SqliteSpooler {
     }
 
     pub fn count_windows_by_status(&self, status: &str) -> usize {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         conn.query_row(
             "SELECT COUNT(*) FROM window_state WHERE status = ?1",
             params![status],
@@ -1513,7 +1714,7 @@ impl SqliteSpooler {
     }
 
     pub fn has_pending_priority_at_or_above(&self, min_priority: i32) -> bool {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.db();
         let cnt: usize = conn
             .query_row(
                 "SELECT COUNT(*) FROM telemetry_spool WHERE quarantined = 0 AND priority >= ?1",
@@ -1828,6 +2029,124 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("lock"));
         let _ = std::fs::remove_file(path.with_extension("key"));
+    }
+
+    fn temp_db(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("insiedr-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("spool.db"), dir)
+    }
+
+    fn open_state() -> WindowReducerState {
+        WindowReducerState::new("ep", WindowBounds::for_timestamp_ms(1_700_000_000_000, 0), 1, "v1", 0)
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_moved_aside() {
+        let (path, dir) = temp_db("garbage");
+        std::fs::write(&path, vec![0x41u8; 8192]).unwrap();
+        let spooler = SqliteSpooler::new(&path, 10).unwrap();
+        assert_eq!(spooler.take_recovery_reasons(), ["spool_database_recovered"]);
+        assert!(spooler.take_recovery_reasons().is_empty());
+        spooler.enqueue("after", "event", "{}", 1).unwrap();
+        assert_eq!(std::fs::read(path_with_suffix(&path, ".corrupt")).unwrap(), vec![0x41u8; 8192]);
+        drop(spooler);
+        // A healthy database is left alone.
+        let reopened = SqliteSpooler::new(&path, 10).unwrap();
+        assert!(reopened.take_recovery_reasons().is_empty());
+        assert_eq!(reopened.queue_depth(), 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_table_does_not_lose_unsent_batches_or_the_task_ledger() {
+        let (path, dir) = temp_db("salvage");
+        let (root, page_size) = {
+            let spooler = SqliteSpooler::new(&path, 10).unwrap();
+            spooler.enqueue("unsent", "event", "{}", 1).unwrap();
+            let state = open_state();
+            let sealed = state.into_sealed_record(state.bounds.end_unix_ms);
+            spooler.seal_window_atomic(&sealed, &state, None).unwrap();
+            let conn = spooler.db();
+            conn.execute_batch(crate::control::TASK_LEDGER_SCHEMA).unwrap();
+            conn.execute("INSERT INTO task_ledger VALUES ('t1', 'c', 'completed', 0, '', 'x', 'y')", []).unwrap();
+            // Frozen, but its batch is missing.
+            conn.execute("UPDATE window_state SET status = 'frozen', batch_id = 'gone'", []).unwrap();
+            let root: i64 = conn
+                .query_row("SELECT rootpage FROM sqlite_master WHERE name = 'coverage_gaps'", [], |r| r.get(0))
+                .unwrap();
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            (root as usize, page_size as usize)
+        };
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[(root - 1) * page_size..root * page_size].fill(0xFF);
+        std::fs::write(&path, bytes).unwrap();
+
+        let spooler = SqliteSpooler::new(&path, 10).unwrap();
+        assert_eq!(spooler.take_recovery_reasons(), ["spool_database_recovered"]);
+        assert_eq!(spooler.peek_batch(10).unwrap()[0].payload_id, "unsent");
+        assert_eq!(spooler.count_windows_by_status("sealed"), 1);
+        let tasks: i64 = spooler.db().query_row("SELECT COUNT(*) FROM task_ledger", [], |r| r.get(0)).unwrap();
+        assert_eq!(tasks, 1);
+        drop(spooler);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_local_key_does_not_block_startup() {
+        let spooler = SqliteSpooler::new(":memory:", 10).unwrap();
+        spooler.save_open_window_checkpoint(&open_state()).unwrap();
+        let spooler = spooler.with_local_key([7; 32]);
+        assert!(spooler.load_latest_open_window().unwrap().is_none());
+        assert_eq!(spooler.take_recovery_reasons(), ["open_window_unreadable"]);
+        assert_eq!(spooler.count_windows_by_status("unreadable"), 1);
+    }
+
+    #[test]
+    fn cleanup_removes_finished_rows_and_keeps_unsent_ones() {
+        let spooler = SqliteSpooler::new(":memory:", 100).unwrap();
+        for id in ["unsent", "rejected-old", "rejected-new"] {
+            spooler.enqueue(id, "event", "{}", 1).unwrap();
+        }
+        spooler.record_coverage_gap("s", "p", None, "x", "old", None).unwrap();
+        {
+            let conn = spooler.db();
+            conn.execute("UPDATE telemetry_spool SET quarantined = 1 WHERE payload_id != 'unsent'", []).unwrap();
+            conn.execute(
+                "UPDATE telemetry_spool SET created_at = ?1 WHERE payload_id != 'rejected-new'",
+                params![rfc3339_days_ago(60)],
+            )
+            .unwrap();
+            conn.execute("UPDATE coverage_gaps SET created_at = ?1", params![rfc3339_days_ago(8)]).unwrap();
+            for status in ["open", "sealed", "frozen", "acked", "unreadable"] {
+                let batch = (status == "frozen").then_some("unsent");
+                conn.execute(
+                    "INSERT INTO window_state (window_id, endpoint_id, window_start_ms, window_end_ms,
+                     boot_generation, status, batch_id, state_nonce_b64, state_blob_b64, updated_at)
+                     VALUES (?1, 'ep', 0, 1, 1, ?1, ?2, '', '', ?3)",
+                    params![status, batch, rfc3339_days_ago(60)],
+                )
+                .unwrap();
+            }
+        }
+        spooler.record_coverage_gap("s", "p", None, "x", "recent", None).unwrap();
+        spooler.maintain();
+
+        assert_eq!(spooler.peek_batch(10).unwrap()[0].payload_id, "unsent");
+        assert_eq!(spooler.health_metrics().quarantined_count, 1);
+        let gaps = spooler.list_unreported_gaps().unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].reason, "recent");
+        for (status, kept) in [("open", 1), ("sealed", 1), ("frozen", 1), ("acked", 0), ("unreadable", 0)] {
+            assert_eq!(spooler.count_windows_by_status(status), kept, "{status}");
+        }
+
+        // Rejected batches may use at most a tenth of the spool budget.
+        let spooler = spooler.with_byte_budget(10);
+        spooler.maintain();
+        assert_eq!(spooler.health_metrics().quarantined_count, 0);
+        assert_eq!(spooler.queue_depth(), 1);
     }
 
     #[test]

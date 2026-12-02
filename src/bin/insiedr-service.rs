@@ -329,7 +329,7 @@ fn init_spooler_and_window(
     let open_window = {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let prev_open = spooler.load_latest_open_window()?;
-        let (expired_sealed, active_win) = insiedr_core::core::window::reconcile_on_startup(
+        let (expired_sealed, mut active_win) = insiedr_core::core::window::reconcile_on_startup(
             prev_open.clone(),
             &config.agent_id,
             boot_generation,
@@ -337,6 +337,9 @@ fn init_spooler_and_window(
             phase_offset_secs,
             "v1.0",
         );
+        for reason in spooler.take_recovery_reasons() {
+            active_win.add_gap_reason(reason);
+        }
         if let (Some(sealed), Some(mut snapshot)) = (expired_sealed, prev_open) {
             snapshot.partial = sealed.partial;
             snapshot.gap_reasons = sealed.gap_reasons.clone();

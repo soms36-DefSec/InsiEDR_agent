@@ -65,15 +65,8 @@ pub fn set_task_ledger_db(path: &str) {
     }
 }
 
-fn get_db_conn() -> Option<Connection> {
-    let path = {
-        let lock = SQLITE_DB_PATH.lock().ok()?;
-        lock.clone().unwrap_or_else(|| "spool.db".to_string())
-    };
-
-    let conn = Connection::open(&path).ok()?;
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_ledger (
+pub(crate) const TASK_LEDGER_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS task_ledger (
             task_id TEXT PRIMARY KEY,
             command TEXT NOT NULL,
             status TEXT NOT NULL,
@@ -82,8 +75,16 @@ fn get_db_conn() -> Option<Connection> {
             executed_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_task_ledger_expires ON task_ledger(expires_at);",
-    );
+        CREATE INDEX IF NOT EXISTS idx_task_ledger_expires ON task_ledger(expires_at);";
+
+fn get_db_conn() -> Option<Connection> {
+    let path = {
+        let lock = SQLITE_DB_PATH.lock().ok()?;
+        lock.clone().unwrap_or_else(|| "spool.db".to_string())
+    };
+
+    let conn = Connection::open(&path).ok()?;
+    let _ = conn.execute_batch(TASK_LEDGER_SCHEMA);
     Some(conn)
 }
 

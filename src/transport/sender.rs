@@ -936,12 +936,21 @@ async fn send_heartbeat_exchange(
         directive.config_update = hb_resp.config_update;
     }
     apply_control_directive(config, spooler, runtime, directive);
-    let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
-    for res in ready {
-        if transport.send_task_result(&res).await.is_err() {
-            runtime.pending_task_results.push(res);
-            break;
+    flush_task_results(transport, runtime).await;
+}
+
+/// Sends finished task results in order. Unsent ones stay queued for the next attempt.
+async fn flush_task_results(transport: &InsiTransportClient, runtime: &mut SenderRuntimeState) {
+    while let Some(res) = runtime.pending_task_results.first() {
+        match transport.send_task_result(res).await {
+            Ok(()) => {}
+            // Retrying cannot help, and it would block the results behind it.
+            Err(TransportError::ServerRejected(code @ (400 | 409 | 413 | 415 | 422), _)) => {
+                eprintln!("[Sender] Server rejected the result of task {} (HTTP {code})", res.task_id);
+            }
+            Err(_) => return,
         }
+        runtime.pending_task_results.remove(0);
     }
 }
 
@@ -994,7 +1003,7 @@ pub async fn execute_scheduled_slot<F>(
                 if let Ok(mut reg) = ProcessRegistry::global().lock() {
                     reg.prune_expired(Utc::now().timestamp_millis());
                 }
-                let _ = spooler.purge_expired_receipts();
+                spooler.maintain();
                 return;
             }
         }
@@ -1145,7 +1154,7 @@ pub async fn execute_scheduled_slot<F>(
         if let Ok(mut reg) = ProcessRegistry::global().lock() {
             reg.prune_expired(Utc::now().timestamp_millis());
         }
-        let _ = spooler.purge_expired_receipts();
+        spooler.maintain();
         return;
     }
 
@@ -1212,20 +1221,14 @@ pub async fn execute_scheduled_slot<F>(
     }
 
     // Flush any pending task results from prior slot before/after heartbeat in Default profile
-    let pending_to_flush: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
-    for res in pending_to_flush {
-        if transport.send_task_result(&res).await.is_err() {
-            runtime.pending_task_results.push(res);
-            break;
-        }
-    }
+    flush_task_results(transport, runtime).await;
 
     send_heartbeat_exchange(config, spooler, transport, runtime, status_provider, host_metrics).await;
 
     if let Ok(mut reg) = ProcessRegistry::global().lock() {
         reg.prune_expired(Utc::now().timestamp_millis());
     }
-    let _ = spooler.purge_expired_receipts();
+    spooler.maintain();
 }
 
 /// Runs the single outbound sender task owning ALL routine, critical, health, retry, and control traffic.
@@ -1410,6 +1413,32 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         h1.abort();
         h2.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_task_results_stay_queued_in_order_and_rejected_ones_do_not_block() {
+        let mut runtime = SenderRuntimeState::new();
+        // (server status, results left, requests made)
+        for (status, left, requests) in [(503, 3, 1), (200, 0, 3), (422, 0, 3)] {
+            runtime.pending_task_results = ["a", "b", "c"]
+                .map(|id| TaskResultPayload {
+                    agent_id: "ep".into(),
+                    task_id: id.into(),
+                    status: "success".into(),
+                    exit_code: 0,
+                    message: String::new(),
+                    timestamp: "2026-11-26T10:00:00Z".into(),
+                })
+                .to_vec();
+            let (addr, hits, handle) = spawn_stub_batch_server(status, |_| "{}".to_string()).await;
+            flush_task_results(&InsiTransportClient::new(&format!("http://{addr}")), &mut runtime).await;
+            assert_eq!(runtime.pending_task_results.len(), left, "{status}");
+            assert_eq!(hits.load(Ordering::SeqCst), requests, "{status}");
+            if left > 0 {
+                assert_eq!(runtime.pending_task_results[0].task_id, "a");
+            }
+            handle.abort();
+        }
     }
 
     #[test]
