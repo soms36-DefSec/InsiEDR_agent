@@ -31,6 +31,7 @@ use insiedr_core::core::config::AgentConfig;
 use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::state_cache::TelemetryStateCache;
+use insiedr_core::core::supervisor::{Late, Outcome, TaskSupervisor};
 use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
@@ -41,7 +42,7 @@ use insiedr_core::transport::sender::{
 use std::env;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
@@ -60,6 +61,21 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVICE_NAME: &str = "InsiEDR";
+
+/// Longest wait for one collector. It keeps running after this and its result is used next cycle.
+const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(60);
+/// Once a cycle has used this much time, each remaining collector gets only `MIN_COLLECTOR_WAIT`.
+const CYCLE_BUDGET: Duration = Duration::from_secs(120);
+const MIN_COLLECTOR_WAIT: Duration = Duration::from_secs(1);
+/// Consecutive failed cycles or window seals before exiting so SCM recovery restarts the service.
+const MAX_CONSECUTIVE_FAILURES: u32 = 12;
+const SEAL_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Shutdown waits. Their sum must stay below `STOP_WAIT_HINT_MS`.
+const STOP_COLLECTION_WAIT: Duration = Duration::from_secs(8);
+const STOP_SENDER_WAIT: Duration = Duration::from_secs(5);
+const STOP_RUNTIME_WAIT: Duration = Duration::from_secs(2);
+const START_WAIT_HINT_MS: u32 = 60_000;
+const STOP_WAIT_HINT_MS: u32 = 30_000;
 
 static SCM_MANAGED: AtomicBool = AtomicBool::new(false);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
@@ -208,7 +224,7 @@ unsafe extern "system" fn service_control_handler(
 ) -> u32 {
     match control {
         c if c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_SHUTDOWN => {
-            update_scm_status(SERVICE_STOP_PENDING, 0, 10_000, false);
+            update_scm_status(SERVICE_STOP_PENDING, 0, STOP_WAIT_HINT_MS, false);
             if let Some(tx) = SHUTDOWN_TX.get() {
                 let _ = tx.send(true);
             }
@@ -233,27 +249,45 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     let _ = SCM_STATUS_HANDLE.set(handle.0 as isize);
     SCM_MANAGED.store(true, AtomicOrdering::SeqCst);
-    update_scm_status(SERVICE_START_PENDING, 0, 15_000, false);
+    update_scm_status(SERVICE_START_PENDING, 0, START_WAIT_HINT_MS, false);
+
+    let log_path = insiedr_core::core::service_log::default_log_path();
+    // On failure the sensor still runs; its output is discarded as before.
+    let _ = insiedr_core::core::service_log::redirect_output(&log_path, || {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    });
 
     let (tx, rx) = watch::channel(false);
     let _ = SHUTDOWN_TX.set(tx);
+    let stop_requested = rx.clone();
 
-    let exit_code = match tokio::runtime::Builder::new_multi_thread()
+    let mut exit_code = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => match rt.block_on(run_sensor_runtime(true, false, rx)) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("[SCM] Service runtime failed: {e}");
-                1
+        Ok(rt) => {
+            let result = rt.block_on(run_sensor_runtime(true, false, rx)).map_err(|e| e.to_string());
+            // Dropping the runtime would wait forever for a hung blocking task.
+            rt.shutdown_timeout(STOP_RUNTIME_WAIT);
+            match result {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("[SCM] Service runtime failed: {e}");
+                    1
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln!("[SCM] Failed creating Tokio runtime: {e}");
             1
         }
     };
+    // A non-zero code triggers SCM recovery, which must not undo an administrator's stop.
+    if *stop_requested.borrow() {
+        exit_code = 0;
+    }
+    // Let the log thread write the final lines before the process exits.
+    std::thread::sleep(Duration::from_millis(100));
 
     update_scm_status(SERVICE_STOPPED, exit_code, 0, false);
 }
@@ -356,7 +390,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tokio::signal::ctrl_c().await;
             let _ = tx.send(true);
         });
-        return rt.block_on(run_sensor_runtime(false, once_mode, rx));
+        let result = rt.block_on(run_sensor_runtime(false, once_mode, rx));
+        rt.shutdown_timeout(STOP_RUNTIME_WAIT);
+        return result;
     }
 
     let mut svc_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(Some(0)).collect();
@@ -437,15 +473,74 @@ impl ServiceWindow {
     }
 }
 
-fn collect_cycle(
-    collectors: &[Box<dyn Collector>],
+/// A panic elsewhere must not make every later window access panic too.
+fn lock_window(window: &Mutex<ServiceWindow>) -> MutexGuard<'_, ServiceWindow> {
+    window.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ingest_collector_outcome(
     window: &Mutex<ServiceWindow>,
-    spooler: &SqliteSpooler,
-    autonomous_engine: &insiedr_core::engine::evaluator::AutonomousEngine,
-    inv_mem_due: bool,
-) -> rusqlite::Result<()> {
+    id: CollectorId,
+    outcome: Result<CollectorResult, String>,
+) {
+    let result = outcome.unwrap_or_else(|message| {
+        eprintln!("[Collector] {} failed: {message}", id.as_str());
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        CollectorResult::failed(id.as_str(), now, "CollectorPanic", message, QualityFlags::default())
+    });
+    lock_window(window).active_mut().ingest_collector_result(id, &result);
+}
+
+/// Everything one collection cycle needs, shared with its blocking task.
+struct CycleContext {
+    collectors: Vec<Arc<dyn Collector>>,
+    supervisor: TaskSupervisor<CollectorResult>,
+    window: Arc<Mutex<ServiceWindow>>,
+    spooler: Arc<SqliteSpooler>,
+    engine: Arc<insiedr_core::engine::evaluator::AutonomousEngine>,
+    stop: watch::Receiver<bool>,
+}
+
+/// Logs a finished cycle and returns the number of consecutive failures so far.
+fn settle_cycle(
+    done: Result<(), tokio::task::JoinError>,
+    failures: u32,
+    window: &Mutex<ServiceWindow>,
+) -> u32 {
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[Collector] Collection cycle failed: {e}");
+            lock_window(window).open.add_gap_reason("collection_cycle_failed");
+            failures + 1
+        }
+    }
+}
+
+/// Waits for running cycles. Returns false if a stop was requested first.
+async fn wait_for_cycles(
+    cycles: &mut tokio::task::JoinSet<()>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    failures: &mut u32,
+    window: &Mutex<ServiceWindow>,
+) -> bool {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => return false,
+            done = cycles.join_next() => match done {
+                Some(done) => *failures = settle_cycle(done, *failures, window),
+                None => return true,
+            }
+        }
+    }
+}
+
+fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
+    let window = &*ctx.window;
+    let deadline = Instant::now() + CYCLE_BUDGET;
     let usb_monitor = UsbDeviceMonitor::global();
-    let window_id = window.lock().unwrap().active_mut().window_id.clone();
+    let window_id = lock_window(window).active_mut().window_id.clone();
     // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
     for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
         let ts_ms = fio.timestamp.timestamp_millis();
@@ -487,7 +582,7 @@ fn collect_cycle(
     let (transitions, mut usb_events) = usb_monitor.drain_transitions();
     if !transitions.is_empty() {
         let id = {
-            let mut guard = window.lock().unwrap();
+            let mut guard = lock_window(window);
             let active = guard.active_mut();
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             for transition in transitions {
@@ -498,10 +593,23 @@ fn collect_cycle(
         RemovableVolumeWatcherManager::global().sync_watchers(&usb_monitor.mounted_usb_volumes(), &id);
     }
 
-    for c in collectors {
+    for c in &ctx.collectors {
+        if *ctx.stop.borrow() {
+            break;
+        }
         let id = c.id();
+        match ctx.supervisor.poll_late(id.as_str()) {
+            Late::Idle => {}
+            Late::StillRunning => {
+                lock_window(window)
+                    .active_mut()
+                    .add_gap_reason(format!("{}_collector_hung", id.as_str()));
+                continue;
+            }
+            Late::Finished(outcome) => ingest_collector_outcome(window, id, outcome),
+        }
         let (window_id, due) = {
-            let mut guard = window.lock().unwrap();
+            let mut guard = lock_window(window);
             let active = guard.active_mut();
             let due = match id.tier() {
                 CollectionTier::Routine => true,
@@ -518,16 +626,35 @@ fn collect_cycle(
         if !due && !live_usb {
             continue;
         }
-        let result = if id == CollectorId::Devices {
-            UsbDeviceCollector::new().collect_observations(std::mem::take(&mut usb_events), due)
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(MIN_COLLECTOR_WAIT, COLLECTOR_TIMEOUT);
+        let outcome = if id == CollectorId::Devices {
+            let events = std::mem::take(&mut usb_events);
+            ctx.supervisor.run(id.as_str(), timeout, move || {
+                UsbDeviceCollector::new().collect_observations(events, due)
+            })
         } else {
-            c.collect_with_spool(Some(spooler), &window_id)
+            let collector = c.clone();
+            let spooler = ctx.spooler.clone();
+            ctx.supervisor.run(id.as_str(), timeout, move || {
+                collector.collect_with_spool(Some(&*spooler), &window_id)
+            })
         };
-        window.lock().unwrap().active_mut().ingest_collector_result(id, &result);
+        match outcome {
+            Outcome::Done(result) => ingest_collector_outcome(window, id, Ok(result)),
+            Outcome::Failed(message) => ingest_collector_outcome(window, id, Err(message)),
+            Outcome::TimedOut => {
+                eprintln!("[Collector] {} still running after {}s", id.as_str(), timeout.as_secs());
+                lock_window(window)
+                    .active_mut()
+                    .add_gap_reason(format!("{}_collector_timeout", id.as_str()));
+            }
+        }
     }
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ioa_alerts = autonomous_engine.drain_alerts();
+    let ioa_alerts = ctx.engine.drain_alerts();
     if !ioa_alerts.is_empty() {
         let alerts_count = ioa_alerts.len();
         let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
@@ -547,13 +674,10 @@ fn collect_cycle(
             },
         );
         alert_res.status = "critical".to_string();
-        window
-            .lock()
-            .unwrap()
+        lock_window(window)
             .active_mut()
             .ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
     }
-    Ok(())
 }
 
 async fn run_sensor_runtime(
@@ -706,7 +830,8 @@ async fn run_sensor_runtime(
                                                 let _ = server.write_message(status_resp.to_string().as_bytes());
                                             }
                                             Some("insiedr-amsi-provider") => {
-                                                println!("[AMSI-IPC] AMSI telemetry received: {}", msg_str.trim());
+                                                // Content is not logged: it can include script text and output is kept on disk.
+                                                println!("[AMSI-IPC] AMSI telemetry received ({} bytes)", msg_str.len());
                                             }
                                             Some("insiedr-broker-clipboard") => {
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "clipboard") {
@@ -879,30 +1004,30 @@ async fn run_sensor_runtime(
     }
 
     // 6. Initialize all telemetry collectors + sensor health reporter
-    let collectors: Vec<Box<dyn Collector>> = vec![
-        Box::new(LogonCollector::new()),
-        Box::new(NetworkCollector::new()),
-        Box::new(UsbDeviceCollector::new()),
-        Box::new(BrowserHistoryCollector::new()),
-        Box::new(KeystrokeBiometricsCollector::with_enabled(config.keystroke_biometrics_enabled)),
-        Box::new(ActivityCollector::new()),
-        Box::new(ClipboardCollector::new()),
-        Box::new(NamedPipeCollector::new()),
-        Box::new(DriverMonitorCollector::new()),
-        Box::new(PersistenceCollector::new()),
-        Box::new(DecoyCollector::new()),
-        Box::new(UsnCollector::new()),
-        Box::new(ProcessWatcherCollector::new()),
-        Box::new(FileIntegrityCollector::new()),
-        Box::new(ShortTermEdrCollector::new()),
-        Box::new(EmailCollector::new()),
-        Box::new(DnsCollector::new()),
-        Box::new(LsassCollector::new()),
-        Box::new(WmiActivityCollector::new()),
-        Box::new(MemoryScannerCollector::new()),
-        Box::new(DataMovementCollector::new()),
-        Box::new(PrintMonitorCollector::new()),
-        Box::new(SensorHealthCollector::new()),
+    let collectors: Vec<Arc<dyn Collector>> = vec![
+        Arc::new(LogonCollector::new()),
+        Arc::new(NetworkCollector::new()),
+        Arc::new(UsbDeviceCollector::new()),
+        Arc::new(BrowserHistoryCollector::new()),
+        Arc::new(KeystrokeBiometricsCollector::with_enabled(config.keystroke_biometrics_enabled)),
+        Arc::new(ActivityCollector::new()),
+        Arc::new(ClipboardCollector::new()),
+        Arc::new(NamedPipeCollector::new()),
+        Arc::new(DriverMonitorCollector::new()),
+        Arc::new(PersistenceCollector::new()),
+        Arc::new(DecoyCollector::new()),
+        Arc::new(UsnCollector::new()),
+        Arc::new(ProcessWatcherCollector::new()),
+        Arc::new(FileIntegrityCollector::new()),
+        Arc::new(ShortTermEdrCollector::new()),
+        Arc::new(EmailCollector::new()),
+        Arc::new(DnsCollector::new()),
+        Arc::new(LsassCollector::new()),
+        Arc::new(WmiActivityCollector::new()),
+        Arc::new(MemoryScannerCollector::new()),
+        Arc::new(DataMovementCollector::new()),
+        Arc::new(PrintMonitorCollector::new()),
+        Arc::new(SensorHealthCollector::new()),
     ];
 
     let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(config.snapshot_interval_secs)));
@@ -932,7 +1057,14 @@ async fn run_sensor_runtime(
         update_scm_status(SERVICE_RUNNING, 0, 0, true);
     }
 
-    let collectors = Arc::new(collectors);
+    let cycle_ctx = Arc::new(CycleContext {
+        collectors,
+        supervisor: TaskSupervisor::default(),
+        window: window.clone(),
+        spooler: spooler.clone(),
+        engine: autonomous_engine.clone(),
+        stop: shutdown_rx.clone(),
+    });
     let mut cycles = tokio::task::JoinSet::new();
     let sample_secs = config.collection_interval_secs.max(1);
     let mut sample = tokio::time::interval(Duration::from_secs(sample_secs));
@@ -942,12 +1074,26 @@ async fn run_sensor_runtime(
     let inv_mem_interval_ms = (sample_secs.max(60) as i64) * 1_000;
     let mut last_inv_mem_ms: i64 = 0;
     let mut last_cycle_done_ms: i64 = 0;
+    let mut cycle_failures: u32 = 0;
+    let mut seal_failures: u32 = 0;
+    // Set when the runtime cannot continue. The normal shutdown path still saves the open window.
+    let mut fatal: Option<String> = None;
     while !*shutdown_rx.borrow() {
-        let bounds = window.lock().unwrap().active_mut().bounds;
+        if sender_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            fatal = Some("telemetry sender stopped unexpectedly".to_string());
+            break;
+        }
+        if cycle_failures >= MAX_CONSECUTIVE_FAILURES {
+            fatal = Some(format!("{cycle_failures} consecutive collection cycles failed"));
+            break;
+        }
+        let bounds = lock_window(&window).active_mut().bounds;
         let now_ms = chrono::Utc::now().timestamp_millis();
         if now_ms >= bounds.end_unix_ms {
-            while let Some(done) = cycles.join_next().await {
-                done??;
+            if !cycles.is_empty() {
+                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window).await {
+                    break;
+                }
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
             }
             let now_after_join = chrono::Utc::now().timestamp_millis();
@@ -960,24 +1106,29 @@ async fn run_sensor_runtime(
                 if inv_mem_due {
                     last_inv_mem_ms = now_after_join;
                 }
-                let collectors = collectors.clone();
-                let window_drain = window.clone();
-                let spooler_drain = spooler.clone();
-                let engine_drain = autonomous_engine.clone();
-                tokio::task::spawn_blocking(move || {
-                    collect_cycle(
-                        &collectors,
-                        &window_drain,
-                        &spooler_drain,
-                        &engine_drain,
-                        inv_mem_due,
-                    )
-                })
-                .await??;
+                let ctx = cycle_ctx.clone();
+                cycles.spawn_blocking(move || collect_cycle(&ctx, inv_mem_due));
+                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window).await {
+                    break;
+                }
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
             }
             let seal_now = chrono::Utc::now().timestamp_millis();
-            window.lock().unwrap().seal_open_window(seal_now)?;
+            let sealed = lock_window(&window).seal_open_window(seal_now);
+            if let Err(e) = sealed {
+                // The seal is one transaction, so the open window is intact and can be retried.
+                seal_failures += 1;
+                eprintln!("[Window] Seal failed ({seal_failures}/{MAX_CONSECUTIVE_FAILURES}): {e}");
+                if once_mode || seal_failures >= MAX_CONSECUTIVE_FAILURES {
+                    fatal = Some(format!("window seal failed: {e}"));
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(SEAL_RETRY_DELAY) => continue,
+                }
+            }
+            seal_failures = 0;
             if missed_boundary {
                 sample.reset_immediately();
             } else {
@@ -990,15 +1141,20 @@ async fn run_sensor_runtime(
             _ = shutdown_rx.changed() => break,
             _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) => continue,
             _ = checkpoint.tick() => {
-                let mut guard = window.lock().unwrap();
+                let mut guard = lock_window(&window);
                 if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()) {
                     eprintln!("[Window] Checkpoint write warning: {e}");
                 }
             }
             Some(done) = cycles.join_next(), if !cycles.is_empty() => {
-                done??;
+                cycle_failures = settle_cycle(done, cycle_failures, &window);
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
-                if once_mode { break; }
+                if once_mode {
+                    if cycle_failures > 0 {
+                        fatal = Some("collection cycle failed".to_string());
+                    }
+                    break;
+                }
             }
             _ = sample.tick(), if cycles.is_empty() => {
                 let now_tick = chrono::Utc::now().timestamp_millis();
@@ -1006,37 +1162,50 @@ async fn run_sensor_runtime(
                 if inv_mem_due {
                     last_inv_mem_ms = now_tick;
                 }
-                let collectors = collectors.clone();
-                let window = window.clone();
-                let spooler = spooler.clone();
-                let engine = autonomous_engine.clone();
-                cycles.spawn_blocking(move || {
-                    collect_cycle(&collectors, &window, &spooler, &engine, inv_mem_due)
-                });
+                let ctx = cycle_ctx.clone();
+                cycles.spawn_blocking(move || collect_cycle(&ctx, inv_mem_due));
             }
         }
     }
-    while let Some(done) = cycles.join_next().await {
-        done??;
+    let drained = tokio::time::timeout(STOP_COLLECTION_WAIT, async {
+        while let Some(done) = cycles.join_next().await {
+            cycle_failures = settle_cycle(done, cycle_failures, &window);
+        }
+    })
+    .await;
+    if drained.is_err() {
+        eprintln!("[Collector] Collection still running at shutdown; saving the window without it");
+        lock_window(&window).open.add_gap_reason("shutdown_during_collection");
     }
 
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
-    if once_mode {
-        window
-            .lock()
-            .unwrap()
-            .seal_open_window(chrono::Utc::now().timestamp_millis())?;
-    } else {
-        spooler.save_open_window_checkpoint(window.lock().unwrap().active_mut())?;
+    let saved = {
+        let mut guard = lock_window(&window);
+        if once_mode {
+            guard.seal_open_window(chrono::Utc::now().timestamp_millis())
+        } else {
+            spooler.save_open_window_checkpoint(guard.active_mut())
+        }
+    };
+    if let Err(e) = saved {
+        eprintln!("[Window] Failed saving the open window at shutdown: {e}");
+        fatal.get_or_insert_with(|| format!("saving the open window failed: {e}"));
     }
     if let Some(handle) = sender_handle {
-        let _ = sender_tx.send(SenderCommand::Shutdown).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        // The channel holds one command, so the send itself can block on a busy sender.
+        let _ = tokio::time::timeout(STOP_SENDER_WAIT, async {
+            let _ = sender_tx.send(SenderCommand::Shutdown).await;
+            let _ = handle.await;
+        })
+        .await;
     } else {
         let mut cpu = CpuTracker::new();
         execute_scheduled_slot(&config, &spooler, &transport, &state_cache,
             &mut SenderRuntimeState::new(), &status_provider,
             || (cpu.get_cpu_percent(), get_process_memory_mb())).await;
+    }
+    if let Some(reason) = fatal {
+        return Err(reason.into());
     }
     if once_mode {
         println!("[Execution] One-shot cycle complete (--once). Exiting.");
