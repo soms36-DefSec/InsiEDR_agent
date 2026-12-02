@@ -339,6 +339,14 @@ fn read_lkg_state_strict(meta_file: &Path) -> Result<Option<LkgStateRecord>, Str
     Ok(Some(parsed))
 }
 
+/// True while a replaced binary is still waiting for its post-update health check.
+pub fn update_pending_verification(target_path: &Path) -> bool {
+    matches!(
+        read_lkg_state_strict(&lkg_meta_path(target_path)),
+        Ok(Some(state)) if state.health_state == "pending_verify"
+    )
+}
+
 fn write_lkg_state_atomic(meta_file: &Path, record: &LkgStateRecord) -> Result<(), String> {
     let json_str = serde_json::to_string_pretty(record)
         .map_err(|e| format!("Serialize LKG metadata failed: {e}"))?;

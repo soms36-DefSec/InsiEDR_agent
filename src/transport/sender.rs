@@ -62,6 +62,8 @@ pub struct SenderRuntimeState {
     pub total_batches_sent: u64,
     pub total_windows_packed: u64,
     pub pending_task_results: Vec<TaskResultPayload>,
+    /// Consecutive failed heartbeats (Default profile).
+    pub heartbeat_failures: u32,
 }
 
 impl SenderRuntimeState {
@@ -76,8 +78,39 @@ impl SenderRuntimeState {
             total_batches_sent: 0,
             total_windows_packed: 0,
             pending_task_results: Vec::new(),
+            heartbeat_failures: 0,
         }
     }
+}
+
+/// Heartbeat period for the Default profile. Capped below the server's 300 s online threshold.
+fn heartbeat_interval(config: &AgentConfig) -> Duration {
+    Duration::from_secs(config.heartbeat_interval_secs.clamp(30, 240))
+}
+
+/// Spreads first heartbeats across the fleet so a mass start does not hit the server at once.
+fn first_heartbeat_delay(config: &AgentConfig) -> Duration {
+    let offset = crate::core::window::enrollment_phase_offset_secs(&config.agent_id);
+    Duration::from_secs(5 + offset % heartbeat_interval(config).as_secs())
+}
+
+fn health_status(config: &AgentConfig, spooler: &SqliteSpooler, runtime: &SenderRuntimeState) -> String {
+    let spool_critical = spooler.pressure(
+        config.spool_high_watermark_percent,
+        config.spool_critical_watermark_percent,
+    ) == SpoolPressure::Critical;
+    let update_pending = std::env::current_exe()
+        .map(|exe| crate::core::updater::update_pending_verification(&exe))
+        .unwrap_or(false);
+    crate::core::health::signals()
+        .evaluate(
+            Utc::now().timestamp_millis(),
+            spool_critical,
+            update_pending,
+            runtime.heartbeat_failures > 0,
+        )
+        .as_str()
+        .to_string()
 }
 
 pub fn encrypt_wire_bytes_for_config(
@@ -862,6 +895,56 @@ pub async fn drain_spool_slice(
     outcome
 }
 
+/// Sends one heartbeat, applies the server's control reply and returns finished task results.
+async fn send_heartbeat_exchange(
+    config: &AgentConfig,
+    spooler: &SqliteSpooler,
+    transport: &InsiTransportClient,
+    runtime: &mut SenderRuntimeState,
+    status_provider: &HostStatusProvider,
+    host_metrics: HostMetrics,
+) {
+    let hb_req = HeartbeatRequest {
+        agent_id: config.agent_id.clone(),
+        hostname: config.hostname.clone(),
+        ip_address: status_provider.local_ip.clone(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        status: health_status(config, spooler, runtime),
+        metrics: host_metrics,
+        config_version: status_provider.config_version.clone(),
+    };
+    let hb_resp = match transport.send_heartbeat(&hb_req).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            runtime.heartbeat_failures = runtime.heartbeat_failures.saturating_add(1);
+            // Log the start of an outage, not every retry.
+            if runtime.heartbeat_failures == 1 {
+                eprintln!("[Sender] Heartbeat failed: {e}");
+            }
+            return;
+        }
+    };
+    if runtime.heartbeat_failures > 0 {
+        println!("[Sender] Heartbeat restored after {} failure(s)", runtime.heartbeat_failures);
+        runtime.heartbeat_failures = 0;
+    }
+    let mut directive = hb_resp.control.unwrap_or_default();
+    if directive.pending_tasks.is_empty() && !hb_resp.pending_tasks.is_empty() {
+        directive.pending_tasks = hb_resp.pending_tasks;
+    }
+    if directive.config_update.is_none() {
+        directive.config_update = hb_resp.config_update;
+    }
+    apply_control_directive(config, spooler, runtime, directive);
+    let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
+    for res in ready {
+        if transport.send_task_result(&res).await.is_err() {
+            runtime.pending_task_results.push(res);
+            break;
+        }
+    }
+}
+
 /// Executes ONE scheduled 180s communication slot.
 ///
 /// Under `EgressProfile::Strict`, enforces an absolute ceiling of **1 HTTP request per slot**
@@ -887,15 +970,6 @@ pub async fn execute_scheduled_slot<F>(
         .unwrap_or_else(|| config.username.clone());
     let (cpu_opt, mem_opt) = sample_host_metrics();
     let host_metrics = build_host_metrics(cpu_opt, mem_opt, spooler.queue_depth());
-    let hb_status = if spooler.pressure(
-        config.spool_high_watermark_percent,
-        config.spool_critical_watermark_percent,
-    ) == SpoolPressure::Critical
-    {
-        "degraded".to_string()
-    } else {
-        "healthy".to_string()
-    };
 
     if config.egress_profile == EgressProfile::Strict {
         // Strict budget = 1 HTTP request total per slot across ALL egress traffic classes.
@@ -929,7 +1003,7 @@ pub async fn execute_scheduled_slot<F>(
             hostname: config.hostname.clone(),
             ip_address: status_provider.local_ip.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            status: hb_status.clone(),
+            status: health_status(config, spooler, runtime),
             metrics: host_metrics.clone(),
             config_version: status_provider.config_version.clone(),
         };
@@ -1044,7 +1118,7 @@ pub async fn execute_scheduled_slot<F>(
                 hostname: config.hostname.clone(),
                 ip_address: status_provider.local_ip.clone(),
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
-                status: hb_status,
+                status: health_status(config, spooler, runtime),
                 metrics: host_metrics,
                 config_version: status_provider.config_version.clone(),
             };
@@ -1146,32 +1220,7 @@ pub async fn execute_scheduled_slot<F>(
         }
     }
 
-    let hb_req = HeartbeatRequest {
-        agent_id: config.agent_id.clone(),
-        hostname: config.hostname.clone(),
-        ip_address: status_provider.local_ip.clone(),
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        status: hb_status,
-        metrics: host_metrics,
-        config_version: status_provider.config_version.clone(),
-    };
-    if let Ok(hb_resp) = transport.send_heartbeat(&hb_req).await {
-        let mut directive = hb_resp.control.unwrap_or_default();
-        if directive.pending_tasks.is_empty() && !hb_resp.pending_tasks.is_empty() {
-            directive.pending_tasks = hb_resp.pending_tasks;
-        }
-        if directive.config_update.is_none() {
-            directive.config_update = hb_resp.config_update;
-        }
-        apply_control_directive(config, spooler, runtime, directive);
-        let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
-        for res in ready {
-            if transport.send_task_result(&res).await.is_err() {
-                runtime.pending_task_results.push(res);
-                break;
-            }
-        }
-    }
+    send_heartbeat_exchange(config, spooler, transport, runtime, status_provider, host_metrics).await;
 
     if let Ok(mut reg) = ProcessRegistry::global().lock() {
         reg.prune_expired(Utc::now().timestamp_millis());
@@ -1201,6 +1250,9 @@ pub async fn run_unified_sender_loop<F>(
         config.window_interval_secs,
     );
     let mut next_slot = TokioInstant::now() + initial_wait;
+    // Strict allows one request per slot, so there the heartbeat stays part of the slot.
+    let heartbeat_timer = config.egress_profile != EgressProfile::Strict;
+    let mut next_heartbeat = TokioInstant::now() + first_heartbeat_delay(&config);
 
     loop {
         let now_inst = TokioInstant::now();
@@ -1222,6 +1274,18 @@ pub async fn run_unified_sender_loop<F>(
                     config.window_interval_secs,
                 );
                 next_slot = TokioInstant::now() + wait;
+                next_heartbeat = TokioInstant::now() + heartbeat_interval(&config);
+            }
+            _ = tokio::time::sleep_until(next_heartbeat), if heartbeat_timer => {
+                let throttled = runtime.throttled_until.is_some_and(|until| TokioInstant::now() < until);
+                if !throttled {
+                    let (cpu, mem) = sample_host_metrics();
+                    let metrics = build_host_metrics(cpu, mem, spooler.queue_depth());
+                    send_heartbeat_exchange(
+                        &config, &spooler, &transport, &mut runtime, &status_provider, metrics,
+                    ).await;
+                }
+                next_heartbeat = TokioInstant::now() + heartbeat_interval(&config);
             }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
@@ -1267,6 +1331,7 @@ pub async fn run_unified_sender_loop<F>(
                             &status_provider,
                             &mut sample_host_metrics,
                         ).await;
+                        next_heartbeat = TokioInstant::now() + heartbeat_interval(&config);
                     }
                     Some(SenderCommand::WakeRoutine) => {}
                     Some(SenderCommand::Shutdown) | None => break,
@@ -1315,6 +1380,36 @@ mod tests {
             }
         });
         (addr, hits, handle)
+    }
+
+    #[test]
+    fn heartbeat_timing_stays_inside_the_server_online_threshold() {
+        let mut cfg = AgentConfig::test_default();
+        for (configured, expected) in [(1, 30), (60, 60), (3_600, 240)] {
+            cfg.heartbeat_interval_secs = configured;
+            assert_eq!(heartbeat_interval(&cfg).as_secs(), expected);
+            assert!((5..5 + expected).contains(&first_heartbeat_delay(&cfg).as_secs()));
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_failures_are_counted_and_cleared_on_recovery() {
+        let (down, _, h1) = spawn_stub_batch_server(503, |_| "{}".to_string()).await;
+        let (up, hits, h2) =
+            spawn_stub_batch_server(200, |_| r#"{"status":"acknowledged"}"#.to_string()).await;
+        let cfg = AgentConfig::test_default();
+        let spooler = SqliteSpooler::new(":memory:", 50).unwrap();
+        let mut runtime = SenderRuntimeState::new();
+        let sp = HostStatusProvider { local_ip: "127.0.0.1".into(), config_version: "v1".into() };
+        for (addr, expected_failures) in [(down, 1), (down, 2), (up, 0)] {
+            let transport = InsiTransportClient::new(&format!("http://{addr}"));
+            let metrics = build_host_metrics(None, None, 0);
+            send_heartbeat_exchange(&cfg, &spooler, &transport, &mut runtime, &sp, metrics).await;
+            assert_eq!(runtime.heartbeat_failures, expected_failures);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        h1.abort();
+        h2.abort();
     }
 
     #[test]

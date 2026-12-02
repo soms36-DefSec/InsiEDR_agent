@@ -30,6 +30,7 @@ use insiedr_core::collectors::{CollectionTier, Collector, CollectorId};
 use insiedr_core::core::config::AgentConfig;
 use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
+use insiedr_core::core::health;
 use insiedr_core::core::state_cache::TelemetryStateCache;
 use insiedr_core::core::supervisor::{Late, Outcome, TaskSupervisor};
 use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
@@ -488,6 +489,7 @@ fn ingest_collector_outcome(
     id: CollectorId,
     outcome: Result<CollectorResult, String>,
 ) {
+    health::signals().collector(id.as_str(), outcome.is_ok());
     let result = outcome.unwrap_or_else(|message| {
         eprintln!("[Collector] {} failed: {message}", id.as_str());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -512,14 +514,16 @@ fn settle_cycle(
     failures: u32,
     window: &Mutex<ServiceWindow>,
 ) -> u32 {
-    match done {
+    let failures = match done {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("[Collector] Collection cycle failed: {e}");
             lock_window(window).open.add_gap_reason("collection_cycle_failed");
             failures + 1
         }
-    }
+    };
+    health::signals().cycle_finished(chrono::Utc::now().timestamp_millis(), failures);
+    failures
 }
 
 /// Waits for running cycles. Returns false if a stop was requested first.
@@ -606,6 +610,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
         match ctx.supervisor.poll_late(id.as_str()) {
             Late::Idle => {}
             Late::StillRunning => {
+                health::signals().collector(id.as_str(), false);
                 lock_window(window)
                     .active_mut()
                     .add_gap_reason(format!("{}_collector_hung", id.as_str()));
@@ -650,6 +655,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             Outcome::Done(result) => ingest_collector_outcome(window, id, Ok(result)),
             Outcome::Failed(message) => ingest_collector_outcome(window, id, Err(message)),
             Outcome::TimedOut => {
+                health::signals().collector(id.as_str(), false);
                 eprintln!("[Collector] {} still running after {}s", id.as_str(), timeout.as_secs());
                 lock_window(window)
                     .active_mut()
@@ -1044,6 +1050,7 @@ async fn run_sensor_runtime(
         spooler: spooler.clone(),
         sender: sender_tx.clone(),
     }));
+    health::signals().start(chrono::Utc::now().timestamp_millis(), config.collection_interval_secs);
     let status_provider = HostStatusProvider { local_ip, config_version: active_policy_version };
     let mut cpu_tracker = CpuTracker::new();
     let sender_handle = if once_mode {
@@ -1123,6 +1130,7 @@ async fn run_sensor_runtime(
             if let Err(e) = sealed {
                 // The seal is one transaction, so the open window is intact and can be retried.
                 seal_failures += 1;
+                health::signals().seal_failures(seal_failures);
                 eprintln!("[Window] Seal failed ({seal_failures}/{MAX_CONSECUTIVE_FAILURES}): {e}");
                 if once_mode || seal_failures >= MAX_CONSECUTIVE_FAILURES {
                     fatal = Some(format!("window seal failed: {e}"));
@@ -1134,6 +1142,7 @@ async fn run_sensor_runtime(
                 }
             }
             seal_failures = 0;
+            health::signals().seal_failures(0);
             if missed_boundary {
                 sample.reset_immediately();
             } else {

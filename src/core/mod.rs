@@ -2,6 +2,7 @@ pub mod config;
 pub mod defense;
 pub mod diagnostics;
 pub mod governor;
+pub mod health;
 pub mod ipc;
 pub mod privileges;
 pub mod service_log;
