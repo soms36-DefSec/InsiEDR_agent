@@ -124,7 +124,7 @@ The complete deployment bundle is located at:
 ### What is Inside `InsiEDR-Package`:
 * `insiedr-service.exe` — Primary Session 0 Windows Service (silent, native Rust).
 * `insiedr-broker.exe` — Desktop helper capturing keystroke biometrics in user session.
-* `insiedr-watchdog.exe` — Anti-tamper supervisor daemon.
+* `insiedr-updater.exe` — Health check and update tool. Windows SCM restarts the service if it fails.
 * `agent_config.json` — Pre-configured agent configuration file.
 * `install.bat` — One-click silent installer.
 * `uninstall.bat` — Clean uninstaller.

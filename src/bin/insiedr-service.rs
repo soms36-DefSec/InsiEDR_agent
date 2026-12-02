@@ -48,11 +48,14 @@ use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, FILETIME};
+use windows::Win32::Foundation::{
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, FILETIME,
+};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP,
     SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
     SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
     SERVICE_WIN32_OWN_PROCESS,
@@ -202,7 +205,8 @@ fn update_scm_status(
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if accept_controls {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            // Pre-shutdown gives more time than the plain shutdown notification.
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN
         } else {
             0
         },
@@ -223,14 +227,15 @@ unsafe extern "system" fn service_control_handler(
     _context: *mut std::ffi::c_void,
 ) -> u32 {
     match control {
-        c if c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_SHUTDOWN => {
+        c if c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_PRESHUTDOWN => {
             update_scm_status(SERVICE_STOP_PENDING, 0, STOP_WAIT_HINT_MS, false);
             if let Some(tx) = SHUTDOWN_TX.get() {
                 let _ = tx.send(true);
             }
             0
         }
-        _ => 0,
+        c if c == SERVICE_CONTROL_INTERROGATE => 0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
     }
 }
 
@@ -1165,6 +1170,13 @@ async fn run_sensor_runtime(
                 let ctx = cycle_ctx.clone();
                 cycles.spawn_blocking(move || collect_cycle(&ctx, inv_mem_due));
             }
+        }
+    }
+    // Save first: Windows may end the process during a shutdown before collection finishes.
+    if !once_mode {
+        let mut guard = lock_window(&window);
+        if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()) {
+            eprintln!("[Window] Checkpoint write warning: {e}");
         }
     }
     let drained = tokio::time::timeout(STOP_COLLECTION_WAIT, async {

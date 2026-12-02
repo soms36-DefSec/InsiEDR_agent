@@ -2,7 +2,8 @@
 setlocal
 echo [*] Starting InsiEDR Windows Service under SCM...
 sc start InsiEDR
-if %errorlevel% neq 0 (
+:: 1056 = already running, which the health check below still verifies.
+if %errorlevel% neq 0 if %errorlevel% neq 1056 (
     echo [-] ERROR: Failed starting InsiEDR service under SCM.
     exit /b 1
 )

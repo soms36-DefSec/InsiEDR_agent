@@ -8,7 +8,7 @@ Sensor across Windows 10 / Windows 11 machines in the SASTRA University Lab.
 FILES IN THIS PACKAGE:
   1. insiedr-service.exe   - Primary Session 0 Windows Service (Rust Native PE)
   2. insiedr-broker.exe    - Session 1 Desktop Helper (User Keystroke Biometrics)
-  3. insiedr-watchdog.exe  - Anti-Tamper Supervisor Daemon
+  3. insiedr-updater.exe   - Health Check and Update Tool
   4. agent_config.json     - Configuration file (Server URL, Crypto, Intervals)
   5. install.bat           - One-Click Silent Administrator Installer
   6. uninstall.bat         - Complete Cleanup & Uninstaller

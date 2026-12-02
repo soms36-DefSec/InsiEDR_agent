@@ -75,9 +75,13 @@ for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe agent_con
 )
 
 echo [*] Cleaning up any previous running instances...
-sc stop InsiEDR >nul 2>&1
-timeout /t 2 /nobreak >nul
-sc delete InsiEDR >nul 2>&1
+:: The service saves its open window while stopping. Killing it would lose data and trigger SCM recovery.
+powershell -NoProfile -Command "$s=Get-Service InsiEDR -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq 'Stopped') { exit 0 }; try { if ($s.Status -ne 'StopPending') { $s.Stop() }; $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(45)); exit 0 } catch { Write-Host $_; exit 1 }"
+if %errorlevel% neq 0 (
+    echo [-] ERROR: The existing InsiEDR service did not stop. Nothing was changed.
+    exit /b 1
+)
+ping -n 3 127.0.0.1 >nul
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
@@ -90,10 +94,15 @@ if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 if not exist "%DATA_DIR%" mkdir "%DATA_DIR%"
 
 echo [*] Deploying native sensor binaries and updater...
-copy /Y "%~dp0insiedr-service.exe" "%INSTALL_DIR%\" >nul
-copy /Y "%~dp0insiedr-broker.exe" "%INSTALL_DIR%\" >nul
-if exist "%~dp0insiedr-watchdog.exe" copy /Y "%~dp0insiedr-watchdog.exe" "%INSTALL_DIR%\" >nul
-if exist "%~dp0insiedr-updater.exe" copy /Y "%~dp0insiedr-updater.exe" "%INSTALL_DIR%\" >nul
+for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe) do (
+    copy /Y "%~dp0%%F" "%INSTALL_DIR%\" >nul
+    if !errorlevel! neq 0 (
+        echo [-] ERROR: Could not copy %%F. The service is stopped; close anything using the file and run install.bat again.
+        exit /b 1
+    )
+)
+:: SCM recovery replaces the old watchdog, which restarted the service after an administrator stopped it.
+if exist "%INSTALL_DIR%\insiedr-watchdog.exe" del /F /Q "%INSTALL_DIR%\insiedr-watchdog.exe" >nul 2>&1
 if exist "%INSTALL_DIR%\agent_config.json" del /F /Q "%INSTALL_DIR%\agent_config.json" >nul 2>&1
 
 if not exist "%DATA_DIR%\agent_config.json" (
@@ -119,11 +128,16 @@ icacls "%INSTALL_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administ
 icacls "%DATA_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" >nul 2>&1
 
 echo [*] Registering single InsiEDR service (%SERVICE_ACCOUNT%) under Windows SCM and unprivileged per-session broker...
-sc create InsiEDR binPath= "\"%INSTALL_DIR%\insiedr-service.exe\"" start= auto obj= "%SERVICE_ACCOUNT%" DisplayName= "InsiEDR Security Sensor"
+:: An upgrade reconfigures the existing service, so a failed upgrade never leaves the PC without one.
+set "SC_ACTION=create"
+sc query InsiEDR >nul 2>&1
+if %errorlevel% equ 0 set "SC_ACTION=config"
+sc %SC_ACTION% InsiEDR binPath= "\"%INSTALL_DIR%\insiedr-service.exe\"" start= auto obj= "%SERVICE_ACCOUNT%" DisplayName= "InsiEDR Security Sensor"
 if %errorlevel% neq 0 (
     echo [-] ERROR: Failed to register InsiEDR Windows service under SCM. Installation failed.
     exit /b 1
 )
+sc description InsiEDR "Collects endpoint security telemetry for InsiEDR. Managed by your administrator." >nul 2>&1
 sc failure InsiEDR reset= 86400 actions= restart/5000/restart/10000/restart/30000 >nul 2>&1
 :: Also apply recovery actions when the service stops itself with an error, not only on a crash.
 sc failureflag InsiEDR 1 >nul 2>&1

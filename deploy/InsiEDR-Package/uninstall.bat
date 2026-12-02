@@ -16,12 +16,9 @@ set "SILENT_MODE=0"
 if /I "%~1"=="--silent" set "SILENT_MODE=1"
 
 echo [*] Stopping running sensor processes and service...
-sc stop InsiEDR >nul 2>&1
-timeout /t 2 /nobreak >nul
-taskkill /F /IM insiedr-service.exe >nul 2>&1
-taskkill /F /IM insiedr-broker.exe >nul 2>&1
-taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
-taskkill /F /IM insiedr-updater.exe >nul 2>&1
+powershell -NoProfile -Command "$s=Get-Service InsiEDR -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq 'Stopped') { exit 0 }; try { if ($s.Status -ne 'StopPending') { $s.Stop() }; $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(45)); exit 0 } catch { Write-Host $_; exit 1 }"
+if %errorlevel% neq 0 echo [!] WARNING: The service did not stop in time. Its process is ended after the service is removed.
+ping -n 3 127.0.0.1 >nul
 
 if exist "C:\Program Files\InsiEDR\insiedr_amsi.dll" (
     regsvr32 /u /s "C:\Program Files\InsiEDR\insiedr_amsi.dll" >nul 2>&1
@@ -36,6 +33,12 @@ if %errorlevel% equ 0 (
         exit /b 1
     )
 )
+:: Processes end only after the service is deleted, so SCM recovery cannot restart it.
+taskkill /F /IM insiedr-service.exe >nul 2>&1
+taskkill /F /IM insiedr-broker.exe >nul 2>&1
+taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
+taskkill /F /IM insiedr-updater.exe >nul 2>&1
+ping -n 3 127.0.0.1 >nul
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
@@ -45,6 +48,7 @@ echo [*] Cleaning installation binaries...
 if exist "C:\Program Files\InsiEDR" (
     rmdir /S /Q "C:\Program Files\InsiEDR"
 )
+if exist "C:\Program Files\InsiEDR" echo [!] WARNING: Some files are in use. Restart the PC and delete "C:\Program Files\InsiEDR".
 
 if "%SILENT_MODE%"=="1" (
     if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR"

@@ -62,7 +62,7 @@ jobs:
       - name: Package unsigned Windows binaries with checksums
         run: |
           New-Item -ItemType Directory -Path release
-          foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-watchdog.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
+          foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
             Copy-Item -LiteralPath "target/release/$name" -Destination release -ErrorAction Stop
           }
           foreach ($name in @('agent_config.json', 'install.bat', 'uninstall.bat', 'start.bat', 'stop.bat', 'status.bat', 'README.txt', 'INSTRUCTIONS.txt')) {
