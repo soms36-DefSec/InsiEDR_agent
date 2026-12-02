@@ -64,8 +64,10 @@ jobs:
       - run: python -m pip install -r requirements.txt pip-audit
       - name: Python agent and Windows collector tests
         run: python -m pytest -q tests --basetemp "$env:RUNNER_TEMP/pytest" --junitxml=agent-results.xml
-      - run: cargo +stable clippy --locked --workspace --all-targets
-      - run: cargo +stable test --locked --workspace
+      - if: success() || failure()
+        run: cargo +stable clippy --locked --workspace --all-targets
+      - if: success() || failure()
+        run: cargo +stable test --locked --workspace
       - name: Audit installed Python dependencies
         if: success() || failure()
         run: python -m pip_audit --local
@@ -81,7 +83,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $helpText = & ./ci-dist/insidedr_agent.exe --help | Out-String
           if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '--once') { throw 'Packaged agent CLI smoke test failed' }
-      - run: cargo +stable build --release --locked --workspace
+      - if: success() || failure()
+        run: cargo +stable build --release --locked --workspace
       - name: Package unsigned Windows binaries with checksums
         run: |
           New-Item -ItemType Directory -Path release
