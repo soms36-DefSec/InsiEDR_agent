@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use insiedr_core::collectors::clipboard::sequence_delta;
 use insiedr_core::collectors::keystroke_biometrics::{get_or_init_state, start_keystroke_hook};
 use insiedr_core::core::ipc::{NamedPipeClient, IPC_PIPE_NAME};
 use insiedr_core::core::session::{get_current_process_session_id, get_session_username};
@@ -89,11 +90,7 @@ fn main() {
 
                     // 1. Clipboard sequence delta + source foreground process (no clipboard content read!)
                     let curr_clip_seq = unsafe { GetClipboardSequenceNumber() };
-                    let clip_delta = if prev_clip_seq == 0 {
-                        0
-                    } else {
-                        curr_clip_seq.wrapping_sub(prev_clip_seq)
-                    };
+                    let clip_delta = sequence_delta(prev_clip_seq, curr_clip_seq);
                     prev_clip_seq = curr_clip_seq;
                     let fg_app = if clip_delta > 0 {
                         foreground_process_name()

@@ -4,10 +4,22 @@ use crate::protocol::payload::{CollectorResult, QualityFlags};
 use chrono::Utc;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
-static LAST_SEQ: AtomicU32 = AtomicU32::new(0);
+const NOT_READ_YET: u64 = u64::MAX;
+static LAST_SEQ: AtomicU64 = AtomicU64::new(NOT_READ_YET);
+
+/// Changes between two readings of the Windows clipboard counter. It is 0 before the first copy
+/// of a session, and also without clipboard access. Leaving 0 is therefore one change, not
+/// as many as the counter shows.
+pub fn sequence_delta(previous: u32, current: u32) -> u32 {
+    if previous == 0 {
+        u32::from(current != 0)
+    } else {
+        current.wrapping_sub(previous)
+    }
+}
 
 pub struct ClipboardCollector;
 
@@ -96,12 +108,12 @@ impl Collector for ClipboardCollector {
         }
 
         let current_seq = unsafe { GetClipboardSequenceNumber() };
-        let prev_seq = LAST_SEQ.swap(current_seq, Ordering::SeqCst);
+        let prev_seq = LAST_SEQ.swap(u64::from(current_seq), Ordering::SeqCst);
 
-        let delta = if prev_seq == 0 {
+        let delta = if prev_seq == NOT_READ_YET {
             0
         } else {
-            current_seq.wrapping_sub(prev_seq)
+            sequence_delta(prev_seq as u32, current_seq)
         };
 
         feature_quality.insert("clipboard_changes".to_string(), "observed_sequence_delta".to_string());
@@ -145,6 +157,14 @@ mod tests {
             assert_eq!(res.metrics["includes_clear_events"], true);
             assert!(res.metrics.get("clipboard_copy_count").is_none());
         }
+    }
+
+    #[test]
+    fn the_first_copy_of_a_session_counts() {
+        assert_eq!(sequence_delta(0, 0), 0);
+        assert_eq!(sequence_delta(0, 12), 1);
+        assert_eq!(sequence_delta(12, 14), 2);
+        assert_eq!(sequence_delta(u32::MAX, 1), 2);
     }
 
     #[test]
