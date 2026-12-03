@@ -137,6 +137,15 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
         CollectorId::ProcessWatcher => {
             for event in &mut events {
                 rename(event, "name", "process_name");
+                // ETW gives the full device path; the server filters on the file name.
+                let file_name = event
+                    .get("process_name")
+                    .and_then(Value::as_str)
+                    .and_then(|path| path.rsplit('\\').next())
+                    .map(str::to_string);
+                if let Some(file_name) = file_name {
+                    event.insert("process_name".into(), json!(file_name));
+                }
                 if let Some(path) = event.get("image_path").cloned() {
                     event.insert("file_path".into(), path);
                 }

@@ -96,7 +96,7 @@ impl EtwSession {
                 &KERNEL_PROCESS_GUID,
                 1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
                 4, // TRACE_LEVEL_INFORMATION
-                0, // MatchAnyKeyword
+                0x50, // Process | Image; everything else would only cost CPU
                 0, // MatchAllKeyword
                 0,
                 None,
@@ -124,13 +124,13 @@ impl EtwSession {
                 info!("Enabled Microsoft-Windows-DNS-Client ETW provider");
             }
 
-            // Kernel-File Provider (scoped keywords: Filename | FileIO | Create | Read | Write | DeletePath | RenamePath | CreateNewFile)
+            // Kernel-File Provider: only events with a path (Filename | Create | DeletePath | RenamePath | CreateNewFile)
             let f_res = EnableTraceEx2(
                 session_handle,
                 &KERNEL_FILE_GUID,
                 1,
                 4,
-                0x1F30,
+                0x1C90,
                 0,
                 0,
                 None,

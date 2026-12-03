@@ -7,8 +7,8 @@ use windows::Win32::System::Diagnostics::Etw::{
 };
 use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwProcessStart, EtwProcessStop};
 
-pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2ad6_0e1b_42e0_a572_18645b2a2626);
-pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c950233_bece_49a9_b6e4_9ae8d41c61f1);
+pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
 
 #[derive(Debug, Clone)]
@@ -95,6 +95,11 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
 
     // One lookup raises several DNS-Client events. Only 3008 (query completed) has the result.
     if provider_id == DNS_CLIENT_GUID && event_id != 3008 {
+        return None;
+    }
+
+    // These file events carry no path, and nothing downstream can use them without one.
+    if provider_id == KERNEL_FILE_GUID && !matches!(event_id, 10 | 12 | 26 | 27 | 30) {
         return None;
     }
 
@@ -351,7 +356,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             .or_else(|| map.get("TransferSize"))
             .map(|v| v.as_u64())
             .unwrap_or(0);
-        if file_path.is_empty() && file_key == 0 && file_object == 0 {
+        if file_path.is_empty() {
             return None;
         }
         Some(EtwEvent::FileIo(EtwFileIo {
@@ -371,6 +376,21 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows accepts an unknown provider ID without an error and then sends nothing.
+    #[test]
+    fn provider_ids_are_registered_in_windows() {
+        let out = std::process::Command::new("logman").args(["query", "providers"]).output().unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        for (name, id) in [
+            ("microsoft-windows-kernel-process", KERNEL_PROCESS_GUID),
+            ("microsoft-windows-dns-client", DNS_CLIENT_GUID),
+            ("microsoft-windows-kernel-file", KERNEL_FILE_GUID),
+        ] {
+            let id = format!("{id:?}").to_lowercase();
+            assert!(listed.lines().any(|l| l.starts_with(name) && l.contains(&id)), "{name} is not {id}");
+        }
+    }
 
     #[test]
     fn test_binary_sid_decoding() {
