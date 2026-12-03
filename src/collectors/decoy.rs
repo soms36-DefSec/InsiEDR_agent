@@ -129,11 +129,19 @@ impl Collector for DecoyCollector {
             None
         };
 
+        // The file records when it was changed; the scan only notices it later.
+        let event_time = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_else(|_| now.clone());
+
         CollectorResult::success(
             self.name(),
             now.clone(),
             json!({
                 "event_id": event_id,
+                "event_time": if triggered { Some(event_time) } else { None },
                 "monitored_decoys": [self.decoy_path],
                 "threat_triggered": triggered,
                 "trigger_reason": trigger_reason,

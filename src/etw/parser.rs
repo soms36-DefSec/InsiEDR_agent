@@ -93,6 +93,11 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         return None;
     }
 
+    // One lookup raises several DNS-Client events. Only 3008 (query completed) has the result.
+    if provider_id == DNS_CLIENT_GUID && event_id != 3008 {
+        return None;
+    }
+
     let mut buffer_size = 0u32;
     let _ = TdhGetEventInformation(record, None, None, &mut buffer_size);
     if buffer_size == 0 {
@@ -305,7 +310,8 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         let query_results = map.get("QueryResults")
             .map(|v| v.as_string())
             .unwrap_or_default();
-        let status = map.get("Status")
+        let status = map.get("QueryStatus")
+            .or_else(|| map.get("Status"))
             .map(|v| v.as_u32())
             .unwrap_or(0);
 

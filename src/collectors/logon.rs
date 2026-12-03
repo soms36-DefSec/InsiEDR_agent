@@ -556,6 +556,21 @@ impl Collector for LogonCollector {
                     (9, false)
                 };
 
+            // The classic Event Log API records whole seconds.
+            let event_time = chrono::DateTime::from_timestamp(ev.time_generated, 0)
+                .unwrap_or(now_dt)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let mut record = |action: &str, mut fields: serde_json::Value| {
+                if let Some(obj) = fields.as_object_mut() {
+                    obj.insert("event_id".into(), json!(Uuid::new_v4().to_string()));
+                    obj.insert("event_time".into(), json!(event_time));
+                    obj.insert("action".into(), json!(action));
+                    obj.insert("win_event_id".into(), json!(ev.event_id));
+                    obj.insert("record_number".into(), json!(ev.record_number));
+                }
+                recent_events.push(fields);
+            };
+
             match ev.event_id {
                 EVENT_LOGON_SUCCESS => {
                     successful_logons += 1;
@@ -581,44 +596,48 @@ impl Collector for LogonCollector {
                     if let Some(w) = ws {
                         unique_pcs.insert(w.clone());
                     }
-                    if recent_events.len() < 200 {
-                        recent_events.push(json!({
-                            "event_id": Uuid::new_v4().to_string(),
-                            "win_event_id": 4624,
-                            "record_number": ev.record_number,
-                            "logon_type": lt,
-                            "user_name": ev.strings.get(5),
-                            "workstation": ev.strings.get(11),
-                            "source_ip": ev.strings.get(18),
-                        }));
-                    }
+                    record("logon_success", json!({
+                        "logon_type": lt,
+                        "user_name": ev.strings.get(5),
+                        "workstation": ev.strings.get(11),
+                        "source_ip": ev.strings.get(18),
+                        "src_ip": ev.strings.get(18),
+                    }));
                 }
                 EVENT_LOGON_FAILURE => {
                     failed_logons += 1;
                     let lt = logon_type_label(ev.strings.get(10).map(String::as_str).unwrap_or(""));
                     *by_type.entry(format!("failed_{lt}")).or_insert(0) += 1;
-                    if recent_events.len() < 200 {
-                        recent_events.push(json!({
-                            "event_id": Uuid::new_v4().to_string(),
-                            "win_event_id": 4625,
-                            "record_number": ev.record_number,
-                            "logon_type": lt,
-                            "user_name": ev.strings.get(5),
-                            "workstation": ev.strings.get(13),
-                            "source_ip": ev.strings.get(19),
-                        }));
-                    }
+                    record("logon_failure", json!({
+                        "logon_type": lt,
+                        "user_name": ev.strings.get(5),
+                        "workstation": ev.strings.get(13),
+                        "source_ip": ev.strings.get(19),
+                        "src_ip": ev.strings.get(19),
+                        "failure_status": ev.strings.get(7),
+                    }));
                 }
                 EVENT_LOGOFF_USER | EVENT_LOGOFF_INITIATED => {
                     logoff_count += 1;
                     let h = local_hour as u32;
                     last_logoff_hour = Some(last_logoff_hour.map_or(h, |m| m.max(h)));
+                    record("logoff", json!({"user_name": ev.strings.get(1)}));
                 }
                 EVENT_SESSION_RECONNECT => {
                     rdp_reconnects += 1;
+                    record("rdp_reconnect", json!({
+                        "user_name": ev.strings.first(),
+                        "workstation": ev.strings.get(4),
+                        "src_ip": ev.strings.get(5),
+                    }));
                 }
                 EVENT_SESSION_DISCONNECT => {
                     rdp_disconnects += 1;
+                    record("rdp_disconnect", json!({
+                        "user_name": ev.strings.first(),
+                        "workstation": ev.strings.get(4),
+                        "src_ip": ev.strings.get(5),
+                    }));
                 }
                 _ => {}
             }

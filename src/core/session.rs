@@ -893,9 +893,69 @@ impl BrokerSessionStore {
     }
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process: *mut std::ffi::c_void,
+        class: u32,
+        info: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// Command line of a running process. `None` if it has already exited or is protected.
+pub fn query_process_command_line(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    if pid <= 4 {
+        return None;
+    }
+    // The reply is a UNICODE_STRING followed by its text. u64 keeps it aligned.
+    let mut buffer = vec![0u64; 512];
+    let mut status = -1;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        for _ in 0..2 {
+            let mut returned = 0u32;
+            let length = (buffer.len() * 8) as u32;
+            status = NtQueryInformationProcess(
+                handle.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut returned,
+            );
+            if status >= 0 || returned <= length {
+                break;
+            }
+            buffer = vec![0u64; returned as usize / 8 + 1];
+        }
+        let _ = CloseHandle(handle);
+    }
+    if status < 0 {
+        return None;
+    }
+    let header = std::mem::size_of::<usize>() * 2;
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let text_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    let text = bytes.get(header..header + text_len)?;
+    let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_of_a_running_process_is_readable() {
+        let own = query_process_command_line(std::process::id()).expect("own command line");
+        let exe = std::env::current_exe().unwrap();
+        assert!(own.contains(&*exe.file_stem().unwrap().to_string_lossy()), "{own}");
+        assert!(query_process_command_line(4).is_none());
+    }
 
     #[test]
     fn test_get_active_interactive_session_user_validity() {

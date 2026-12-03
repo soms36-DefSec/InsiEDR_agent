@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LsassAccessFinding {
     pub event_id: String,
+    pub event_time: String,
     pub incident_id: String,
     pub record_number: u32,
     pub win_event_id: u32,
@@ -76,12 +77,15 @@ pub fn parse_lsass_audit_events(records: &[SecurityEventRecord]) -> Vec<LsassAcc
         let has_vm_read = access_mask.as_deref().is_some_and(|m| {
             let clean = m.trim_start_matches("0x");
             u32::from_str_radix(clean, 16)
-                .map(|mask| (mask & 0x0010) != 0 || (mask & 0x0040) != 0 || mask >= 0x1010)
+                .map(|mask| (mask & (0x0010 | 0x0040)) != 0)
                 .unwrap_or(true)
         });
         let suspicious = !is_benign && has_vm_read;
         findings.push(LsassAccessFinding {
             event_id: Uuid::new_v4().to_string(),
+            event_time: chrono::DateTime::from_timestamp(rec.time_generated, 0)
+                .unwrap_or_else(chrono::Utc::now)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             incident_id: format!("lsass-{}-{}", src_proc, rec.record_number),
             record_number: rec.record_number,
             win_event_id: rec.event_id,
@@ -243,6 +247,7 @@ mod tests {
         let findings = parse_lsass_audit_events(&[rec]);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].suspicious);
+        assert_eq!(findings[0].event_time, "2025-11-24T16:00:00.000Z");
         assert_eq!(findings[0].actor_user.as_deref(), Some("alice"));
         assert!(findings[0].source_process.contains("procdump64.exe"));
     }

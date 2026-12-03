@@ -6,6 +6,7 @@ pub mod decoy;
 pub mod dns;
 pub mod driver_monitor;
 pub mod email;
+pub mod event_view;
 pub mod file_integrity;
 pub mod keystroke_biometrics;
 pub mod logon;

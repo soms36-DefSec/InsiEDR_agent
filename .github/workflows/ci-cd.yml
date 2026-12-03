@@ -58,6 +58,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
       - run: cargo +stable clippy --locked --workspace --all-targets
       - run: cargo +stable test --locked --workspace
+      - name: Controlled activity against the live collectors
+        run: cargo +stable test --locked --test live_collectors -- --ignored --nocapture
       - run: cargo +stable build --release --locked --workspace
       - name: Package unsigned Windows binaries with checksums
         run: |

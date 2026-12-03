@@ -94,6 +94,7 @@ pub struct ConfigFile {
     pub keystroke_biometrics_enabled: Option<bool>,
     pub corporate_domains: Option<Vec<String>>,
     pub redact_command_lines: Option<bool>,
+    pub event_telemetry_enabled: Option<bool>,
     pub policy_matrix_path: Option<String>,
     pub ed25519_public_key_hex: Option<String>,
     pub serialization_format: Option<String>,
@@ -139,6 +140,8 @@ pub struct AgentConfig {
     pub keystroke_biometrics_enabled: bool,
     pub corporate_domains: Vec<String>,
     pub redact_command_lines: bool,
+    /// Sends individual events with their own times, besides the 180 s window summary.
+    pub event_telemetry_enabled: bool,
     pub loaded_config_path: Option<PathBuf>,
     pub policy_matrix_path: String,
     pub ed25519_public_key_hex: Option<String>,
@@ -367,6 +370,8 @@ impl AgentConfig {
             })
             .unwrap_or_default();
 
+        let event_telemetry_enabled = file_cfg.event_telemetry_enabled.unwrap_or(true);
+
         let redact_command_lines = file_cfg
             .redact_command_lines
             .or_else(|| {
@@ -503,6 +508,7 @@ impl AgentConfig {
             keystroke_biometrics_enabled,
             corporate_domains,
             redact_command_lines,
+            event_telemetry_enabled,
             loaded_config_path,
             policy_matrix_path,
             ed25519_public_key_hex,

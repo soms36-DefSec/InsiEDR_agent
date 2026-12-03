@@ -27,7 +27,7 @@ use insiedr_core::collectors::usn::UsnCollector;
 use insiedr_core::collectors::wmi_activity::WmiActivityCollector;
 use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
 use insiedr_core::collectors::{CollectionTier, Collector, CollectorId};
-use insiedr_core::core::config::AgentConfig;
+use insiedr_core::core::config::{AgentConfig, EgressProfile};
 use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::health;
@@ -37,7 +37,7 @@ use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    execute_scheduled_slot, run_unified_sender_loop, HostStatusProvider, SenderCommand,
+    execute_scheduled_slot, freeze_event_batches, run_unified_sender_loop, HostStatusProvider, SenderCommand,
     SenderRuntimeState,
 };
 use std::env;
@@ -488,7 +488,7 @@ fn lock_window(window: &Mutex<ServiceWindow>) -> MutexGuard<'_, ServiceWindow> {
 }
 
 fn ingest_collector_outcome(
-    window: &Mutex<ServiceWindow>,
+    ctx: &CycleContext,
     id: CollectorId,
     outcome: Result<CollectorResult, String>,
 ) {
@@ -498,7 +498,44 @@ fn ingest_collector_outcome(
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         CollectorResult::failed(id.as_str(), now, "CollectorPanic", message, QualityFlags::default())
     });
-    lock_window(window).active_mut().ingest_collector_result(id, &result);
+    ingest_result(ctx, id, &result);
+}
+
+/// Folds a result into the window summary and queues its individual events for sending.
+fn ingest_result(ctx: &CycleContext, id: CollectorId, result: &CollectorResult) {
+    lock_window(&ctx.window).active_mut().ingest_collector_result(id, result);
+    // Strict sends one request per slot: there only critical events go out besides the summary.
+    let wanted = ctx.config.event_telemetry_enabled
+        && (ctx.config.egress_profile != EgressProfile::Strict || result.status == "critical");
+    if wanted {
+        ctx.outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(insiedr_core::collectors::event_view::event_results(id, result));
+    }
+}
+
+/// Stores the cycle's events durably, then asks the sender to deliver them.
+fn flush_events(ctx: &CycleContext) {
+    let results = std::mem::take(&mut *ctx.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+    if results.is_empty() {
+        return;
+    }
+    let username = insiedr_core::core::session::get_active_console_username()
+        .unwrap_or_else(|| ctx.config.username.clone());
+    let command = match freeze_event_batches(&ctx.config, &ctx.spooler, &username, results) {
+        Ok(true) => SenderCommand::WakeCritical,
+        Ok(false) => SenderCommand::WakeRoutine,
+        Err(e) => {
+            eprintln!("[Events] {e}");
+            lock_window(&ctx.window).active_mut().add_gap_reason("event_storage_failed");
+            SenderCommand::WakeRoutine
+        }
+    };
+    // One slot stays free for the window flush. Whatever is stored goes with the next wake-up.
+    if ctx.sender.capacity() > 1 {
+        let _ = ctx.sender.try_send(command);
+    }
 }
 
 /// Everything one collection cycle needs, shared with its blocking task.
@@ -509,6 +546,10 @@ struct CycleContext {
     spooler: Arc<SqliteSpooler>,
     engine: Arc<insiedr_core::engine::evaluator::AutonomousEngine>,
     stop: watch::Receiver<bool>,
+    config: AgentConfig,
+    sender: mpsc::Sender<SenderCommand>,
+    /// Events of the running cycle, not yet in the spool.
+    outbox: Mutex<Vec<CollectorResult>>,
 }
 
 /// Logs a finished cycle and returns the number of consecutive failures so far.
@@ -619,7 +660,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
                     .add_gap_reason(format!("{}_collector_hung", id.as_str()));
                 continue;
             }
-            Late::Finished(outcome) => ingest_collector_outcome(window, id, outcome),
+            Late::Finished(outcome) => ingest_collector_outcome(ctx, id, outcome),
         }
         let (window_id, due) = {
             let mut guard = lock_window(window);
@@ -655,8 +696,8 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             })
         };
         match outcome {
-            Outcome::Done(result) => ingest_collector_outcome(window, id, Ok(result)),
-            Outcome::Failed(message) => ingest_collector_outcome(window, id, Err(message)),
+            Outcome::Done(result) => ingest_collector_outcome(ctx, id, Ok(result)),
+            Outcome::Failed(message) => ingest_collector_outcome(ctx, id, Err(message)),
             Outcome::TimedOut => {
                 health::signals().collector(id.as_str(), false);
                 eprintln!("[Collector] {} still running after {}s", id.as_str(), timeout.as_secs());
@@ -688,10 +729,9 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             },
         );
         alert_res.status = "critical".to_string();
-        lock_window(window)
-            .active_mut()
-            .ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
+        ingest_result(ctx, CollectorId::IoaAlerts, &alert_res);
     }
+    flush_events(ctx);
 }
 
 async fn run_sensor_runtime(
@@ -1045,7 +1085,7 @@ async fn run_sensor_runtime(
     ];
 
     let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(config.snapshot_interval_secs)));
-    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(1);
+    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(4);
     let window = Arc::new(Mutex::new(ServiceWindow {
         open: open_window,
         accounted_until_ms: chrono::Utc::now().timestamp_millis(),
@@ -1079,6 +1119,9 @@ async fn run_sensor_runtime(
         spooler: spooler.clone(),
         engine: autonomous_engine.clone(),
         stop: shutdown_rx.clone(),
+        config: config.clone(),
+        sender: sender_tx.clone(),
+        outbox: Mutex::default(),
     });
     let mut cycles = tokio::task::JoinSet::new();
     let sample_secs = config.collection_interval_secs.max(1);
@@ -1216,7 +1259,7 @@ async fn run_sensor_runtime(
         fatal.get_or_insert_with(|| format!("saving the open window failed: {e}"));
     }
     if let Some(handle) = sender_handle {
-        // The channel holds one command, so the send itself can block on a busy sender.
+        // The channel is small, so the send itself can block on a busy sender.
         let _ = tokio::time::timeout(STOP_SENDER_WAIT, async {
             let _ = sender_tx.send(SenderCommand::Shutdown).await;
             let _ = handle.await;

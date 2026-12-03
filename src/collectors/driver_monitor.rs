@@ -60,6 +60,18 @@ impl Collector for DriverMonitorCollector {
             }
         }
 
+        // Every PC has drivers, so an empty list means the query failed. Without this check
+        // all drivers would be reported as unloaded.
+        if drivers.is_empty() {
+            return CollectorResult::failed(
+                self.name(),
+                now,
+                "DriverEnumerationFailed",
+                "EnumDeviceDrivers returned no driver names (access denied or API failure)",
+                QualityFlags { partial: true, ..QualityFlags::default() },
+            );
+        }
+
         let curr_set: HashSet<String> = drivers.iter().map(|s| s.to_ascii_lowercase()).collect();
         let mut events = Vec::new();
         let (mut loaded_cnt, mut unloaded_cnt) = (0usize, 0usize);

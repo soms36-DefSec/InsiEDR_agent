@@ -31,7 +31,8 @@ unsafe impl Sync for EtwSession {}
 
 impl EtwSession {
     pub fn start() -> Result<Self, String> {
-        let (tx, _) = broadcast::channel(1024);
+        // File activity comes in bursts; a small channel would lose process starts with it.
+        let (tx, _) = broadcast::channel(16_384);
 
         // 1. Prepare EVENT_TRACE_PROPERTIES buffer
         // Size must accommodate properties + 2 * MAX_PATH * sizeof(u16)
@@ -43,6 +44,7 @@ impl EtwSession {
             (*p_props).Wnode.BufferSize = buffer_size as u32;
             (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
             (*p_props).Wnode.ClientContext = 1; // QPC timestamp
+            (*p_props).FlushTimer = 1; // seconds; the shortest delay ETW offers
             (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
             (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             (*p_props).LogFileNameOffset = 0;
@@ -68,6 +70,8 @@ impl EtwSession {
             }
             // Re-initialize buffer
             unsafe {
+                (*p_props).Wnode.ClientContext = 1;
+                (*p_props).FlushTimer = 1;
                 (*p_props).Wnode.BufferSize = buffer_size as u32;
                 (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
                 (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
@@ -247,7 +251,13 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
 
     let tx = &*(rec.UserContext as *const broadcast::Sender<EtwEvent>);
 
-    if let Some(event) = parse_event_record(record) {
+    if let Some(mut event) = parse_event_record(record) {
+        // Kernel-Process start events carry no command line, which the IOA rules need.
+        if let EtwEvent::ProcessStart(start) = &mut event {
+            if start.command_line.is_empty() {
+                start.command_line = crate::core::session::query_process_command_line(start.pid).unwrap_or_default();
+            }
+        }
         let _ = tx.send(event);
     }
 }

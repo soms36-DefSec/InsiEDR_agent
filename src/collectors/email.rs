@@ -2,6 +2,7 @@ use super::browser_history::classify_account_tenant;
 use super::{Collector, CollectorId};
 use crate::core::config::AgentConfig;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
+use crate::spool::sqlite_spool::{CursorUpdate, SqliteSpooler};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -11,9 +12,12 @@ use std::sync::{Mutex, OnceLock};
 
 const MAIL_AUDIT_LOG_PATH: &str = r"C:\ProgramData\InsiEDR\mail_audit.jsonl";
 
+const MAIL_CURSOR_SOURCE: &str = "mail-audit";
+
 #[derive(Debug, Default)]
 struct MailAuditCursor {
     byte_offset: u64,
+    loaded: bool,
 }
 
 static MAIL_AUDIT_CURSOR: OnceLock<Mutex<MailAuditCursor>> = OnceLock::new();
@@ -90,6 +94,10 @@ impl EmailCollector {
             let mut events = Vec::new();
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if !line.ends_with('\n') {
+                    break; // still being written; read it next time
+                }
+                cur.byte_offset += line.len() as u64;
                 if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
                     confirmed_sends += 1;
                     let att = val
@@ -111,7 +119,6 @@ impl EmailCollector {
                 }
                 line.clear();
             }
-            cur.byte_offset = reader.stream_position().unwrap_or(meta.len());
             return Some((confirmed_sends, attachment_sends, events));
         }
         None
@@ -130,6 +137,39 @@ impl Collector for EmailCollector {
     }
 
     fn collect(&self) -> CollectorResult {
+        self.collect_with_spool(None, "")
+    }
+
+    fn collect_with_spool(&self, spooler: Option<&SqliteSpooler>, _window_id: &str) -> CollectorResult {
+        // The position is kept in the spool, so a service restart does not resend old mail events.
+        let start_offset = mail_cursor().lock().map(|mut cur| {
+            if !cur.loaded {
+                cur.loaded = true;
+                if let Some(Ok(Some(saved))) = spooler.map(|s| s.load_cursor(MAIL_CURSOR_SOURCE, "default")) {
+                    cur.byte_offset = saved.cursor_value.parse().unwrap_or(0);
+                }
+            }
+            cur.byte_offset
+        });
+        let result = self.collect_mail();
+        if let (Some(spool), Ok(before), Ok(cur)) = (spooler, start_offset, mail_cursor().lock()) {
+            if cur.byte_offset != before {
+                let update = CursorUpdate {
+                    source_id: MAIL_CURSOR_SOURCE,
+                    partition_key: "default",
+                    generation: "default",
+                    cursor_value: &cur.byte_offset.to_string(),
+                    last_event_time: None,
+                };
+                let _ = spool.commit_observation_with_cursor(None, &update, None);
+            }
+        }
+        result
+    }
+}
+
+impl EmailCollector {
+    fn collect_mail(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let clients_detected = Self::discover_email_clients();
         let corporate_domains = AgentConfig::load()

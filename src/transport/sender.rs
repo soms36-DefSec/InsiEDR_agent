@@ -64,6 +64,8 @@ pub struct SenderRuntimeState {
     pub pending_task_results: Vec<TaskResultPayload>,
     /// Consecutive failed heartbeats (Default profile).
     pub heartbeat_failures: u32,
+    /// Event uploads wait until then after a connection problem.
+    pub event_retry_after: Option<TokioInstant>,
 }
 
 impl SenderRuntimeState {
@@ -79,6 +81,7 @@ impl SenderRuntimeState {
             total_windows_packed: 0,
             pending_task_results: Vec::new(),
             heartbeat_failures: 0,
+            event_retry_after: None,
         }
     }
 }
@@ -431,6 +434,106 @@ pub fn build_host_metrics(
     }
 }
 
+/// Envelope for servers without the batch endpoint (`use_batch_ingest = false`).
+#[allow(clippy::too_many_arguments)]
+fn build_legacy_wire(
+    config: &AgentConfig,
+    payload_id: &str,
+    epoch: &str,
+    hostname: &str,
+    username: &str,
+    seq_start: u64,
+    priority: BatchPriority,
+    results: &[CollectorResult],
+) -> Result<(Vec<u8>, bool, String), String> {
+    let created_at = results.first().map(|r| r.collected_at.clone()).unwrap_or_default();
+    let (wire, binary, headers) = match config.serialization_format {
+        SerializationFormat::Json => {
+            let mut payload = TelemetryPayload::with_username(
+                config.agent_id.clone(), hostname.into(), username.into(), payload_id.into(), created_at.clone(),
+            );
+            for result in results {
+                payload.add_collector(result.clone());
+            }
+            let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
+            let (env, headers) = encrypt_wire_bytes_for_config(config, payload_id, &raw, created_at)?;
+            (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
+        }
+        SerializationFormat::Protobuf => {
+            let batch = TelemetryBatch::from_collectors(
+                payload_id.into(), config.agent_id.clone(), epoch.into(), hostname.into(), username.into(),
+                priority, seq_start, results,
+            );
+            let (env, headers) = encrypt_wire_proto_for_config(
+                config, payload_id, &batch.to_protobuf_bytes(), created_at, "", CONTENT_FORMAT_PROTOBUF,
+            )?;
+            (env.encode_to_vec(), true, headers)
+        }
+    };
+    Ok((wire, binary, serde_json::to_string(&headers).map_err(|e| e.to_string())?))
+}
+
+/// Stores event results in the spool, critical ones first. They stay there until the server
+/// confirms them. Returns whether a critical batch was stored.
+pub fn freeze_event_batches(
+    config: &AgentConfig,
+    spooler: &SqliteSpooler,
+    username: &str,
+    results: Vec<CollectorResult>,
+) -> Result<bool, String> {
+    const MAX_BATCH_BYTES: usize = 1024 * 1024;
+    let (critical, normal) = crate::protocol::payload::split_priority_collectors(results);
+    let has_critical = !critical.is_empty();
+    for (priority, items) in [(BatchPriority::Critical, critical), (BatchPriority::Normal, normal)] {
+        let mut batches: Vec<Vec<CollectorResult>> = Vec::new();
+        let mut batch_bytes = 0usize;
+        for mut item in items {
+            if item.hostname.is_empty() {
+                item.hostname = config.hostname.clone();
+            }
+            let bytes = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(1024);
+            match batches.last_mut() {
+                Some(batch)
+                    if batch.len() < config.batch_max_events.max(1) && batch_bytes + bytes <= MAX_BATCH_BYTES =>
+                {
+                    batch_bytes += bytes;
+                    batch.push(item);
+                }
+                _ => {
+                    batch_bytes = bytes;
+                    batches.push(vec![item]);
+                }
+            }
+        }
+        for batch in batches {
+            let batch_id = Uuid::new_v4().to_string();
+            spooler
+                .freeze_wire_for_endpoint(
+                    &batch_id,
+                    batch.len(),
+                    priority.spool_level(),
+                    &[],
+                    None,
+                    config.use_batch_ingest,
+                    |epoch, seq_start| {
+                        if !config.use_batch_ingest {
+                            return build_legacy_wire(
+                                config, &batch_id, epoch, &config.hostname, username, seq_start, priority, &batch,
+                            );
+                        }
+                        build_frozen_batch_wire_for_config(
+                            config, &batch_id, epoch, seq_start, priority, &config.hostname, username, &batch,
+                            None, None,
+                        )
+                        .map(|(wire, is_proto, headers, _, _)| (wire, is_proto, headers))
+                    },
+                )
+                .map_err(|e| format!("event batch not stored: {e}"))?;
+        }
+    }
+    Ok(has_critical)
+}
+
 /// Packs up to `K <= 9` sealed 180-second windows from SQLite into a single atomic recovery
 /// batch strictly within conservative `< 2 MiB` encrypted wire and `< 8 MiB` decoded JSON caps.
 pub fn pack_sealed_windows_for_recovery(
@@ -524,35 +627,10 @@ pub fn pack_sealed_windows_with_control(
             config.use_batch_ingest,
             |epoch, seq_start| {
                 if !config.use_batch_ingest {
-                    let record = &chosen_results[0];
-                    let created_at = record.collected_at.clone();
-                    let (wire, binary, headers) = match config.serialization_format {
-                        SerializationFormat::Json => {
-                            let mut payload = TelemetryPayload::with_username(
-                                config.agent_id.clone(), hostname.into(), username.into(),
-                                batch_id.clone(), created_at.clone(),
-                            );
-                            payload.add_collector(record.clone());
-                            let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
-                            let (env, headers) = encrypt_wire_bytes_for_config(
-                                config, &batch_id, &raw, created_at,
-                            )?;
-                            (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
-                        }
-                        SerializationFormat::Protobuf => {
-                            let batch = TelemetryBatch::from_collectors(
-                                batch_id.clone(), config.agent_id.clone(), epoch.into(),
-                                hostname.into(), username.into(), BatchPriority::Normal,
-                                seq_start, &chosen_results,
-                            );
-                            let (env, headers) = encrypt_wire_proto_for_config(
-                                config, &batch_id, &batch.to_protobuf_bytes(), created_at,
-                                "", CONTENT_FORMAT_PROTOBUF,
-                            )?;
-                            (env.encode_to_vec(), true, headers)
-                        }
-                    };
-                    let headers = serde_json::to_string(&headers).map_err(|e| e.to_string())?;
+                    let (wire, binary, headers) = build_legacy_wire(
+                        config, &batch_id, epoch, hostname, username, seq_start, BatchPriority::Normal,
+                        &chosen_results,
+                    )?;
                     captured_wire_bytes = wire.len() + headers.len();
                     return Ok((wire, binary, headers));
                 }
@@ -1336,7 +1414,32 @@ pub async fn run_unified_sender_loop<F>(
                         ).await;
                         next_heartbeat = TokioInstant::now() + heartbeat_interval(&config);
                     }
-                    Some(SenderCommand::WakeRoutine) => {}
+                    Some(SenderCommand::WakeRoutine) => {
+                        let now = TokioInstant::now();
+                        let waiting = [runtime.throttled_until, runtime.auth_retry_after, runtime.event_retry_after]
+                            .into_iter()
+                            .flatten()
+                            .any(|until| now < until);
+                        // Strict allows one request per slot, so there the slot does the sending.
+                        if waiting || config.egress_profile == EgressProfile::Strict {
+                            continue;
+                        }
+                        for _ in 0..8 {
+                            let (outcome, ctrl) = drain_spool_slice_inner(&config, &spooler, &transport, &state_cache, &mut runtime, None, true).await;
+                            if let Some(d) = ctrl {
+                                apply_control_directive(&config, &spooler, &mut runtime, d);
+                            }
+                            match outcome {
+                                DrainStepOutcome::SentBatch { .. } => continue,
+                                DrainStepOutcome::TransientError { retry_after_ms } => {
+                                    runtime.event_retry_after =
+                                        Some(TokioInstant::now() + Duration::from_millis(retry_after_ms));
+                                }
+                                _ => {}
+                            }
+                            break;
+                        }
+                    }
                     Some(SenderCommand::Shutdown) | None => break,
                 }
             }
@@ -1439,6 +1542,93 @@ mod tests {
             }
             handle.abort();
         }
+    }
+
+    /// Simulated outage: events survive the server being down and an agent restart, then arrive
+    /// once, critical first, with the time the activity happened.
+    #[tokio::test]
+    async fn events_survive_an_outage_and_a_restart_and_keep_their_times() {
+        let dir = std::env::temp_dir().join(format!("insiedr-outage-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spool.db");
+        let mut cfg = AgentConfig::test_default();
+        cfg.use_batch_ingest = true;
+        cfg.serialization_format = SerializationFormat::Json;
+        let result = |name: &str, status: &str, time: &str| {
+            let mut r = CollectorResult::success(
+                name,
+                "2026-12-03T10:00:30.000Z",
+                serde_json::json!({"events": [{"event_time": time}]}),
+                QualityFlags::default(),
+            );
+            r.status = status.to_string();
+            r
+        };
+        let cache = AsyncMutex::new(TelemetryStateCache::new(300));
+        {
+            let spooler = SqliteSpooler::new(&path, 500).unwrap();
+            let results = vec![
+                result("dns-monitor", "success", "2026-12-03T10:00:01.000Z"),
+                result("ioa-alerts", "critical", "2026-12-03T10:00:02.000Z"),
+            ];
+            assert!(freeze_event_batches(&cfg, &spooler, "alice", results).unwrap());
+            let (down, _, handle) = spawn_stub_batch_server(503, |_| "{}".to_string()).await;
+            let transport = InsiTransportClient::new(&format!("http://{down}"));
+            let mut runtime = SenderRuntimeState::new();
+            for _ in 0..3 {
+                drain_spool_slice(&cfg, &spooler, &transport, &cache, &mut runtime, None).await;
+            }
+            assert_eq!(spooler.queue_depth(), 2);
+            handle.abort();
+        }
+
+        let spooler = SqliteSpooler::new(&path, 500).unwrap();
+        let aes = AesGcmEngine::new(&cfg.aes_key_bytes).unwrap();
+        let stored: Vec<(String, String, String)> = spooler
+            .peek_batch(10)
+            .unwrap()
+            .iter()
+            .map(|rec| {
+                let env: serde_json::Value = serde_json::from_str(&rec.envelope_json).unwrap();
+                let plain = aes
+                    .decrypt(env["nonce"].as_str().unwrap(), env["ciphertext"].as_str().unwrap())
+                    .unwrap();
+                let batch: serde_json::Value =
+                    serde_json::from_slice(&zstd::stream::decode_all(plain.as_slice()).unwrap()).unwrap();
+                let event = &batch["events"][0];
+                (
+                    rec.payload_id.clone(),
+                    event["event_type"].as_str().unwrap().to_string(),
+                    event["payload"]["events"][0]["event_time"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!((stored[0].1.as_str(), stored[0].2.as_str()), ("ioa-alerts", "2026-12-03T10:00:02.000Z"));
+        assert_eq!((stored[1].1.as_str(), stored[1].2.as_str()), ("dns-monitor", "2026-12-03T10:00:01.000Z"));
+
+        let received = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log = received.clone();
+        let ids: Vec<String> = stored.iter().map(|s| s.0.clone()).collect();
+        let known = ids.clone();
+        let (up, _, handle) = spawn_stub_batch_server(202, move |req| {
+            let id = known.iter().find(|id| req.contains(id.as_str())).unwrap().clone();
+            log.lock().unwrap().push(id.clone());
+            serde_json::json!({
+                "ok": true, "batch_id": id, "status": "durably_accepted", "accepted_events": 1, "duplicate": false,
+            })
+            .to_string()
+        })
+        .await;
+        let transport = InsiTransportClient::new(&format!("http://{up}"));
+        let mut runtime = SenderRuntimeState::new();
+        for _ in 0..4 {
+            drain_spool_slice(&cfg, &spooler, &transport, &cache, &mut runtime, None).await;
+        }
+        assert_eq!(*received.lock().unwrap(), ids);
+        assert_eq!(spooler.queue_depth(), 0);
+        handle.abort();
+        drop(spooler);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

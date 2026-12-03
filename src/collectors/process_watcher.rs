@@ -402,6 +402,23 @@ pub fn redact_command_line(cmd: &str) -> String {
     out.join(" ")
 }
 
+/// Processes running now. ETW only reports starts, so it cannot give this number.
+fn count_running_processes() -> Option<usize> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut count = 0usize;
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            count += 1;
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        (count > 0).then_some(count)
+    }
+}
+
 pub struct ProcessWatcherCollector;
 
 impl ProcessWatcherCollector {
@@ -477,6 +494,9 @@ impl Collector for ProcessWatcherCollector {
                 }
 
                 processes.push(json!({
+                    "event_id": uuid::Uuid::new_v4().to_string(),
+                    "event_time": start.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "action": "process_start",
                     "pid": start.pid,
                     "ppid": start.parent_pid,
                     "process_guid": p_inst.as_ref().map(|p| p.process_guid.clone()),
@@ -561,7 +581,7 @@ impl Collector for ProcessWatcherCollector {
                     "tunneling_process_count": tunneling_count,
                     "unsigned_process_count": unsigned_count,
                     "cmd_redaction_enabled": redact_enabled,
-                    "process_count": total,
+                    "process_count": count_running_processes(),
                     "etw_realtime_active": true,
                     "processes": processes,
                     "etw_lifecycle_events": {

@@ -15,6 +15,7 @@ struct AuthSample {
     time_unix: i64,
     event_id: u32,
     workstation: Option<String>,
+    logon_type: Option<String>,
 }
 
 static AUTH_RING: OnceLock<Mutex<VecDeque<AuthSample>>> = OnceLock::new();
@@ -97,6 +98,7 @@ impl Collector for ShortTermEdrCollector {
         let mut fail_3600 = 0u32;
         let mut off_hours = 0u32;
         let mut unique_ws_300 = HashSet::new();
+        let mut logon_types_300 = HashSet::new();
 
         if let Ok(mut ring) = auth_ring().lock() {
             for ev in sec.events {
@@ -104,12 +106,15 @@ impl Collector for ShortTermEdrCollector {
                     .strings
                     .get(11)
                     .filter(|s| !s.is_empty() && *s != "-")
-                    .or_else(|| ev.strings.get(5).filter(|s| !s.is_empty() && *s != "-"))
                     .cloned();
+                // Field positions differ between 4624 (success) and 4625 (failure).
+                let type_index = if ev.event_id == EVENT_LOGON_SUCCESS { 8 } else { 10 };
+                let logon_type = ev.strings.get(type_index).cloned();
                 ring.push_back(AuthSample {
                     time_unix: ev.time_generated,
                     event_id: ev.event_id,
                     workstation: ws,
+                    logon_type,
                 });
             }
             while ring.front().is_some_and(|s| s.time_unix < cutoff_3600) {
@@ -117,6 +122,9 @@ impl Collector for ShortTermEdrCollector {
             }
             for s in ring.iter() {
                 let age = now_unix - s.time_unix;
+                if age <= WINDOW_300S {
+                    logon_types_300.extend(s.logon_type.clone());
+                }
                 if s.event_id == EVENT_LOGON_SUCCESS {
                     if age <= WINDOW_3600S {
                         auth_3600 += 1;
@@ -160,7 +168,7 @@ impl Collector for ShortTermEdrCollector {
                 "edr_failed_auth_ratio_window": (fail_ratio_300 * 1000.0).round() / 1000.0,
                 "edr_auth_events_per_minute_window": (auth_per_min_300 * 1000.0).round() / 1000.0,
                 "edr_failed_auth_events_per_minute_window": ((fail_300 as f64 / (WINDOW_300S as f64 / 60.0)) * 1000.0).round() / 1000.0,
-                "edr_unique_logon_type_count_window": ws_count,
+                "edr_unique_logon_type_count_window": logon_types_300.len(),
                 "auth_rate_300s": (auth_per_min_300 * 10000.0).round() / 10000.0,
                 "auth_fail_rate_300s": (fail_ratio_300 * 10000.0).round() / 10000.0,
                 "auth_rate_3600s": (auth_per_min_3600 * 10000.0).round() / 10000.0,

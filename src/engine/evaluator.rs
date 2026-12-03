@@ -53,7 +53,9 @@ impl AutonomousEngine {
                 rule,
                 ps.pid,
                 &ps.image_name,
-                &ps.command_line,
+                // The evidence leaves this PC, so secrets in the command line are removed.
+                &crate::collectors::process_watcher::redact_command_line(&ps.command_line),
+                ps.timestamp,
             );
             return Some(alert);
         }
@@ -67,6 +69,7 @@ impl AutonomousEngine {
             threat.pid,
             &threat.process_name,
             &threat.details,
+            Utc::now(),
         )
     }
 
@@ -78,6 +81,7 @@ impl AutonomousEngine {
             target_pid,
             "decoy-monitor",
             &format!("Canary decoy file tampered: {}", decoy_path),
+            Utc::now(),
         )
     }
 
@@ -87,6 +91,7 @@ impl AutonomousEngine {
         pid: u32,
         process_name: &str,
         evidence: &str,
+        occurred_at: DateTime<Utc>,
     ) -> SecurityAlert {
         let mut action_taken = String::new();
         let mut containment_success = true;
@@ -165,7 +170,7 @@ impl AutonomousEngine {
 
         let alert = SecurityAlert {
             alert_id: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
+            timestamp: occurred_at,
             rule_id: rule.id.to_string(),
             rule_name: rule.name.to_string(),
             mitre_technique: rule.mitre_technique.to_string(),
