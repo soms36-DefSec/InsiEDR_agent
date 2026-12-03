@@ -8,11 +8,13 @@ use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToS
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    GetNamedPipeServerSessionId, WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\InsiEDR-Telemetry-IPC";
@@ -22,47 +24,59 @@ pub struct NamedPipeServer {
     pipe_handle: HANDLE,
 }
 
+/// Read and write without FILE_CREATE_PIPE_INSTANCE, which the generic write right contains.
+/// Whoever holds that right can add an instance and pose as the service.
+const PIPE_CLIENT_ACCESS: u32 = (FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0) & !FILE_CREATE_PIPE_INSTANCE.0;
+const MAX_PIPE_INSTANCES: u32 = 64;
+
 impl NamedPipeServer {
+    /// Adds an instance of the pipe.
     pub fn create(pipe_name: &str) -> Result<Self, String> {
+        Self::create_instance(pipe_name, false)
+    }
+
+    /// Creates the pipe and fails if another program already owns the name.
+    pub fn create_first(pipe_name: &str) -> Result<Self, String> {
+        Self::create_instance(pipe_name, true)
+    }
+
+    fn create_instance(pipe_name: &str, first: bool) -> Result<Self, String> {
         let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
         unsafe {
-            // DACL: Allow Authenticated Users (AU) read/write, Administrators (BA) and SYSTEM (SY) full access
+            // Signed-in users may connect (0x12019b = PIPE_CLIENT_ACCESS). Only the account that runs
+            // the service (OW), administrators and SYSTEM may add instances.
             let mut p_sd = PSECURITY_DESCRIPTOR::default();
-            let sddl = windows::core::w!("D:(A;;GRGW;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)");
-            let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl,
-                SDDL_REVISION_1,
-                &mut p_sd,
-                None,
-            ).is_ok();
-
-            let sa = if has_sd {
-                Some(SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: p_sd.0,
-                    bInheritHandle: BOOL(0),
-                })
+            let sddl = windows::core::w!("D:(A;;0x12019b;;;AU)(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)");
+            // Never fall back to the default permissions.
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut p_sd, None)
+                .map_err(|e| format!("Failed to build pipe permissions: {e}"))?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: p_sd.0,
+                bInheritHandle: BOOL(0),
+            };
+            let open_mode = if first {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
             } else {
-                None
+                PIPE_ACCESS_DUPLEX
             };
 
             let handle = CreateNamedPipeW(
                 PCWSTR::from_raw(wide_name.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                16, // Bounded to 16 concurrent pipe instances to prevent handle/connection exhaustion DoS
+                open_mode,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                MAX_PIPE_INSTANCES, // one per signed-in user, plus short status queries
                 65536,
                 65536,
                 5000,
-                sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+                Some(&sa),
             );
 
-            if !p_sd.0.is_null() {
-                let _ = LocalFree(HLOCAL(p_sd.0));
-            }
-
+            // Read the error before LocalFree can replace it.
+            let error = windows::core::Error::from_win32();
+            let _ = LocalFree(HLOCAL(p_sd.0));
             if handle == INVALID_HANDLE_VALUE {
-                return Err("Failed to create Named Pipe".into());
+                return Err(format!("Failed to create Named Pipe: {error}"));
             }
 
             Ok(Self { pipe_handle: handle })
@@ -189,7 +203,7 @@ impl NamedPipeClient {
             for attempt in 0..3 {
                 let handle = CreateFileW(
                     PCWSTR::from_raw(wide_name.as_ptr()),
-                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    PIPE_CLIENT_ACCESS,
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
@@ -198,7 +212,13 @@ impl NamedPipeClient {
                 );
 
                 match handle {
-                    Ok(h) if h != INVALID_HANDLE_VALUE => return Ok(Self { handle: h }),
+                    Ok(h) if h != INVALID_HANDLE_VALUE => {
+                        let client = Self { handle: h };
+                        if pipe_name == IPC_PIPE_NAME && !client.server_is_a_service() {
+                            return Err("The InsiEDR pipe is not owned by a Windows service".into());
+                        }
+                        return Ok(client);
+                    }
                     Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && attempt < 2 => {
                         let _ = WaitNamedPipeW(PCWSTR::from_raw(wide_name.as_ptr()), 2000);
                         continue;
@@ -213,6 +233,14 @@ impl NamedPipeClient {
             }
             Err("Named Pipe connection timed out".into())
         }
+    }
+
+    /// Services run in session 0, where no signed-in user can start a program. Debug builds also
+    /// accept a service started in a console.
+    fn server_is_a_service(&self) -> bool {
+        let mut session = u32::MAX;
+        let known = unsafe { GetNamedPipeServerSessionId(self.handle, &mut session) }.is_ok();
+        cfg!(debug_assertions) || (known && session == 0)
     }
 
     pub fn send_message(&self, data: &[u8]) -> Result<(), String> {

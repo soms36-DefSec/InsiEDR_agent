@@ -325,6 +325,7 @@ unsafe extern "system" fn prov_display_name(_this: *mut c_void, displayName: *mu
 
 fn notify_service_ipc(event_type: &str, reason: &str, content_len: usize) {
     use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::io::Write;
 
     // Stream notification to InsiEDR agent Named Pipe if available
@@ -342,8 +343,10 @@ fn notify_service_ipc(event_type: &str, reason: &str, content_len: usize) {
     // Fast check: only attempt write if pipe is available, preventing host process delay
     unsafe {
         if windows::Win32::System::Pipes::WaitNamedPipeW(windows::core::w!(r"\\.\pipe\InsiEDR-Telemetry-IPC"), 5).as_bool() {
+            // Write access without the right to create pipe instances, which users do not have.
             if let Ok(mut pipe) = OpenOptions::new()
                 .write(true)
+                .access_mask(0x0012_0112)
                 .open(r"\\.\pipe\InsiEDR-Telemetry-IPC")
             {
                 let _ = pipe.write_all(message.as_bytes());

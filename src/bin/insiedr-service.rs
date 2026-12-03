@@ -829,8 +829,11 @@ async fn run_sensor_runtime(
     // Run the blocking ConnectNamedPipe accept loop on a dedicated OS thread rather than
     // `tokio::task::spawn_blocking`, so Tokio runtime drop on `--once`/service stop cannot hang.
     let keystrokes_policy_enabled = config.keystroke_biometrics_enabled;
-    let initial_pipe_server = insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME)
-        .map_err(|e| format!("Failed creating Session 0 IPC pipe: {e}"))?;
+    // Another program holding the name must not stop collection, so the accept loop keeps trying.
+    let initial_pipe_server =
+        insiedr_core::core::ipc::NamedPipeServer::create_first(insiedr_core::core::ipc::IPC_PIPE_NAME)
+            .map_err(|e| eprintln!("[IPC] Pipe not available yet, possibly held by another program: {e}"))
+            .ok();
     let pipe_shutdown_rx = shutdown_rx.clone();
     std::thread::Builder::new()
         .name("insiedr-ipc-accept".to_string())
@@ -884,18 +887,26 @@ async fn run_sensor_runtime(
             Some((verified_sid, verified_user))
         }
 
-        let mut next_server = Some(initial_pipe_server);
+        let mut name_is_ours = initial_pipe_server.is_some();
+        let mut next_server = initial_pipe_server;
         loop {
             if *pipe_shutdown_rx.borrow() {
                 break;
             }
             let server_res = match next_server.take() {
                 Some(srv) => Ok(srv),
-                None => insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME),
+                None if name_is_ours => {
+                    insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME)
+                }
+                None => insiedr_core::core::ipc::NamedPipeServer::create_first(insiedr_core::core::ipc::IPC_PIPE_NAME),
             };
             match server_res {
                 Ok(server) => {
+                    name_is_ours = true;
                     if server.wait_for_client() {
+                        // Before this instance can close: without any instance the name is free to take.
+                        next_server =
+                            insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME).ok();
                         std::thread::spawn(move || {
                             while let Ok(msg_bytes) = server.read_message() {
                                 if let Ok(msg_str) = std::str::from_utf8(&msg_bytes) {
