@@ -111,6 +111,8 @@ pub struct WmiActivityEvent {
     pub user_name: Option<String>,
     pub namespace: Option<String>,
     pub operation: Option<String>,
+    /// What a permanent subscription (event 5861) runs.
+    pub consumer: Option<String>,
     pub client_machine: Option<String>,
     pub suspicious_lateral: bool,
 }
@@ -170,8 +172,11 @@ pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
     let user_name = extract_tag(xml, "User").or_else(|| extract_tag(xml, "UserName"));
     let namespace = extract_tag(xml, "NamespaceName").or_else(|| extract_tag(xml, "Namespace"));
     let operation = extract_tag(xml, "Operation").or_else(|| extract_tag(xml, "Query"));
-    let client_machine = extract_tag(xml, "ClientMachine");
-    let consumer = extract_tag(xml, "Consumer").unwrap_or_default();
+    let client_machine = extract_tag(xml, "ClientMachine").or_else(|| extract_tag(xml, "MachineName"));
+    // Windows writes this field of event 5861 in capitals.
+    let consumer = extract_tag(xml, "CONSUMER")
+        .or_else(|| extract_tag(xml, "Consumer"))
+        .unwrap_or_default();
     let op_low = operation.as_deref().unwrap_or("").to_ascii_lowercase();
     let cons_low = consumer.to_ascii_lowercase();
 
@@ -208,6 +213,7 @@ pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
         user_name,
         namespace,
         operation,
+        consumer: (!consumer.is_empty()).then_some(consumer),
         client_machine,
         suspicious_lateral,
     })
@@ -540,7 +546,7 @@ mod tests {
         <TimeCreated SystemTime="2026-11-26T10:00:00Z"/></System>
         <UserData><Operation_ESStoConsumerBinding>
           <Namespace>root\subscription</Namespace>
-          <Consumer>CommandLineEventConsumer.Name="EvilTask"</Consumer>
+          <CONSUMER>CommandLineEventConsumer="EvilTask"</CONSUMER>
         </Operation_ESStoConsumerBinding></UserData></Event>"#;
         let ev = parse_wmi_operational_event_xml(xml).expect("parses 5861");
         assert!(ev.suspicious_lateral);

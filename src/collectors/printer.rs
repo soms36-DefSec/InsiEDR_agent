@@ -325,16 +325,17 @@ pub fn parse_print_operational_event_xml(
     let outcome = match win_event_id {
         307 => "completed",
         800 => "submitted",
-        306 | 801 => "canceled",
+        310 => "canceled",
         _ => return None,
     };
 
     // Windows PrintService Event 307 DocumentPrinted carries Param2=DocName, Param3=UserName,
     // Param4=Machine, Param5=PrinterName, Param6=PortName, Param7=SizeBytes, Param8=Pages.
-    // Event 800/801 carry Param1=JobId, Param2=DocName/User depending on schema, fallback cleanly.
+    // Event 310 (deleted) has the printer in Param4. Event 800 (spooling) carries only a JobId.
+    // 306 (printer settings changed) and 801 (printing) are not cancellations.
     let p2 = extract_xml_tag(xml, "Param2");
     let p3 = extract_xml_tag(xml, "Param3");
-    let p5 = extract_xml_tag(xml, "Param5");
+    let p5 = extract_xml_tag(xml, if win_event_id == 310 { "Param4" } else { "Param5" });
     let p6 = extract_xml_tag(xml, "Param6");
     let p7 = extract_xml_tag(xml, "Param7").and_then(|s| s.parse::<u64>().ok());
     let p8 = extract_xml_tag(xml, "Param8").and_then(|s| s.parse::<u64>().ok());
@@ -554,10 +555,10 @@ fn read_print_operational_log_with_spool(
 
         let xpath = if last_record_id > 0 {
             format!(
-                "*[System[(EventID=307 or EventID=800 or EventID=801 or EventID=306) and EventRecordID>{last_record_id}]]\0"
+                "*[System[(EventID=307 or EventID=800 or EventID=310) and EventRecordID>{last_record_id}]]\0"
             )
         } else {
-            "*[System[(EventID=307 or EventID=800 or EventID=801 or EventID=306)]]\0".to_string()
+            "*[System[(EventID=307 or EventID=800 or EventID=310)]]\0".to_string()
         };
         let mut out = query_print_events_for_xpath(api, &channel_w, &xpath, &lookup)?;
 
@@ -574,7 +575,7 @@ fn read_print_operational_log_with_spool(
                         out = query_print_events_for_xpath(
                             api,
                             &channel_w,
-                            "*[System[(EventID=307 or EventID=800 or EventID=801 or EventID=306)]]\0",
+                            "*[System[(EventID=307 or EventID=800 or EventID=310)]]\0",
                             &lookup,
                         )?;
                     }
@@ -752,10 +753,13 @@ mod tests {
         assert_eq!(parsed.pages, Some(7));
         assert_eq!(parsed.size_bytes, Some(524288));
 
-        let xml_801 = r#"<Event><System><EventID>801</EventID><EventRecordID>4413</EventRecordID></System><UserData><DocumentCanceled><Param5>HP LaserJet (redirected 2)</Param5></DocumentCanceled></UserData></Event>"#;
-        let canceled = parse_print_operational_event_xml(xml_801, &map).expect("Event 801 parses");
+        let xml_310 = r#"<Event><System><EventID>310</EventID><EventRecordID>4413</EventRecordID></System><UserData><DocumentDeleted><Param2>Plan.docx</Param2><Param3>alice</Param3><Param4>HP LaserJet (redirected 2)</Param4></DocumentDeleted></UserData></Event>"#;
+        let canceled = parse_print_operational_event_xml(xml_310, &map).expect("Event 310 parses");
         assert_eq!(canceled.outcome, "canceled");
         assert_eq!(canceled.printer_kind, "rdp_redirected");
+        for not_a_cancel in ["801", "306"] {
+            assert!(parse_print_operational_event_xml(&xml_310.replace(">310<", &format!(">{not_a_cancel}<")), &map).is_none());
+        }
         let _ = lookup_storage.pop();
     }
 

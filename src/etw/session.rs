@@ -124,13 +124,13 @@ impl EtwSession {
                 info!("Enabled Microsoft-Windows-DNS-Client ETW provider");
             }
 
-            // Kernel-File Provider: only events with a path (Filename | Create | DeletePath | RenamePath | CreateNewFile)
+            // Kernel-File Provider: only events with a path (Create | DeletePath | RenamePath | CreateNewFile)
             let f_res = EnableTraceEx2(
                 session_handle,
                 &KERNEL_FILE_GUID,
                 1,
                 4,
-                0x1C90,
+                0x1C80,
                 0,
                 0,
                 None,

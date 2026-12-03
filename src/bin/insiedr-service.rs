@@ -598,8 +598,10 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
     for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
         let ts_ms = fio.timestamp.timestamp_millis();
         let ts_iso = fio.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let is_usb = usb_monitor.resolve_path_to_usb(&fio.file_path, Some(&ts_iso)).is_some();
-        let op_mapped = match (is_usb, fio.op) {
+        // A removable drive or a network share.
+        let leaves_pc = fio.file_path.starts_with(r"\\")
+            || usb_monitor.resolve_path_to_usb(&fio.file_path, Some(&ts_iso)).is_some();
+        let op_mapped = match (leaves_pc, fio.op) {
             (true, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::DestinationCreate,
             (true, insiedr_core::etw::types::EtwFileOp::Write) => DataMovementOp::DestinationWrite,
             (true, insiedr_core::etw::types::EtwFileOp::Rename) => DataMovementOp::DestinationRename,

@@ -152,6 +152,16 @@ pub fn ingest_browser_extension_event(
     }
 }
 
+const CHROME_EPOCH_OFFSET_US: i64 = 11_644_473_600 * 1_000_000;
+const MAX_VISIT_EVENTS: usize = 500;
+
+/// The Windows user a profile path under `C:\Users` belongs to.
+fn profile_owner(db_path: &Path) -> Option<String> {
+    let mut parts = db_path.components().map(|c| c.as_os_str().to_string_lossy());
+    parts.find(|p| p.eq_ignore_ascii_case("Users"))?;
+    parts.next().map(|p| p.into_owned())
+}
+
 pub struct BrowserHistoryCollector;
 
 impl BrowserHistoryCollector {
@@ -229,9 +239,17 @@ impl BrowserHistoryCollector {
         if fs::copy(db_path, &tmp_path).is_err() {
             return None;
         }
+        // Firefox keeps its newest visits in the write-ahead log. Applying it needs write access
+        // to the temporary copy.
+        let with_suffix = |path: &Path, suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let _ = fs::copy(with_suffix(db_path, "-wal"), with_suffix(&tmp_path, "-wal"));
         let conn = Connection::open_with_flags(
             &tmp_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok();
         let mut out = Vec::new();
@@ -331,7 +349,9 @@ impl BrowserHistoryCollector {
                 }
             }
         }
-        let _ = fs::remove_file(&tmp_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(with_suffix(&tmp_path, suffix));
+        }
         Some(out)
     }
 }
@@ -365,10 +385,14 @@ impl Collector for BrowserHistoryCollector {
         let mut all_urls = Vec::new();
         let mut after_hours_visits = 0usize;
         let mut profiles_scanned = 0usize;
+        let mut visits_with_time = Vec::new();
         for (kind, path) in &candidates {
             if let Some(visits) = Self::query_profile_visits(kind, path, spooler) {
                 profiles_scanned += 1;
-                for (u, _, after_hr) in visits {
+                let owner = profile_owner(path);
+                for (u, raw_ts, after_hr) in visits {
+                    let offset = if kind == "firefox" { 0 } else { CHROME_EPOCH_OFFSET_US };
+                    visits_with_time.push((u.clone(), raw_ts - offset, kind.clone(), owner.clone()));
                     if after_hr {
                         after_hours_visits += 1;
                     }
@@ -406,6 +430,34 @@ impl Collector for BrowserHistoryCollector {
         let file_sharing_kw = ["drive.google", "onedrive", "dropbox", "mega.nz", "wetransfer", "box.com"];
         let job_search_kw = ["linkedin", "indeed", "glassdoor", "monster", "naukri", "jobsite"];
         let suspicious_tlds = [".ru", ".cn", ".tk", ".xyz", ".top", ".pw"];
+
+        // Visits that matter for a leak or an attack, each with its own time. Only the domain is
+        // sent: the rest of an address can hold personal data or tokens.
+        let visit_events: Vec<serde_json::Value> = visits_with_time
+            .iter()
+            .filter_map(|(url, unix_us, browser, owner)| {
+                let rest = url.trim_start_matches("https://").trim_start_matches("http://");
+                let domain = rest.split('/').next()?.to_lowercase();
+                let category = if file_sharing_kw.iter().any(|k| domain.contains(k)) {
+                    "file_sharing"
+                } else if suspicious_tlds.iter().any(|t| domain.ends_with(t)) {
+                    "suspicious_domain"
+                } else {
+                    return None;
+                };
+                let time = chrono::DateTime::from_timestamp_micros(*unix_us)?;
+                Some(json!({
+                    "event_id": Uuid::new_v4().to_string(),
+                    "event_time": time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "action": "web_visit",
+                    "destination_domain": domain,
+                    "category": category,
+                    "browser": browser,
+                    "user_name": owner,
+                }))
+            })
+            .take(MAX_VISIT_EVENTS)
+            .collect();
 
         let file_sharing_visits = domains
             .iter()
@@ -516,6 +568,7 @@ impl Collector for BrowserHistoryCollector {
                 "cloud_storage_uploads": confirmed_uploads,
                 "browser_paste_events": paste_events_cnt,
                 "extension_events": ext_events,
+                "visit_events": visit_events,
             }),
             QualityFlags {
                 exact: found,

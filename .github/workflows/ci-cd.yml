@@ -78,7 +78,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Controlled activity against the live collectors
-        run: cargo +stable test --locked --test live_collectors -- --ignored --nocapture
+        run: cargo +stable test --locked --test live_collectors -- --ignored --nocapture --test-threads=1
       - name: Audit Cargo.lock
         if: success() || failure()
         run: |

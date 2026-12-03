@@ -78,6 +78,19 @@ pub fn parse_sid_bytes(bytes: &[u8]) -> Option<String> {
     Some(sid_str)
 }
 
+/// Network files appear as `\Device\Mup\server\share\...`, sometimes with redirector parts that
+/// start with `;`. Turns them into `\\server\share\...`; other paths stay as they are.
+fn network_path_to_unc(path: &str) -> String {
+    const MUP: &str = r"\Device\Mup\";
+    match path.get(..MUP.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(MUP) => {
+            let parts: Vec<&str> = path[MUP.len()..].split('\\').filter(|p| !p.starts_with(';')).collect();
+            format!(r"\\{}", parts.join(r"\"))
+        }
+        _ => path.to_string(),
+    }
+}
+
 pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent> {
     if record.is_null() {
         return None;
@@ -99,7 +112,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
     }
 
     // These file events carry no path, and nothing downstream can use them without one.
-    if provider_id == KERNEL_FILE_GUID && !matches!(event_id, 10 | 12 | 26 | 27 | 30) {
+    if provider_id == KERNEL_FILE_GUID && !matches!(event_id, 12 | 26 | 27 | 30) {
         return None;
     }
 
@@ -334,8 +347,9 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         }
     } else if provider_id == KERNEL_FILE_GUID {
         let op = match event_id {
-            10 | 12 | 30 => EtwFileOp::Create,
-            15 => EtwFileOp::Read,
+            30 => EtwFileOp::Create,
+            // 12 is any open, most often for reading. Only 30 means a new file.
+            12 | 15 => EtwFileOp::Read,
             16 => EtwFileOp::Write,
             19 | 27 => EtwFileOp::Rename,
             26 => EtwFileOp::Delete,
@@ -347,7 +361,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             .get("FileName")
             .or_else(|| map.get("OpenPath"))
             .or_else(|| map.get("FilePath"))
-            .map(|v| v.as_string())
+            .map(|v| network_path_to_unc(&v.as_string()))
             .unwrap_or_default();
         let file_key = map.get("FileKey").map(|v| v.as_u64()).unwrap_or(0);
         let file_object = map.get("FileObject").map(|v| v.as_u64()).unwrap_or(0);
@@ -390,6 +404,17 @@ mod tests {
             let id = format!("{id:?}").to_lowercase();
             assert!(listed.lines().any(|l| l.starts_with(name) && l.contains(&id)), "{name} is not {id}");
         }
+    }
+
+    #[test]
+    fn network_paths_become_unc_paths() {
+        assert_eq!(network_path_to_unc(r"\Device\Mup\srv\share\a.txt"), r"\\srv\share\a.txt");
+        assert_eq!(
+            network_path_to_unc(r"\Device\Mup\;LanmanRedirector\;Z:0000000000012345\srv\share\a.txt"),
+            r"\\srv\share\a.txt"
+        );
+        let local = r"\Device\HarddiskVolume3\a.txt";
+        assert_eq!(network_path_to_unc(local), local);
     }
 
     #[test]

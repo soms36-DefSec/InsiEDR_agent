@@ -21,6 +21,8 @@ const BULK_KEYS: &[&str] = &[
     "connections_sample",
     "recent_queries",
     "extension_events",
+    "visit_events",
+    "printer_inventory",
     "changes",
     "persistence_entries",
     "integrity_events",
@@ -86,7 +88,11 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
         CollectorId::Logon => objects(metrics, "recent_events"),
         CollectorId::Network => objects(metrics, "flow_events"),
         CollectorId::DnsMonitor => objects(metrics, "recent_queries"),
-        CollectorId::Http => objects(metrics, "extension_events"),
+        CollectorId::Http => {
+            let mut items = objects(metrics, "extension_events");
+            items.extend(objects(metrics, "visit_events"));
+            items
+        }
         CollectorId::PersistenceMonitor => objects(metrics, "changes"),
         CollectorId::IoaAlerts => objects(metrics, "alerts"),
         CollectorId::MemoryScanner => objects(metrics, "sample_threats"),

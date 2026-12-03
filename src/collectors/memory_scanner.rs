@@ -34,6 +34,9 @@ enum ScanProcessOutcome {
     AccessDenied,
 }
 
+const MAX_SCANNED_PROCESSES: usize = 25;
+const MAX_REPORTED_THREATS: usize = 200;
+
 pub struct MemoryScannerCollector;
 
 impl MemoryScannerCollector {
@@ -245,10 +248,6 @@ impl Collector for MemoryScannerCollector {
                         // Target high-risk candidates, excluding system and self process
                         let is_priority = high_risk_targets.iter().any(|&t| exe_name.contains(t));
                         if is_priority && entry.th32ProcessID > 4 && entry.th32ProcessID != my_pid {
-                            if targets_to_scan.len() >= 25 {
-                                scan_capped = true;
-                                break;
-                            }
                             targets_to_scan.push((entry.th32ProcessID, exe_name));
                         }
 
@@ -259,6 +258,14 @@ impl Collector for MemoryScannerCollector {
                 }
                 let _ = CloseHandle(snapshot);
             }
+        }
+
+        // Windows runs dozens of svchost processes. Scripts and Office come first, so those
+        // cannot use up the limit.
+        targets_to_scan.sort_by_key(|(_, name)| name.contains("svchost"));
+        if targets_to_scan.len() > MAX_SCANNED_PROCESSES {
+            scan_capped = true;
+            targets_to_scan.truncate(MAX_SCANNED_PROCESSES);
         }
 
         let mut all_threats = Vec::new();
@@ -314,7 +321,7 @@ impl Collector for MemoryScannerCollector {
                 if !open_incident_ids.contains(&entry.incident_id) {
                     open_incident_ids.push(entry.incident_id.clone());
                 }
-                if enriched_sample.len() < 10 {
+                if enriched_sample.len() < MAX_REPORTED_THREATS {
                     enriched_sample.push(json!({
                         "event_id": Uuid::new_v4().to_string(),
                         "incident_id": entry.incident_id,
