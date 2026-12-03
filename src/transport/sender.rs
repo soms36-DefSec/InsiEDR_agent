@@ -24,6 +24,7 @@ use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use chrono::Utc;
 use prost::Message;
 use std::collections::HashMap;
+use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -991,6 +992,41 @@ pub async fn drain_spool_slice(
     outcome
 }
 
+/// Address this PC uses to reach the server.
+pub fn resolve_local_ip(server_url: &str) -> String {
+    // Strip scheme and path to extract host[:port]
+    let host_part = server_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("8.8.8.8");
+
+    // Build target: if no port in config, default to 80 for the routing probe
+    let target = if host_part.contains(':') {
+        host_part.to_string()
+    } else {
+        format!("{host_part}:80")
+    };
+
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect(&target).map(|_| s))
+        .and_then(|s| s.local_addr())
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+/// The address changes when a laptop moves between networks. Name resolution can block, so it runs
+/// aside and has a limit; on any problem the address from the service start is used.
+async fn current_local_ip(config: &AgentConfig, status_provider: &HostStatusProvider) -> String {
+    let server_url = config.server_url.clone();
+    let lookup = tokio::task::spawn_blocking(move || resolve_local_ip(&server_url));
+    match tokio::time::timeout(Duration::from_secs(3), lookup).await {
+        Ok(Ok(ip)) if ip != "127.0.0.1" => ip,
+        _ => status_provider.local_ip.clone(),
+    }
+}
+
 /// Sends one heartbeat, applies the server's control reply and returns finished task results.
 async fn send_heartbeat_exchange(
     config: &AgentConfig,
@@ -1003,11 +1039,11 @@ async fn send_heartbeat_exchange(
     let hb_req = HeartbeatRequest {
         agent_id: config.agent_id.clone(),
         hostname: config.hostname.clone(),
-        ip_address: status_provider.local_ip.clone(),
+        ip_address: current_local_ip(config, status_provider).await,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         status: health_status(config, spooler, runtime),
         metrics: host_metrics,
-        config_version: status_provider.config_version.clone(),
+        config_version: crate::engine::policy_matrix::get_active_policy_matrix().policy_version,
     };
     let hb_resp = match transport.send_heartbeat(&hb_req).await {
         Ok(resp) => resp,
@@ -1106,11 +1142,11 @@ pub async fn execute_scheduled_slot<F>(
 
         let piggy_hb = PiggybackedHeartbeat {
             hostname: config.hostname.clone(),
-            ip_address: status_provider.local_ip.clone(),
+            ip_address: current_local_ip(config, status_provider).await,
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             status: health_status(config, spooler, runtime),
             metrics: host_metrics.clone(),
-            config_version: status_provider.config_version.clone(),
+            config_version: crate::engine::policy_matrix::get_active_policy_matrix().policy_version,
         };
         let has_existing_pending = spooler
             .peek_batch(1)
@@ -1221,11 +1257,11 @@ pub async fn execute_scheduled_slot<F>(
             let hb_req = HeartbeatRequest {
                 agent_id: config.agent_id.clone(),
                 hostname: config.hostname.clone(),
-                ip_address: status_provider.local_ip.clone(),
+                ip_address: current_local_ip(config, status_provider).await,
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
                 status: health_status(config, spooler, runtime),
                 metrics: host_metrics,
-                config_version: status_provider.config_version.clone(),
+                config_version: crate::engine::policy_matrix::get_active_policy_matrix().policy_version,
             };
             match transport.send_heartbeat(&hb_req).await {
                 Ok(hb_resp) => {
@@ -1342,6 +1378,9 @@ pub async fn run_unified_sender_loop<F>(
     F: FnMut() -> (Option<f32>, Option<f32>) + Send + 'static,
 {
     let mut runtime = SenderRuntimeState::new();
+    // Results the server has not received yet survive a service restart.
+    runtime.pending_task_results = spooler.load_task_results();
+    let mut stored_results = task_ids(&runtime);
     let phase_offset_secs = phase_offset_secs.into();
     let initial_wait = duration_until_next_slot(
         Utc::now().timestamp_millis(),
@@ -1354,6 +1393,7 @@ pub async fn run_unified_sender_loop<F>(
     let mut next_heartbeat = TokioInstant::now() + first_heartbeat_delay(&config);
 
     loop {
+        store_task_results(&spooler, &runtime, &mut stored_results);
         let now_inst = TokioInstant::now();
         let sleep_dur = next_slot.saturating_duration_since(now_inst);
         tokio::select! {
@@ -1461,6 +1501,22 @@ pub async fn run_unified_sender_loop<F>(
                     Some(SenderCommand::Shutdown) | None => break,
                 }
             }
+        }
+    }
+    store_task_results(&spooler, &runtime, &mut stored_results);
+}
+
+fn task_ids(runtime: &SenderRuntimeState) -> Vec<String> {
+    runtime.pending_task_results.iter().map(|r| r.task_id.clone()).collect()
+}
+
+/// Writes the waiting results only when the list changed.
+fn store_task_results(spooler: &SqliteSpooler, runtime: &SenderRuntimeState, stored: &mut Vec<String>) {
+    let current = task_ids(runtime);
+    if current != *stored {
+        match spooler.save_task_results(&runtime.pending_task_results) {
+            Ok(()) => *stored = current,
+            Err(e) => eprintln!("[Sender] Could not store task results: {e}"),
         }
     }
 }

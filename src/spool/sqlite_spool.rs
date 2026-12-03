@@ -1,5 +1,6 @@
 use crate::core::window::{SealedWindowRecord, WindowReducerState};
 use crate::crypto::aesgcm::AesGcmEngine;
+use crate::protocol::heartbeat::TaskResultPayload;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -578,6 +579,38 @@ impl SqliteSpooler {
         )?;
         tx.commit()?;
         Ok(new_gen)
+    }
+
+    /// Task results waiting for the server, encrypted because they can contain case evidence.
+    pub fn save_task_results(&self, results: &[TaskResultPayload]) -> SqlResult<()> {
+        if results.is_empty() {
+            self.db().execute("DELETE FROM agent_meta WHERE name = 'pending_task_results'", [])?;
+            return Ok(());
+        }
+        let plain = serde_json::to_vec(results)
+            .map_err(|e| rusqlite::Error::InvalidParameterName(format!("task results serialize error: {e}")))?;
+        let (nonce, cipher) = self.encrypt_local(&plain)?;
+        self.db().execute(
+            "INSERT INTO agent_meta (name, value) VALUES ('pending_task_results', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![format!("{nonce}:{cipher}")],
+        )?;
+        Ok(())
+    }
+
+    /// Empty if nothing is waiting or the stored results cannot be read any more.
+    pub fn load_task_results(&self) -> Vec<TaskResultPayload> {
+        let stored: Option<String> = self
+            .db()
+            .query_row("SELECT value FROM agent_meta WHERE name = 'pending_task_results'", [], |r| r.get(0))
+            .optional()
+            .unwrap_or_default();
+        stored
+            .as_deref()
+            .and_then(|value| value.split_once(':'))
+            .and_then(|(nonce, cipher)| self.decrypt_local(nonce, cipher).ok())
+            .and_then(|plain| serde_json::from_slice(&plain).ok())
+            .unwrap_or_default()
     }
 
     pub fn ensure_epoch(&self) -> SqlResult<String> {

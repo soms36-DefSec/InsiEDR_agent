@@ -37,11 +37,10 @@ use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    execute_scheduled_slot, freeze_event_batches, run_unified_sender_loop, HostStatusProvider, SenderCommand,
+    execute_scheduled_slot, freeze_event_batches, resolve_local_ip, run_unified_sender_loop, HostStatusProvider, SenderCommand,
     SenderRuntimeState,
 };
 use std::env;
-use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -89,29 +88,6 @@ static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 /// Resolves the machine's outbound LAN IP by probing a UDP route to the server.
 /// No packet is actually sent — this is a routing-table lookup trick (zero network traffic).
-fn resolve_local_ip(server_url: &str) -> String {
-    // Strip scheme and path to extract host[:port]
-    let host_part = server_url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or("8.8.8.8");
-
-    // Build target: if no port in config, default to 80 for the routing probe
-    let target = if host_part.contains(':') {
-        host_part.to_string()
-    } else {
-        format!("{host_part}:80")
-    };
-
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect(&target).map(|_| s))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
-}
-
 fn get_process_memory_mb() -> Option<f32> {
     unsafe {
         let mut pmc = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
@@ -526,6 +502,47 @@ fn ingest_result(ctx: &CycleContext, id: CollectorId, result: &CollectorResult) 
             .unwrap_or_else(|e| e.into_inner())
             .extend(insiedr_core::collectors::event_view::event_results(id, result));
     }
+    // These sources remember how far they were read, so a crash before storing would skip the
+    // events for good. Alerts must not wait for slower collectors either.
+    let store_now = result.status == "critical"
+        || matches!(
+            id,
+            CollectorId::Logon
+                | CollectorId::LsassMonitor
+                | CollectorId::WmiActivity
+                | CollectorId::PrintMonitor
+                | CollectorId::EmailMonitor
+                | CollectorId::Http
+        );
+    if store_now {
+        flush_events(ctx);
+    }
+}
+
+/// Alerts are found the moment a process starts. This moves them from memory into the spool.
+fn store_ioa_alerts(ctx: &CycleContext) {
+    let alerts = ctx.engine.drain_alerts();
+    if alerts.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut result = CollectorResult::success(
+        "ioa-alerts",
+        &now,
+        serde_json::json!({
+            "alert_count": alerts.len(),
+            "threats_detected": alerts.len(),
+            "alerts": serde_json::to_value(&alerts).unwrap_or_else(|_| serde_json::json!([])),
+        }),
+        QualityFlags {
+            exact: true,
+            partial: false,
+            elevated: true,
+            heuristic: false,
+        },
+    );
+    result.status = "critical".to_string();
+    ingest_result(ctx, CollectorId::IoaAlerts, &result);
 }
 
 /// Stores the cycle's events durably, then asks the sender to deliver them.
@@ -723,29 +740,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
         }
     }
 
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ioa_alerts = ctx.engine.drain_alerts();
-    if !ioa_alerts.is_empty() {
-        let alerts_count = ioa_alerts.len();
-        let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
-        let mut alert_res = CollectorResult::success(
-            "ioa-alerts",
-            &now,
-            serde_json::json!({
-                "alert_count": alerts_count,
-                "threats_detected": alerts_count,
-                "alerts": alerts_json,
-            }),
-            QualityFlags {
-                exact: true,
-                partial: false,
-                elevated: true,
-                heuristic: false,
-            },
-        );
-        alert_res.status = "critical".to_string();
-        ingest_result(ctx, CollectorId::IoaAlerts, &alert_res);
-    }
+    store_ioa_alerts(ctx);
     flush_events(ctx);
 }
 
@@ -1247,6 +1242,7 @@ async fn run_sensor_runtime(
             _ = shutdown_rx.changed() => break,
             _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) => continue,
             _ = checkpoint.tick() => {
+                store_ioa_alerts(&cycle_ctx);
                 let mut guard = lock_window(&window);
                 if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()) {
                     eprintln!("[Window] Checkpoint write warning: {e}");
@@ -1290,6 +1286,8 @@ async fn run_sensor_runtime(
         eprintln!("[Collector] Collection still running at shutdown; saving the window without it");
         lock_window(&window).open.add_gap_reason("shutdown_during_collection");
     }
+    store_ioa_alerts(&cycle_ctx);
+    flush_events(&cycle_ctx);
 
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
     let saved = {
