@@ -357,9 +357,8 @@ pub fn read_volume_with_cursor(
                 )?;
                 cursor = next;
             }
-            if cursor < end {
-                return Err("USN backlog exceeded read budget".into());
-            }
+            // A backlog above the read budget continues from here next time. Failing instead would
+            // lose the position and repeat the same part until Windows discards it.
             Ok(UsnVolumeDelta {
                 bookmark: Bookmark {
                     journal_id,
@@ -541,9 +540,8 @@ impl UsnCollector {
             }
         }
 
-        if gap {
-            days.clear();
-        }
+        // A gap on one volume does not make the deletions counted on the others wrong. The result
+        // is marked partial, so the counts read as "at least".
         CollectorResult::success(
             self.name(),
             now,

@@ -57,19 +57,22 @@ fn check(
 
 static PASSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Rust prints `test name ... ` without a line end, so each line starts with one of its own.
 /// GitHub shows `::` lines as annotations on the run, but at most ten of a kind per step, so
 /// passes are collected into one.
 fn report(passed: bool, text: &str) {
     if passed {
         PASSED.lock().unwrap().push(text.to_string());
     } else {
-        println!("::error title=Live collectors::{text}");
+        println!("
+::error title=Live collectors::{text}");
     }
 }
 
 fn report_passed() {
     let passed = std::mem::take(&mut *PASSED.lock().unwrap());
-    println!("::notice title=Live collectors::PASSED {}: {}", passed.len(), passed.join(" | "));
+    println!("
+::notice title=Live collectors::PASSED {}: {}", passed.len(), passed.join(" | "));
 }
 
 fn pause(secs: u64) {
@@ -373,14 +376,16 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
 
     // Clipboard needs a desktop session.
     if insiedr_core::core::session::is_session_zero() {
-        println!("::notice title=Live collectors::clipboard: skipped, no desktop session here");
+        println!("
+::notice title=Live collectors::clipboard: skipped, no desktop session here");
     } else {
         let clipboard = ClipboardCollector::new();
         let _ = clipboard.collect();
         let _ = powershell("Set-Clipboard -Value 'insiedr live test'");
         let seen = clipboard.collect().metrics;
         if seen["clipboard_sequence"] == 0 {
-            println!("::notice title=Live collectors::clipboard: skipped, no clipboard access here");
+            println!("
+::notice title=Live collectors::clipboard: skipped, no clipboard access here");
         } else {
             expect(seen["clipboard_changes"].as_u64() >= Some(1), format!("clipboard: {seen}"));
         }
@@ -405,7 +410,8 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
         of(plain.id()).is_empty(),
         format!("ordinary PowerShell is not a threat: {:?}", of(plain.id()).iter().map(|t| &t["threat_type"]).collect::<Vec<_>>()),
     );
-    println!("::notice title=Live collectors::memory scan totals: {}", {
+    println!("
+::notice title=Live collectors::memory scan totals: {}", {
         let mut totals = scan.metrics.clone();
         if let Some(map) = totals.as_object_mut() {
             map.retain(|_, v| v.is_number() || v.is_boolean());
@@ -438,7 +444,8 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
         10_000,
     );
     if !made.status.success() || !made.stderr.is_empty() {
-        println!("::warning title=Live collectors::WMI setup: {}", String::from_utf8_lossy(&made.stderr).replace(['\r', '\n'], " "));
+        println!("
+::warning title=Live collectors::WMI setup: {}", String::from_utf8_lossy(&made.stderr).replace(['\r', '\n'], " "));
     }
 
     // Printing to a file through a text-only printer.
@@ -474,7 +481,8 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
         let _ = powershell("Remove-Printer -Name 'InsiEDRLive'");
     } else {
         println!(
-            "::notice title=Live collectors::printing: skipped, no test printer here: {}",
+            "
+::notice title=Live collectors::printing: skipped, no test printer here: {}",
             String::from_utf8_lossy(&setup.stderr).replace(['\r', '\n'], " ").chars().take(200).collect::<String>()
         );
     }
@@ -493,7 +501,8 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
             Ok(handle) => {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
             }
-            Err(e) => println!("::notice title=Live collectors::LSASS refused the open: {e}"),
+            Err(e) => println!("
+::notice title=Live collectors::LSASS refused the open: {e}"),
         }
     }
     pause(3);
