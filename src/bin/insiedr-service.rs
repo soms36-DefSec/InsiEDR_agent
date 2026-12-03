@@ -84,6 +84,7 @@ const STOP_WAIT_HINT_MS: u32 = 30_000;
 static SCM_MANAGED: AtomicBool = AtomicBool::new(false);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 static SCM_STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
+const CONFIG_SEAL_DELAY: Duration = Duration::from_secs(600);
 static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
 /// Resolves the machine's outbound LAN IP by probing a UDP route to the server.
@@ -377,6 +378,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         print_version();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--unseal-config") {
+        // Before going back to a version that cannot read encrypted values.
+        let path = std::path::Path::new(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
+        match AgentConfig::convert_secrets_on_disk(path, false) {
+            Ok(changed) => println!("[Config] {changed} secret(s) are stored in plain text again"),
+            Err(e) => {
+                eprintln!("[Config] {e}");
+                std::process::exit(1);
+            }
+        }
         return Ok(());
     }
     if args.iter().any(|a| a == "--self-check") {
@@ -757,6 +770,19 @@ async fn run_sensor_runtime(
 
     let config = AgentConfig::load()?;
     AgentConfig::set_shared(&config);
+    let production_config = std::path::PathBuf::from(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
+    if !once_mode && config.active_config_path().as_ref() == Some(&production_config) {
+        tokio::spawn(async move {
+            // An update that fails is rolled back within minutes to a version that may not be
+            // able to read encrypted values.
+            tokio::time::sleep(CONFIG_SEAL_DELAY).await;
+            match AgentConfig::convert_secrets_on_disk(&production_config, true) {
+                Ok(0) => {}
+                Ok(changed) => println!("[Config] Encrypted {changed} secret(s) in the configuration file"),
+                Err(e) => eprintln!("[Config] Secrets stay in plain text: {e}"),
+            }
+        });
+    }
     insiedr_core::control::isolate::resume_after_restart();
     println!("[Config] Agent ID  : {}", config.agent_id);
     println!("[Config] Server URL: {}", config.server_url);

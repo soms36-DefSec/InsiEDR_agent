@@ -52,6 +52,19 @@ checks the signature, replaces the program, tests it and restores the previous o
 `--rollback <target>` restores it by hand. With `ed25519_public_key_hex` configured, only updates signed
 with that publisher key are accepted. The agent does not download updates by itself.
 
+## Secrets in the configuration file
+
+Ten minutes after the service starts, it encrypts `aes_key_base64`, `agent_token` and `enrollment_token`
+for this PC (values starting with `dpapi:`). To change one, write the plain value or run `install.bat`
+with the option; the service encrypts it again.
+
+- Any program on the same PC could decrypt the values, so the folder permissions still matter. Encryption
+  protects backups and copied disks.
+- Do not clone a PC with the agent configured. The copy may not be able to decrypt the values, and it
+  would use the same identity.
+- Before going back to an agent older than this feature, stop the service and run
+  `insiedr-service.exe --unseal-config`.
+
 ## Remove a PC
 
 1. Wait until the PC has sent its data (`queue_depth` 0 in the diagnostics report).

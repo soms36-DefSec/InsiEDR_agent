@@ -25,7 +25,8 @@ impl std::fmt::Display for DpapiError {
 impl std::error::Error for DpapiError {}
 
 /// Encrypts bytes using Windows DPAPI machine master key.
-/// Only processes with LocalSystem / Administrative access on this machine can decrypt.
+/// Any process on this PC can decrypt the result, so file permissions still matter. It protects
+/// copies that leave the PC, such as backups and stolen disk images.
 pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, DpapiError> {
     unsafe {
         let in_blob = CRYPT_INTEGER_BLOB {

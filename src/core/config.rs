@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -152,6 +152,28 @@ pub struct AgentConfig {
 }
 
 static SHARED: RwLock<Option<Arc<AgentConfig>>> = RwLock::new(None);
+/// Serializes changes to the configuration file.
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+
+pub const PRODUCTION_CONFIG_PATH: &str = r"C:\ProgramData\InsiEDR\agent_config.json";
+const SECRET_FIELDS: [&str; 3] = ["aes_key_base64", "agent_token", "enrollment_token"];
+/// Marks a value encrypted with Windows DPAPI for this PC.
+const SEALED_PREFIX: &str = "dpapi:";
+
+fn seal_secret(plain: &str) -> Result<String, String> {
+    let sealed = crate::crypto::dpapi::dpapi_protect(plain.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(format!("{SEALED_PREFIX}{}", STANDARD.encode(sealed)))
+}
+
+/// Returns a plain value unchanged and a sealed one decrypted.
+fn unseal_secret(value: &str) -> Result<String, String> {
+    let Some(sealed) = value.trim().strip_prefix(SEALED_PREFIX) else {
+        return Ok(value.to_string());
+    };
+    let bytes = STANDARD.decode(sealed).map_err(|e| e.to_string())?;
+    let plain = crate::crypto::dpapi::dpapi_unprotect(&bytes).map_err(|e| e.to_string())?;
+    String::from_utf8(plain).map_err(|e| e.to_string())
+}
 
 /// True for a base64 value that decodes to a 32-byte key.
 pub fn is_valid_aes_key(b64: &str) -> bool {
@@ -213,6 +235,20 @@ impl AgentConfig {
                         break;
                     }
                 }
+            }
+        }
+
+        for (name, field) in [
+            ("aes_key_base64", &mut file_cfg.aes_key_base64),
+            ("agent_token", &mut file_cfg.agent_token),
+            ("enrollment_token", &mut file_cfg.enrollment_token),
+        ] {
+            if let Some(value) = field.as_deref() {
+                // Stop here rather than go on without it: that would enroll this PC again or
+                // send data the server cannot read.
+                *field = Some(unseal_secret(value).map_err(|e| {
+                    format!("Cannot decrypt {name}. It was encrypted on another PC or Windows installation: {e}")
+                })?);
             }
         }
 
@@ -554,6 +590,40 @@ impl AgentConfig {
         }
     }
 
+    /// Encrypts (`seal`) or decrypts the secrets in a configuration file. Returns how many changed.
+    pub fn convert_secrets_on_disk(config_path: &std::path::Path, seal: bool) -> Result<usize, String> {
+        let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = fs::read_to_string(config_path).map_err(|e| format!("Cannot read configuration: {e}"))?;
+        // A generic value keeps settings this version does not know.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Cannot parse configuration: {e}"))?;
+        let mut changed = 0;
+        for field in SECRET_FIELDS {
+            let Some(value) = json.get(field).and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            if value.trim().is_empty() || value.trim().starts_with(SEALED_PREFIX) == seal {
+                continue;
+            }
+            json[field] = serde_json::Value::String(if seal { seal_secret(&value)? } else { unseal_secret(&value)? });
+            changed += 1;
+        }
+        if changed > 0 {
+            let stage = config_path.with_extension("json.seal_tmp");
+            let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+            fs::write(&stage, text).map_err(|e| format!("Cannot write configuration: {e}"))?;
+            crate::core::updater::replace_file_atomically(&stage, config_path, None)?;
+        }
+        if seal {
+            // Left by an earlier credential rotation, with the same secrets in plain text.
+            let backup = config_path.with_extension("json.lkg.bak");
+            if fs::read_to_string(&backup).is_ok_and(|text| !text.contains(SEALED_PREFIX)) {
+                fs::remove_file(&backup).map_err(|e| format!("Cannot remove the old plain-text backup: {e}"))?;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Atomically persists a newly rotated bearer token/key_id to a config file
     /// without altering or dropping any locally spooled sealed windows.
     pub fn rotate_credentials_on_disk(
@@ -562,6 +632,7 @@ impl AgentConfig {
         new_key_id: Option<&str>,
         new_aes_key_base64: Option<&str>,
     ) -> Result<(), String> {
+        let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg_obj: ConfigFile = if config_path.exists() {
             let raw = fs::read_to_string(config_path)
                 .map_err(|e| format!("Failed reading config for rotation: {e}"))?;
@@ -570,14 +641,20 @@ impl AgentConfig {
         } else {
             ConfigFile::default()
         };
+        // New secrets are stored the way the file already stores them.
+        let sealed = [&cfg_obj.aes_key_base64, &cfg_obj.agent_token, &cfg_obj.enrollment_token]
+            .into_iter()
+            .flatten()
+            .any(|value| value.starts_with(SEALED_PREFIX));
+        let store = |plain: &str| if sealed { seal_secret(plain) } else { Ok(plain.to_string()) };
         if let Some(tok) = new_agent_token {
-            cfg_obj.agent_token = Some(tok.to_string());
+            cfg_obj.agent_token = Some(store(tok)?);
         }
         if let Some(kid) = new_key_id {
             cfg_obj.key_id = Some(kid.to_string());
         }
         if let Some(aes) = new_aes_key_base64 {
-            cfg_obj.aes_key_base64 = Some(aes.to_string());
+            cfg_obj.aes_key_base64 = Some(store(aes)?);
         }
         if let Some(parent) = config_path.parent() {
             if !parent.as_os_str().is_empty() {
