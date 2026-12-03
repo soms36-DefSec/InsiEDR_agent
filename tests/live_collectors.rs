@@ -40,15 +40,23 @@ fn check(
             let time = DateTime::parse_from_rfc3339(event["event_time"].as_str().unwrap_or("")).unwrap();
             let off_ms = (time.with_timezone(&Utc) - began).num_milliseconds();
             if off_ms.abs() <= tolerance_ms {
-                println!("[live] PASS {what}: {off_ms} ms from the activity");
+                report(true, &format!("{what}: {off_ms} ms from the activity"));
                 return;
             }
             format!("{what}: event time is {off_ms} ms off")
         }
-        other => format!("{what}: expected 1 event, got {} of {}", other.len(), events.len()),
+        other => {
+            let sample: String = serde_json::to_string(other).unwrap().chars().take(700).collect();
+            format!("{what}: expected 1 event, got {} of {}: {sample}", other.len(), events.len())
+        }
     };
-    println!("[live] FAIL {outcome}");
+    report(false, &outcome);
     failures.push(outcome);
+}
+
+/// GitHub shows these lines as annotations on the run.
+fn report(passed: bool, text: &str) {
+    println!("::{} title=Live collectors::{text}", if passed { "notice" } else { "error" });
 }
 
 fn pause(secs: u64) {
@@ -182,7 +190,7 @@ fn controlled_activity_is_reported_once_with_its_real_time() {
             && e["remote_addr"] == format!("127.0.0.1:{port}")
             && e["pid"].as_u64() == Some(u64::from(std::process::id()))
     });
-    println!("[live] {} network connection", if opened { "PASS" } else { "FAIL" });
+    report(opened, "network connection");
     if !opened {
         failures.push("network connection not reported".to_string());
     }
@@ -194,7 +202,7 @@ fn controlled_activity_is_reported_once_with_its_real_time() {
     }
     let alerts = serde_json::to_value(engine.drain_alerts()).unwrap();
     let hit = alerts.as_array().unwrap().iter().any(|a| a["rule_id"] == "IOA-004");
-    println!("[live] {} IOA-004 on a real process", if hit { "PASS" } else { "FAIL" });
+    report(hit, "IOA-004 on a real process");
     if !hit {
         failures.push("IOA-004 did not fire on a real process".to_string());
     }

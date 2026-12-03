@@ -118,6 +118,20 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
                 rename(event, "name", "query_name");
                 rename(event, "type", "query_type");
                 rename(event, "results", "query_results");
+                event.insert("event_action".into(), json!("dns_query"));
+            }
+        }
+        CollectorId::IoaAlerts => {
+            for event in &mut events {
+                rename(event, "offending_pid", "pid");
+                event.insert("event_action".into(), json!("ioa_alert"));
+            }
+        }
+        CollectorId::LsassMonitor => {
+            for event in &mut events {
+                rename(event, "source_process", "process_name");
+                rename(event, "actor_user", "user_name");
+                event.insert("event_action".into(), json!("lsass_access"));
             }
         }
         CollectorId::ProcessWatcher => {
@@ -257,6 +271,10 @@ mod tests {
         let dns = view(CollectorId::DnsMonitor, json!({"recent_queries": [{"name": "example.com"}]}));
         assert_eq!(dns[0].metrics["events"][0]["query_name"], "example.com");
         assert!(dns[0].metrics["events"][0].get("name").is_none());
+
+        let ioa = view(CollectorId::IoaAlerts, json!({"alerts": [{"offending_pid": 77}]}));
+        assert_eq!(ioa[0].metrics["events"][0]["pid"], 77);
+        assert_eq!(ioa[0].metrics["events"][0]["event_action"], "ioa_alert");
     }
 
     #[test]
