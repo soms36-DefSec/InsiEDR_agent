@@ -59,7 +59,7 @@ windows = { version = "0.58", features = [
 
 # Cryptography & Key Management
 ring = "0.17"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 base64 = "0.22"
 zeroize = { version = "1.8", features = ["derive"] }
 sha2 = "0.10"
