@@ -14,6 +14,9 @@ use rusqlite::Connection;
 type HmacSha256 = Hmac<Sha256>;
 
 const MAX_MEMORY_LEDGER_ENTRIES: usize = 10_000;
+/// A signed task without an expiry can be sent again once the agent forgets it. Rows are small,
+/// so they are kept for more than a year.
+const LEDGER_RETENTION_DAYS: i64 = 400;
 
 struct MemoryTaskLedger {
     order: VecDeque<String>,
@@ -166,7 +169,7 @@ pub fn check_task_ledger(task_id: &str) -> Option<(i32, String)> {
 pub fn record_task_in_progress(task_id: &str, command: &str) -> Result<(), String> {
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
-    let expires = (now + chrono::Duration::days(7)).to_rfc3339();
+    let expires = (now + chrono::Duration::days(LEDGER_RETENTION_DAYS)).to_rfc3339();
 
     if let Some(conn) = get_db_conn() {
         let _ = conn.execute(
@@ -187,7 +190,7 @@ pub fn record_task_in_progress(task_id: &str, command: &str) -> Result<(), Strin
 pub fn record_task_completed(task_id: &str, command: &str, exit_code: i32, message: &str) {
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
-    let expires = (now + chrono::Duration::days(7)).to_rfc3339();
+    let expires = (now + chrono::Duration::days(LEDGER_RETENTION_DAYS)).to_rfc3339();
     let status = if exit_code == 0 { "completed" } else { "failed" };
 
     if let Some(conn) = get_db_conn() {
@@ -203,7 +206,7 @@ pub fn record_task_completed(task_id: &str, command: &str, exit_code: i32, messa
             rusqlite::params![task_id, command, status, exit_code, message, now_str, expires],
         );
 
-        // Prune expired ledger entries (older than 7 days)
+        // Prune expired ledger entries
         let _ = conn.execute("DELETE FROM task_ledger WHERE expires_at < ?1;", rusqlite::params![now_str]);
     }
 
@@ -245,6 +248,17 @@ pub fn execute_remote_task_with_context(
     };
     if let Err(e) = verify_task_signature(task, key) {
         return (5, format!("Remote task signature rejection: {e}"));
+    }
+
+    // Any signed task may carry an expiry. Case evidence reports its own, more detailed error.
+    if task.command != "retrieve_case_evidence" {
+        if let Some(raw) = task.params.get("expires_at").and_then(|v| v.as_str()) {
+            match chrono::DateTime::parse_from_rfc3339(raw) {
+                Ok(expiry) if expiry.with_timezone(&chrono::Utc) > chrono::Utc::now() => {}
+                Ok(_) => return (6, format!("Remote task expired at {raw}")),
+                Err(e) => return (2, format!("Invalid expires_at '{raw}': {e}")),
+            }
+        }
     }
 
     // 2. Replay Prevention & Idempotent Result Retrieval

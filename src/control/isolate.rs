@@ -40,6 +40,21 @@ pub fn schedule_auto_rollback(timeout_secs: u64) {
     });
 }
 
+/// Call once at service start. A restart loses the release timer while the firewall rules stay,
+/// which would leave the PC cut off for good.
+pub fn resume_after_restart() {
+    let isolated = Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", "name=InsiEDR_Isolation_AllowServer"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if isolated {
+        eprintln!("[Failsafe] This PC is still isolated from before the restart; the release timer starts again");
+        ISOLATION_ACTIVE.store(true, Ordering::SeqCst);
+        schedule_auto_rollback(600);
+    }
+}
+
 /// Isolates the endpoint network by setting default-drop outbound policy and allowing only InsiEDR server traffic.
 pub fn isolate_host(server_target: &str) -> Result<(), String> {
     let target_ip = extract_ip_or_host(server_target);
@@ -56,7 +71,7 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
             .ok()
             .and_then(|mut addrs| addrs.next())
             .map(|sa| sa.ip().to_string())
-            .unwrap_or_else(|| "127.0.0.1".to_string())
+            .ok_or_else(|| format!("Cannot resolve server '{target_ip}'; isolating now would cut it off too"))?
     };
 
     // 1. Delete prior isolation rules if present

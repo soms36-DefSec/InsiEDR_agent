@@ -443,7 +443,7 @@ impl Collector for ProcessWatcherCollector {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tunneling_names = ["ngrok", "ssh", "plink", "localtunnel", "chisel", "frpc"];
         let hub = EtwCollectorHub::global();
-        let redact_enabled = AgentConfig::load()
+        let redact_enabled = AgentConfig::shared()
             .map(|c| c.redact_command_lines)
             .unwrap_or(true);
 
@@ -592,7 +592,6 @@ impl Collector for ProcessWatcherCollector {
                     "lifecycle_details": {
                         "starts": starts,
                         "stops": stops,
-                        "image_loads": images,
                     }
                 }),
                 QualityFlags {

@@ -172,8 +172,8 @@ impl EmailCollector {
     fn collect_mail(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let clients_detected = Self::discover_email_clients();
-        let corporate_domains = AgentConfig::load()
-            .map(|c| c.corporate_domains)
+        let corporate_domains = AgentConfig::shared()
+            .map(|c| c.corporate_domains.clone())
             .unwrap_or_default();
 
         let mut feature_quality = BTreeMap::new();

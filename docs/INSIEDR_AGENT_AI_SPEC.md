@@ -1,7 +1,7 @@
 # InsiEDR-Agent: Specific AI Engineering & Prompt Guidebook
 > **Codebase**: `d:\Projects\AISH\InsiEDR-agent`  
 > **Tech Stack**: Rust 2021, Windows API (`windows` crate v0.58), `tokio`, `rusqlite` (WAL), `ring` / `x25519-dalek` (HPKE), `reqwest` (rustls)  
-> **Binaries**: `insiedr-service.rs` (Windows Service), `insiedr-broker.rs` (IPC Broker), `insiedr-watchdog.rs` (Watchdog), `crates/insiedr-amsi` (AMSI Provider)
+> **Binaries**: `insiedr-service.rs` (Windows Service), `insiedr-broker.rs` (IPC Broker), `insiedr-updater.rs` (Updater and health check), `crates/insiedr-amsi` (AMSI Provider)
 
 ---
 
@@ -14,8 +14,6 @@ src/
 ├── bin/
 │   ├── insiedr-service.rs       # Primary Windows Service entry point & event dispatch
 │   ├── insiedr-broker.rs        # IPC communication broker between service & collectors
-│   ├── insiedr-watchdog.rs      # Independent watchdog daemon monitoring service health
-│   └── check_ts.rs              # Timestamp integrity verification utility
 ├── core/
 │   ├── governor.rs              # CPU rate capping using Windows Job Objects (hard cap basis points)
 │   ├── defense.rs               # Windows Service DACL hardening via SDDL (prevents service stoppage)
@@ -67,7 +65,7 @@ src/
 Every AI agent reviewing or modifying this codebase must adhere strictly to these rules:
 
 ### 1. Architecture
-- **Multi-Process Segregation**: `insiedr-service` is guarded by `insiedr-watchdog`. IPC communication between them and collectors occurs strictly over secure Named Pipes (`src/core/ipc.rs`).
+- **Multi-Process Segregation**: Windows SCM restarts `insiedr-service` if it fails. IPC with the per-session broker occurs strictly over secure Named Pipes (`src/core/ipc.rs`).
 - **Bounded Channel Queues**: Event pipelines must use bounded channels (e.g., `tokio::sync::mpsc::channel(capacity)`). Unbounded channels are strictly forbidden to prevent Out-Of-Memory (OOM) under event storms.
 - **Async Cancellation Safety**: All `tokio::select!` branches must be cancellation-safe. Dropping an incomplete branch must not leak OS handles (`HANDLE`, `SC_HANDLE`) or leave SQLite transactions in an undefined state.
 
@@ -76,7 +74,7 @@ Every AI agent reviewing or modifying this codebase must adhere strictly to thes
 - **Resource Cleanup**: Every Windows `HANDLE` must be wrapped in an RAII guard that calls `CloseHandle` in its `Drop` implementation to prevent handle leaks.
 
 ### 3. Security & Anti-Tampering
-- **Service DACL Protection**: `src/core/defense.rs` enforces SDDL `D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWRPWPDTLORC;;;SY)`. Any changes must ensure local Administrators cannot terminate or tamper with the service without breaking the watchdog.
+- **Service DACL Protection**: `src/core/defense.rs` enforces SDDL `D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWRPWPDTLORC;;;SY)`. Local administrators must always be able to stop and remove the service.
 - **Key Protection**: Symmetric keys must never reside in plaintext on disk; they must be sealed using Windows DPAPI (`src/crypto/dpapi.rs`) or encrypted via HPKE (`src/crypto/hpke.rs`).
 - **Memory Zeroization**: Cryptographic buffers must implement `zeroize::ZeroizeOnDrop` to purge sensitive bytes upon deallocation.
 

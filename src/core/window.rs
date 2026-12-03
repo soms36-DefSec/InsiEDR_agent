@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub const WINDOW_DURATION_SECS: i64 = 180;
 pub const WINDOW_DURATION_MS: i64 = WINDOW_DURATION_SECS * 1000;
 pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 5;
+const MAX_EVIDENCE_REFS: usize = 500;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WindowBounds {
@@ -353,6 +354,10 @@ impl WindowReducerState {
     }
 
     pub fn record_evidence_ref(&mut self, event_id: impl Into<String>) {
+        // Busy PCs produce thousands of events per window. Each one is also sent by itself.
+        if self.evidence_refs.len() >= MAX_EVIDENCE_REFS {
+            return;
+        }
         let id = event_id.into();
         if !self.evidence_refs.contains(&id) {
             self.evidence_refs.push(id);

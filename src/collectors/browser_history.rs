@@ -378,8 +378,8 @@ impl Collector for BrowserHistoryCollector {
     ) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let candidates = Self::candidate_db_paths();
-        let corporate_domains = AgentConfig::load()
-            .map(|c| c.corporate_domains)
+        let corporate_domains = AgentConfig::shared()
+            .map(|c| c.corporate_domains.clone())
             .unwrap_or_default();
 
         let mut all_urls = Vec::new();

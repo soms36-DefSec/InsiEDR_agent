@@ -25,6 +25,7 @@ set "ARG_SERVER_URL="
 set "ARG_AES_KEY="
 set "ARG_ENROLL_TOKEN="
 set "ARG_ED25519_PUBKEY="
+set "ARG_TLS_CA="
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -47,6 +48,12 @@ if /I "%~1"=="--aes-key" (
 )
 if /I "%~1"=="--enrollment-token" (
     set "ARG_ENROLL_TOKEN=%~2"
+    shift
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--tls-ca" (
+    set "ARG_TLS_CA=%~2"
     shift
     shift
     goto parse_args
@@ -105,12 +112,24 @@ for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe) do (
 if exist "%INSTALL_DIR%\insiedr-watchdog.exe" del /F /Q "%INSTALL_DIR%\insiedr-watchdog.exe" >nul 2>&1
 if exist "%INSTALL_DIR%\agent_config.json" del /F /Q "%INSTALL_DIR%\agent_config.json" >nul 2>&1
 
+:: The folder is closed to ordinary users before any key is written into it.
+icacls "%DATA_DIR%" /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-19:(OI)(CI)M" >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Could not protect %DATA_DIR%. No configuration was written.
+    exit /b 1
+)
 if not exist "%DATA_DIR%\agent_config.json" (
     copy /Y "%~dp0agent_config.json" "%DATA_DIR%\agent_config.json" >nul
 )
-powershell -NoProfile -Command "$cfgPath = '%DATA_DIR%\agent_config.json'; $j = (Get-Content $cfgPath -Raw) | ConvertFrom-Json; $j.agent_id = 'AGENT-' + $env:COMPUTERNAME; if ('%ARG_SERVER_URL%' -ne '') { $j.server_url = '%ARG_SERVER_URL%' }; if ('%ARG_AES_KEY%' -ne '') { $j.aes_key_base64 = '%ARG_AES_KEY%' }; if ('%ARG_ENROLL_TOKEN%' -ne '') { $j.enrollment_token = '%ARG_ENROLL_TOKEN%' }; if ('%ARG_ED25519_PUBKEY%' -ne '') { $j.ed25519_public_key_hex = '%ARG_ED25519_PUBKEY%' }; Set-Content $cfgPath ($j | ConvertTo-Json -Depth 10)" >nul 2>&1
-if "%ARG_AES_KEY%"=="" (
-    echo [!] NOTICE: Verify "%DATA_DIR%\agent_config.json" contains your site server_url, aes_key_base64, and enrollment_token before starting telemetry.
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $j=Get-Content $p -Raw | ConvertFrom-Json; $set={ param($n,$v) if ($v) { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
+set "CFG_RESULT=%errorlevel%"
+if "%CFG_RESULT%"=="2" (
+    echo [-] ERROR: server_url and aes_key_base64 are required. Run install.bat again with --server-url and --aes-key.
+    exit /b 1
+)
+if not "%CFG_RESULT%"=="0" (
+    echo [-] ERROR: Could not update %DATA_DIR%\agent_config.json.
+    exit /b 1
 )
 if exist "%~dp0insiedr_amsi.dll" (
     copy /Y "%~dp0insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
@@ -124,8 +143,12 @@ if not exist "%INSTALL_DIR%\insiedr-service.exe" (
 )
 
 echo [*] Applying hardened least-privilege ACLs...
-icacls "%INSTALL_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "NT AUTHORITY\LocalService:(OI)(CI)RX" /grant "Users:(OI)(CI)RX" >nul 2>&1
-icacls "%DATA_DIR%" /inheritance:r /grant "SYSTEM:(OI)(CI)F" /grant "Administrators:(OI)(CI)F" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" >nul 2>&1
+:: SIDs instead of names, so this also works on Windows in other languages.
+icacls "%INSTALL_DIR%" /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-19:(OI)(CI)RX" /grant "*S-1-5-32-545:(OI)(CI)RX" >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [-] ERROR: Could not protect %INSTALL_DIR%. A service that users can replace must not start.
+    exit /b 1
+)
 
 echo [*] Registering single InsiEDR service (%SERVICE_ACCOUNT%) under Windows SCM and unprivileged per-session broker...
 :: An upgrade reconfigures the existing service, so a failed upgrade never leaves the PC without one.

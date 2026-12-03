@@ -52,8 +52,10 @@ fn main() {
         ) {
             Ok(info) => {
                 println!(
-                    "[Updater] Service '{}' healthy under SCM (version={}, pid={})",
+                    "[Updater] Service '{}' running under SCM (health={}, etw_active={}, version={}, pid={})",
                     svc_name,
+                    info.get("health").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                    info.get("etw_active").and_then(|v| v.as_bool()).unwrap_or(false),
                     info.get("version").and_then(|v| v.as_str()).unwrap_or("unknown"),
                     info.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
                 );
@@ -145,13 +147,19 @@ fn main() {
                 std::process::exit(1);
             });
             let cfg = AgentConfig::load().ok();
-            let hmac_key = cfg.as_ref().map(|c| c.aes_key_bytes.clone());
             let ed25519_pub = match resolve_ed25519_pubkey(&args, cfg.as_ref()) {
                 Ok(pk) => pk,
                 Err(e) => {
                     eprintln!("[Updater] Invalid Ed25519 public key: {e}");
                     std::process::exit(1);
                 }
+            };
+            // Every endpoint holds the AES key, so it proves less than the publisher's signature.
+            // Once a publisher key is configured, only that signature counts.
+            let hmac_key = if ed25519_pub.is_some() {
+                None
+            } else {
+                cfg.as_ref().map(|c| c.aes_key_bytes.clone())
             };
             if let Err(e) = recover_interrupted_update(&tp) {
                 eprintln!("[Updater] Interrupted-update recovery error: {e}");

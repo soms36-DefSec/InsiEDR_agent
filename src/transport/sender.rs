@@ -696,7 +696,13 @@ fn apply_control_directive(
         let new_tok = upd.get("agent_token").and_then(|v| v.as_str());
         let new_kid = upd.get("key_id").and_then(|v| v.as_str());
         let new_aes = upd.get("aes_key_base64").and_then(|v| v.as_str());
-        if new_tok.is_some() || new_kid.is_some() || new_aes.is_some() {
+        let server_protected = crate::transport::client::is_protected_url(&config.server_url);
+        let key_usable = new_aes.is_none_or(crate::core::config::is_valid_aes_key);
+        if !server_protected && (new_tok.is_some() || new_kid.is_some() || new_aes.is_some()) {
+            eprintln!("[Sender] Ignoring a credential change received over plain http");
+        } else if !key_usable {
+            eprintln!("[Sender] Ignoring a credential change with an unusable AES key");
+        } else if new_tok.is_some() || new_kid.is_some() || new_aes.is_some() {
             if let Some(cfg_path) = config.active_config_path() {
                 if let Err(e) =
                     AgentConfig::rotate_credentials_on_disk(&cfg_path, new_tok, new_kid, new_aes)
@@ -850,13 +856,23 @@ async fn drain_spool_slice_inner(
                         rec.payload_id
                     );
                     runtime.needs_token_refresh = true;
-                    if allow_inline_401_refresh {
+                    let may_register = runtime.auth_retry_after.is_none_or(|until| TokioInstant::now() >= until);
+                    let mut retry_secs = 15;
+                    if allow_inline_401_refresh && may_register {
                         if let Some(ref enroll_tok) = config.enrollment_token {
                             let epoch = spooler.ensure_epoch().unwrap_or_default();
-                            if let Ok(Some(new_token)) = transport
+                            let registered = transport
                                 .register_agent(&config.agent_id, &config.hostname, &epoch, enroll_tok)
-                                .await
-                            {
+                                .await;
+                            if let Err(TransportError::ServerRejected(409, _)) = &registered {
+                                // Only an administrator can release the identity, so do not keep asking.
+                                retry_secs = 3_600;
+                                eprintln!(
+                                    "[Auth] '{}' is already enrolled with another token. Reset it on the server.",
+                                    config.agent_id
+                                );
+                            }
+                            if let Ok(Some(new_token)) = registered {
                                 runtime.needs_token_refresh = false;
                                 if let Some(cfg_path) = config.active_config_path() {
                                     if let Err(e) = AgentConfig::rotate_credentials_on_disk(
@@ -873,8 +889,10 @@ async fn drain_spool_slice_inner(
                             }
                         }
                     }
-                    runtime.auth_retry_after =
-                        Some(TokioInstant::now() + Duration::from_secs(15));
+                    if may_register {
+                        runtime.auth_retry_after =
+                            Some(TokioInstant::now() + Duration::from_secs(retry_secs));
+                    }
                     return (DrainStepOutcome::AuthExpired, None);
                 }
                 Ok(BatchUploadOutcome::PermanentRejected { status, reason }) => {

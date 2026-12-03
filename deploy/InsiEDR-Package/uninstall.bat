@@ -13,7 +13,14 @@ if %errorlevel% neq 0 (
 )
 
 set "SILENT_MODE=0"
+set "KEEP_DATA=0"
+:parse_args
+if "%~1"=="" goto args_done
 if /I "%~1"=="--silent" set "SILENT_MODE=1"
+if /I "%~1"=="--keep-data" set "KEEP_DATA=1"
+shift
+goto parse_args
+:args_done
 
 echo [*] Stopping running sensor processes and service...
 powershell -NoProfile -Command "$s=Get-Service InsiEDR -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq 'Stopped') { exit 0 }; try { if ($s.Status -ne 'StopPending') { $s.Stop() }; $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(45)); exit 0 } catch { Write-Host $_; exit 1 }"
@@ -44,12 +51,26 @@ schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
 reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /f >nul 2>&1
 
+:: Without the agent nothing would ever lift a network isolation again.
+netsh advfirewall firewall show rule name=InsiEDR_Isolation_AllowServer >nul 2>&1
+if %errorlevel% equ 0 (
+    echo [*] Lifting the network isolation of this PC...
+    netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound >nul
+    for %%R in (AllowServer AllowServer_In AllowDHCP_Out AllowDHCP_In AllowDNS_Out AllowLoopback_Out AllowLoopback_In BlockAll) do (
+        netsh advfirewall firewall delete rule name=InsiEDR_Isolation_%%R >nul 2>&1
+    )
+)
+
 echo [*] Cleaning installation binaries...
 if exist "C:\Program Files\InsiEDR" (
     rmdir /S /Q "C:\Program Files\InsiEDR"
 )
 if exist "C:\Program Files\InsiEDR" echo [!] WARNING: Some files are in use. Restart the PC and delete "C:\Program Files\InsiEDR".
 
+if "%KEEP_DATA%"=="1" (
+    echo [+] Uninstalled. Data was kept in C:\ProgramData\InsiEDR. It contains the fleet key.
+    exit /b 0
+)
 if "%SILENT_MODE%"=="1" (
     if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR"
     echo [+] Silent uninstall completed cleanly.

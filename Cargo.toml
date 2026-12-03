@@ -24,10 +24,6 @@ name = "insiedr-broker"
 path = "src/bin/insiedr-broker.rs"
 
 [[bin]]
-name = "insiedr-watchdog"
-path = "src/bin/insiedr-watchdog.rs"
-
-[[bin]]
 name = "insiedr-updater"
 path = "src/bin/insiedr-updater.rs"
 

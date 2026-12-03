@@ -18,6 +18,16 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Batches can be 2 MB, which a slow link does not send within the normal 15 s.
+const BATCH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether replies from this address can be trusted to arrive unchanged: TLS, or this PC itself.
+pub fn is_protected_url(server_url: &str) -> bool {
+    ["https://", "http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| server_url.starts_with(prefix))
+}
+
 pub const ALLOWED_TLS13_CIPHER_SUITES: [&str; 2] = [
     "TLS_AES_256_GCM_SHA384",
     "TLS_CHACHA20_POLY1305_SHA256",
@@ -208,12 +218,20 @@ impl InsiTransportClient {
     }
 
     pub fn from_config(cfg: &AgentConfig) -> Self {
-        let ca_bytes = cfg
-            .tls_ca_cert_path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok());
-        let mut client = Self::with_ca_pem(&cfg.server_url, ca_bytes.as_deref())
-            .unwrap_or_else(|_| Self::new(&cfg.server_url));
+        // An unusable CA file must be visible. Public roots still apply, so a private server
+        // certificate is refused rather than trusted.
+        let ca_bytes = cfg.tls_ca_cert_path.as_deref().and_then(|p| {
+            std::fs::read(p)
+                .map_err(|e| eprintln!("[TLS] Cannot read tls_ca_cert_path {p}: {e}"))
+                .ok()
+        });
+        let mut client = Self::with_ca_pem(&cfg.server_url, ca_bytes.as_deref()).unwrap_or_else(|e| {
+            eprintln!("[TLS] tls_ca_cert_path is not usable: {e}");
+            Self::new(&cfg.server_url)
+        });
+        if !is_protected_url(&cfg.server_url) {
+            eprintln!("[TLS] server_url uses plain http: the agent token is sent unprotected");
+        }
         client.set_agent_token(cfg.agent_token.clone());
         client.use_websocket = cfg.use_websocket_transport;
         client
@@ -444,15 +462,17 @@ impl InsiTransportClient {
         zstd_level: i32,
     ) -> Result<BatchUploadOutcome, TransportError> {
         if self.use_websocket {
-            return self
-                .send_batch_ws(
-                    body_bytes,
-                    is_protobuf,
-                    custom_headers,
-                    expected_batch_id,
-                    expected_event_count,
-                )
-                .await;
+            // A server that accepts the frame but never answers would stop all sending.
+            let exchange = self.send_batch_ws(
+                body_bytes,
+                is_protobuf,
+                custom_headers,
+                expected_batch_id,
+                expected_event_count,
+            );
+            return tokio::time::timeout(BATCH_UPLOAD_TIMEOUT, exchange).await.unwrap_or_else(|_| {
+                Err(TransportError::ServerRejected(504, "WebSocket acknowledgment timed out".into()))
+            });
         }
 
         let url = format!("{}/api/v1/ingest/batch", self.server_base_url);
@@ -494,6 +514,7 @@ impl InsiTransportClient {
         let resp = self
             .client
             .post(&url)
+            .timeout(BATCH_UPLOAD_TIMEOUT)
             .headers(headers)
             .body(wire_bytes)
             .send()
@@ -823,7 +844,7 @@ impl InsiTransportClient {
             "endpoint_id": endpoint_id,
             "hostname": hostname,
             "agent_epoch": agent_epoch,
-            "agent_version": "2.0.0",
+            "agent_version": env!("CARGO_PKG_VERSION"),
             "os_system": "Windows",
         });
         self.record_http_attempt();

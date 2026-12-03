@@ -1,46 +1,18 @@
-========================================================================
-   INSIEDR ENTERPRISE AGENT – INSTALLATION & EXECUTION INSTRUCTIONS
-========================================================================
+INSIEDR AGENT - INSTALLATION
+============================
 
-1. EXTRACT THE PACKAGE
-----------------------
-• Right-click the downloaded archive (InsiEDR-Package.rar or .zip).
-• Select "Extract All..." (or "Extract to InsiEDR-Package\" with WinRAR / 7-Zip).
-• Open the extracted folder: "InsiEDR-Package".
+Use the complete "unsigned-windows-agent" package from CI. Run everything from an
+elevated prompt (Run as administrator).
 
+Install or upgrade:
+  install.bat --server-url https://your-server --aes-key <BASE64_KEY> --enrollment-token <TOKEN>
+  Optional: --tls-ca <path to the CA certificate of a private server>
+            --ed25519-pubkey <publisher key for signed updates>
+  An upgrade keeps the existing configuration and unsent data, so it needs no options.
 
-2. INSTALL AND START THE AGENT
-------------------------------
-• Right-click "install.bat" and select "Run as administrator".
-• If prompted by Windows User Account Control (UAC), click "Yes".
-• IMPORTANT: Wait for a few seconds until the setup completes and this message appears:
-      "Press any key to continue . . ."
-• Press any key on your keyboard to close the installer window.
-• The agent is now running silently in the background with zero popups.
+Check:      status.bat
+Stop:       stop.bat      (starts again at the next boot or with start.bat)
+Uninstall:  uninstall.bat [--silent] [--keep-data]
 
-
-3. VERIFY AGENT STATUS
-----------------------
-• Double-click "status.bat" to verify the sensor is running actively.
-• Alternatively, open Windows Task Manager (Ctrl + Shift + Esc) and check 
-  for "insiedr-service.exe" under Background Processes (~8 MB RAM, < 1% CPU).
-
-
-4. STOP AND UNINSTALL THE AGENT
--------------------------------
-• To Stop the agent temporarily:
-    Right-click "stop.bat" -> Select "Run as administrator".
-
-• To Completely Uninstall the agent:
-    Right-click "uninstall.bat" -> Select "Run as administrator".
-    Wait a few seconds until you see "Press any key to continue . . .",
-    then press any key to close the window.
-
-
-========================================================================
-CONFIGURATION & FLEET SETTINGS:
-• Endpoint ID    : Automatically assigned based on PC name (AGENT-%COMPUTERNAME%)
-• Upload Cadence : 60 seconds (Routine telemetry batching)
-• Threat Bypass  : Real-time (<10ms instant transmission for attacks)
-• Central Server : http://172.16.22.198
-========================================================================
+Configuration: C:\ProgramData\InsiEDR\agent_config.json (administrators only)
+Log:           C:\ProgramData\InsiEDR\logs\insiedr-service.log

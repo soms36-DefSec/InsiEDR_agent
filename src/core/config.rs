@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -150,9 +151,31 @@ pub struct AgentConfig {
     pub tls_ca_cert_path: Option<String>,
 }
 
+static SHARED: RwLock<Option<Arc<AgentConfig>>> = RwLock::new(None);
+
+/// True for a base64 value that decodes to a 32-byte key.
+pub fn is_valid_aes_key(b64: &str) -> bool {
+    let b64 = b64.trim();
+    URL_SAFE.decode(b64).or_else(|_| STANDARD.decode(b64)).is_ok_and(|key| key.len() == 32)
+}
+
 impl AgentConfig {
     pub fn load() -> Result<Self, String> {
         Self::load_from_candidates(false)
+    }
+
+    /// Makes the running service's configuration available to collectors.
+    pub fn set_shared(config: &Self) {
+        *SHARED.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(config.clone()));
+    }
+
+    /// The running service's configuration. Collectors use this in every cycle, so it must not
+    /// read and parse the file again.
+    pub fn shared() -> Result<Arc<Self>, String> {
+        if let Some(config) = SHARED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Ok(config.clone());
+        }
+        Self::load().map(Arc::new)
     }
 
     pub fn test_default() -> Self {

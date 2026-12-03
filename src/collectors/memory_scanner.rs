@@ -104,8 +104,9 @@ impl MemoryScannerCollector {
                                 "powershell", "dotnet", "w3wp", "node", "electron", "teams", "slack", "chrome", "msedge"
                             ].iter().any(|&j| process_name.contains(j));
 
-                            // If it's a known JIT engine and memory is plain RX without MZ, treat as benign JIT
-                            if is_jit_host && !is_rwx && !has_mz {
+                            // JIT engines keep generated code in private RX and RWX memory, so for them
+                            // only a program image is a finding. Live test: 15 alerts on an idle PowerShell.
+                            if is_jit_host && !has_mz {
                                 // Benign JIT method page - skip threat generation
                             } else {
                                 let (threat_type, details) = if has_mz {

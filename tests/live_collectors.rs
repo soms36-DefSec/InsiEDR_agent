@@ -378,8 +378,12 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
         let clipboard = ClipboardCollector::new();
         let _ = clipboard.collect();
         let _ = powershell("Set-Clipboard -Value 'insiedr live test'");
-        let changes = clipboard.collect().metrics["clipboard_changes"].as_u64().unwrap_or(0);
-        expect(changes >= 1, format!("clipboard: {changes} change(s)"));
+        let seen = clipboard.collect().metrics;
+        if seen["clipboard_sequence"] == 0 {
+            println!("::notice title=Live collectors::clipboard: skipped, no clipboard access here");
+        } else {
+            expect(seen["clipboard_changes"].as_u64() >= Some(1), format!("clipboard: {seen}"));
+        }
     }
 
     // Memory: an ordinary PowerShell, and one holding executable memory that starts like a program.

@@ -756,6 +756,8 @@ async fn run_sensor_runtime(
     }
 
     let config = AgentConfig::load()?;
+    AgentConfig::set_shared(&config);
+    insiedr_core::control::isolate::resume_after_restart();
     println!("[Config] Agent ID  : {}", config.agent_id);
     println!("[Config] Server URL: {}", config.server_url);
     println!("[Config] Crypto    : {}", config.crypto_scheme);
@@ -882,6 +884,11 @@ async fn run_sensor_runtime(
                                                     "version": AGENT_VERSION,
                                                     "pid": std::process::id(),
                                                     "scm_managed": SCM_MANAGED.load(AtomicOrdering::SeqCst),
+                                                    "health": health::signals()
+                                                        .evaluate(chrono::Utc::now().timestamp_millis(), false, false, false)
+                                                        .as_str(),
+                                                    "etw_active": insiedr_core::etw::EtwCollectorHub::global().is_active(),
+                                                    "keystroke_biometrics_enabled": keystrokes_policy_enabled,
                                                 });
                                                 let _ = server.write_message(status_resp.to_string().as_bytes());
                                             }
@@ -931,8 +938,8 @@ async fn run_sensor_runtime(
                                             }
                                             Some("insiedr-browser-extension") => {
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "browser-extension") {
-                                                    let corp_domains = AgentConfig::load()
-                                                        .map(|c| c.corporate_domains)
+                                                    let corp_domains = AgentConfig::shared()
+                                                        .map(|c| c.corporate_domains.clone())
                                                         .unwrap_or_default();
                                                     insiedr_core::collectors::browser_history::ingest_browser_extension_event(
                                                         verified_sid,

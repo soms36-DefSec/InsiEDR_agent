@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use insiedr_core::collectors::keystroke_biometrics::{get_or_init_state, start_keystroke_hook};
-use insiedr_core::core::config::AgentConfig;
 use insiedr_core::core::ipc::{NamedPipeClient, IPC_PIPE_NAME};
 use insiedr_core::core::session::{get_current_process_session_id, get_session_username};
 use std::mem;
@@ -38,6 +37,20 @@ fn foreground_process_name() -> Option<String> {
     }
 }
 
+/// Asks the service, because the configuration file is readable by administrators only.
+/// Without an answer the feature stays off.
+fn keystroke_policy_from_service() -> bool {
+    for _ in 0..30 {
+        if let Ok(status) = insiedr_core::core::updater::query_service_ipc_status(IPC_PIPE_NAME) {
+            if status["ready"] == true {
+                return status["keystroke_biometrics_enabled"] == true;
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    false
+}
+
 fn main() {
     println!("=== InsiEDR Multi-Session User Broker (Interactive Desktop Context) ===");
 
@@ -46,13 +59,7 @@ fn main() {
         .or_else(|| std::env::var("USERNAME").ok())
         .or_else(|| std::env::var("USER").ok())
         .unwrap_or_else(|| "DesktopUser".to_string());
-    let keystrokes_enabled = AgentConfig::load()
-        .map(|c| c.keystroke_biometrics_enabled)
-        .unwrap_or_else(|_| {
-            std::env::var("INSIEDR_KEYSTROKE_BIOMETRICS_ENABLED")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false)
-        });
+    let keystrokes_enabled = keystroke_policy_from_service();
 
     println!(
         "[Broker] Running in interactive session {} for user: {} (keystroke_biometrics={})",
