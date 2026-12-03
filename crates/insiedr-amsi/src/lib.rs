@@ -346,7 +346,7 @@ fn notify_service_ipc(event_type: &str, reason: &str, content_len: usize) {
             // Write access without the right to create pipe instances, which users do not have.
             if let Ok(mut pipe) = OpenOptions::new()
                 .write(true)
-                .access_mask(0x0012_0112)
+                .access_mode(0x0012_0112)
                 .open(r"\\.\pipe\InsiEDR-Telemetry-IPC")
             {
                 let _ = pipe.write_all(message.as_bytes());
