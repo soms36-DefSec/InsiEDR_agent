@@ -67,7 +67,7 @@ hmac = "0.12"
 uuid = { version = "1.10", features = ["v4", "fast-rng"] }
 
 # Spooling & Storage (Bundled SQLite with WAL)
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 
 # Networking & Async Runtime
 tokio = { version = "1.40", features = ["full"] }
