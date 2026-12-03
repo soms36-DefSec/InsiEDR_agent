@@ -86,8 +86,6 @@ static SCM_STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
 const CONFIG_SEAL_DELAY: Duration = Duration::from_secs(600);
 static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 
-/// Resolves the machine's outbound LAN IP by probing a UDP route to the server.
-/// No packet is actually sent — this is a routing-table lookup trick (zero network traffic).
 fn get_process_memory_mb() -> Option<f32> {
     unsafe {
         let mut pmc = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();

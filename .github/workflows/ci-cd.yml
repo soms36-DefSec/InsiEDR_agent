@@ -56,8 +56,24 @@ jobs:
             ~/.cargo/git/db
             target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
-      - run: cargo +stable clippy --locked --workspace --all-targets
-      - run: cargo +stable test --locked --workspace
+      - name: Run cargo clippy
+        run: |
+          cargo +stable clippy --locked --workspace --all-targets --message-format short 2>&1 | Tee-Object -FilePath step.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # Annotations are readable without signing in to GitHub; logs are not.
+            Select-String -Path step.log -Pattern ': error' | Select-Object -First 9 | ForEach-Object { "::error title=Run cargo clippy::$($_.Line)" }
+            exit $code
+          }
+      - name: Run cargo test
+        run: |
+          cargo +stable test --locked --workspace 2>&1 | Tee-Object -FilePath step.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # Annotations are readable without signing in to GitHub; logs are not.
+            Select-String -Path step.log -Pattern 'panicked at|^test .*FAILED|^error|left:|right:' | Select-Object -First 9 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
+            exit $code
+          }
       - run: cargo +stable build --release --locked --workspace
       - name: Package unsigned Windows binaries with checksums
         run: |
