@@ -22,8 +22,10 @@ use windows::Win32::System::Ioctl::{
     USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 
-const QUERY_USN: u32 = 0x000900e4;
-const READ_USN: u32 = 0x000900bb;
+// From Windows' own definitions: a hand-typed QUERY code (0x900e4 instead of 0x900f4) made every
+// volume fail with "Incorrect function".
+const QUERY_USN: u32 = windows::Win32::System::Ioctl::FSCTL_QUERY_USN_JOURNAL;
+const READ_USN: u32 = windows::Win32::System::Ioctl::FSCTL_READ_USN_JOURNAL;
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
 const MAX_DETAILED_USN_EVENTS_PER_CYCLE: usize = 512;
 
@@ -590,6 +592,12 @@ impl Collector for UsnCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_request_codes_match_windows() {
+        assert_eq!(QUERY_USN, 0x0009_00f4);
+        assert_eq!(READ_USN, 0x0009_00bb);
+    }
 
     #[test]
     fn bins_v2_and_v3_deletions_on_record_dates() {
