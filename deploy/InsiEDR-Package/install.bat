@@ -18,6 +18,8 @@ if %errorlevel% neq 0 (
 )
 echo [+] Administrator privileges confirmed.
 
+:: Saved before the argument loop: shift also moves the script path, so it would point elsewhere later.
+set "PKG_DIR=%~dp0"
 set "INSTALL_DIR=C:\Program Files\InsiEDR"
 set "DATA_DIR=C:\ProgramData\InsiEDR"
 set "SERVICE_ACCOUNT=LocalSystem"
@@ -75,7 +77,7 @@ if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
 
 echo [*] Checking package contents before touching any existing installation...
 for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe agent_config.json) do (
-    if not exist "%~dp0%%F" (
+    if not exist "%PKG_DIR%%%F" (
         echo [-] ERROR: Package is incomplete: %%F is missing. Nothing was changed.
         exit /b 1
     )
@@ -102,7 +104,7 @@ if not exist "%DATA_DIR%" mkdir "%DATA_DIR%"
 
 echo [*] Deploying native sensor binaries and updater...
 for %%F in (insiedr-service.exe insiedr-broker.exe insiedr-updater.exe) do (
-    copy /Y "%~dp0%%F" "%INSTALL_DIR%\" >nul
+    copy /Y "%PKG_DIR%%%F" "%INSTALL_DIR%\" >nul
     if !errorlevel! neq 0 (
         echo [-] ERROR: Could not copy %%F. The service is stopped; close anything using the file and run install.bat again.
         exit /b 1
@@ -119,7 +121,7 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 if not exist "%DATA_DIR%\agent_config.json" (
-    copy /Y "%~dp0agent_config.json" "%DATA_DIR%\agent_config.json" >nul
+    copy /Y "%PKG_DIR%agent_config.json" "%DATA_DIR%\agent_config.json" >nul
 )
 powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $j=Get-Content $p -Raw | ConvertFrom-Json; $set={ param($n,$v) if ($v) { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
 set "CFG_RESULT=%errorlevel%"
@@ -131,8 +133,8 @@ if not "%CFG_RESULT%"=="0" (
     echo [-] ERROR: Could not update %DATA_DIR%\agent_config.json.
     exit /b 1
 )
-if exist "%~dp0insiedr_amsi.dll" (
-    copy /Y "%~dp0insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
+if exist "%PKG_DIR%insiedr_amsi.dll" (
+    copy /Y "%PKG_DIR%insiedr_amsi.dll" "%INSTALL_DIR%\" >nul
     regsvr32 /s "%INSTALL_DIR%\insiedr_amsi.dll" >nul 2>&1
     echo [+] InsiEDR AMSI Security Provider registered.
 )
