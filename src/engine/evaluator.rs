@@ -144,6 +144,7 @@ impl AutonomousEngine {
             pid,
             process_name,
             &format!("AMSI blocked malicious script buffer ({content_len} bytes): {reason}"),
+            Utc::now(),
         )
     }
 
