@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// A console program: services have no window anyway, and administrator commands such as
+// --seal-config, --unseal-config and --version must print their result and set the exit code.
 
 use insiedr_core::collectors::activity::ActivityCollector;
 use insiedr_core::collectors::browser_history::BrowserHistoryCollector;
