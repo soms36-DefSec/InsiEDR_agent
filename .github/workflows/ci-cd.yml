@@ -71,7 +71,7 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             # Annotations are readable without signing in to GitHub; logs are not.
-            Select-String -Path step.log -Pattern 'panicked at|^test .*FAILED|^error|left:|right:' | Select-Object -First 9 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
+            Select-String -CaseSensitive -Path step.log -Pattern 'panicked at|^test .* FAILED$|^error|left:|right:|^failures:$|^    [a-z_:]+$' | Select-Object -First 20 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
             exit $code
           }
       - run: cargo +stable build --release --locked --workspace
