@@ -46,7 +46,7 @@ $env:INSIEDR_CI_TOKEN = $enrollToken
 # A wrapper file avoids cmd /c stripping quotes from the command line.
 $wrapper = Join-Path $env:TEMP 'insiedr_ci_install.cmd'
 Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key `"%INSIEDR_CI_AES%`" --enrollment-token `"%INSIEDR_CI_TOKEN%`""
-$installLog = & cmd.exe /c $wrapper 2>&1
+$installLog = & cmd.exe /c "$wrapper 2>&1"
 $installCode = $LASTEXITCODE
 $installLog | Write-Host
 if ($installCode -ne 0) { Show-Log 'install.bat output' $installLog }
@@ -163,7 +163,9 @@ Check ($cpuPct -lt 5) "average CPU under 5% ($cpuPct%)"
 Check ($peakMb -lt 300) "peak memory under 300 MB ($peakMb MB)"
 
 # 6. Uninstall removes everything
-$uninstallLog = & cmd.exe /c "`"$PackageDir\uninstall.bat`" --silent 2>&1"
+$wrapper = Join-Path $env:TEMP 'insiedr_ci_uninstall.cmd'
+Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\uninstall.bat`" --silent"
+$uninstallLog = & cmd.exe /c "$wrapper 2>&1"
 $uninstallCode = $LASTEXITCODE
 $uninstallLog | Write-Host
 if ($uninstallCode -ne 0) { Show-Log 'uninstall.bat output' $uninstallLog }
