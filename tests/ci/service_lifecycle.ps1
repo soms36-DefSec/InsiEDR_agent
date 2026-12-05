@@ -184,7 +184,11 @@ Check ($uninstallCode -eq 0) "uninstall.bat exits 0 (got $uninstallCode)"
 Check ($null -eq (Get-Service InsiEDR -ErrorAction SilentlyContinue)) 'service removed'
 Check (-not (Get-Process insiedr-service -ErrorAction SilentlyContinue)) 'no agent process left'
 Check ($null -eq (Get-ScheduledTask -TaskName 'InsiEDR-Broker' -ErrorAction SilentlyContinue)) 'broker task removed'
-Check (-not (Test-Path $installDir) -and -not (Test-Path $dataDir)) 'program and data folders removed'
+$left = @($installDir, $dataDir | Where-Object { Test-Path $_ })
+if ($left) {
+    Show-Log 'left after uninstall' (@($uninstallLog | Select-Object -Last 15) + @($left | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName }))
+}
+Check ($left.Count -eq 0) "program and data folders removed (left: $($left -join ', '))"
 
 if ($script:failures -gt 0) {
     Write-Host "::error title=Service lifecycle::$($script:failures) check(s) failed"
