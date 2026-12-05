@@ -60,11 +60,22 @@ pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
 }
 
 /// Automatically enables all standard enterprise EDR privileges required for full kernel and process visibility.
-pub fn enable_core_edr_privileges() {
-    let _ = enable_privilege("SeDebugPrivilege");
-    let _ = enable_privilege("SeSecurityPrivilege");
-    let _ = enable_privilege("SeBackupPrivilege");
-    let _ = enable_privilege("SeRestorePrivilege");
+/// Returns `(enabled, failed)` lists so startup logging reports real privilege state rather than assuming success.
+pub fn enable_core_edr_privileges() -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+    let mut enabled = Vec::new();
+    let mut failed = Vec::new();
+    for priv_name in [
+        "SeDebugPrivilege",
+        "SeSecurityPrivilege",
+        "SeBackupPrivilege",
+        "SeRestorePrivilege",
+    ] {
+        match enable_privilege(priv_name) {
+            Ok(()) => enabled.push(priv_name),
+            Err(e) => failed.push((priv_name, e)),
+        }
+    }
+    (enabled, failed)
 }
 
 #[cfg(test)]

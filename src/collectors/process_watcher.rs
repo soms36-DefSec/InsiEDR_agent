@@ -4,9 +4,10 @@ use crate::core::session::ProcessRegistry;
 use crate::etw::EtwCollectorHub;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -17,7 +18,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-const MAX_SIGNER_CACHE: usize = 1024;
+const MAX_SIGNER_CACHE: usize = 2048;
+const SIGNER_CACHE_EVICT_BATCH: usize = 256;
 const WTD_UI_NONE: u32 = 2;
 const WTD_REVOKE_NONE: u32 = 0;
 const WTD_CHOICE_FILE: u32 = 1;
@@ -90,10 +92,42 @@ extern "system" {
     fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
 }
 
-static SIGNER_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+struct BoundedSignerCache {
+    map: HashMap<String, &'static str>,
+    order: VecDeque<String>,
+}
 
-fn signer_cache() -> &'static Mutex<HashMap<String, &'static str>> {
-    SIGNER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl BoundedSignerCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(MAX_SIGNER_CACHE),
+            order: VecDeque::with_capacity(MAX_SIGNER_CACHE),
+        }
+    }
+
+    fn insert(&mut self, key: String, status: &'static str) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, status);
+            return;
+        }
+        if self.map.len() >= MAX_SIGNER_CACHE {
+            for _ in 0..SIGNER_CACHE_EVICT_BATCH {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, status);
+    }
+}
+
+static SIGNER_CACHE: OnceLock<Mutex<BoundedSignerCache>> = OnceLock::new();
+
+fn signer_cache() -> &'static Mutex<BoundedSignerCache> {
+    SIGNER_CACHE.get_or_init(|| Mutex::new(BoundedSignerCache::new()))
 }
 
 fn query_process_full_image_path(pid: u32) -> Option<String> {
@@ -129,7 +163,7 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
     }
     let key = trimmed.to_ascii_lowercase();
     if let Ok(guard) = signer_cache().lock() {
-        if let Some(&cached) = guard.get(&key) {
+        if let Some(&cached) = guard.map.get(&key) {
             return cached;
         }
     }
@@ -299,9 +333,6 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
     }
 
     if let Ok(mut guard) = signer_cache().lock() {
-        if guard.len() >= MAX_SIGNER_CACHE {
-            guard.clear();
-        }
         guard.insert(key, status);
     }
     status
@@ -402,11 +433,255 @@ pub fn redact_command_line(cmd: &str) -> String {
     out.join(" ")
 }
 
-pub struct ProcessWatcherCollector;
+static RUNTIME_REDACT_COMMAND_LINES: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static INITIAL_REDACT_FROM_CONFIG: OnceLock<bool> = OnceLock::new();
+
+pub fn runtime_redact_command_lines_flag() -> &'static Arc<AtomicBool> {
+    RUNTIME_REDACT_COMMAND_LINES.get_or_init(|| Arc::new(AtomicBool::new(true)))
+}
+
+pub fn set_runtime_redact_command_lines(enabled: bool) -> bool {
+    runtime_redact_command_lines_flag().store(enabled, Ordering::SeqCst);
+    enabled
+}
+
+#[derive(Clone)]
+pub struct ProcessWatcherCollector {
+    explicit_redact: Option<bool>,
+    shared_redact: Option<Arc<AtomicBool>>,
+}
 
 impl ProcessWatcherCollector {
     pub fn new() -> Self {
-        Self
+        Self {
+            explicit_redact: None,
+            shared_redact: None,
+        }
+    }
+
+    pub fn with_redact(redact_enabled: bool) -> Self {
+        Self {
+            explicit_redact: Some(redact_enabled),
+            shared_redact: None,
+        }
+    }
+
+    pub fn with_shared_redact(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            explicit_redact: None,
+            shared_redact: Some(flag),
+        }
+    }
+
+    fn redact_enabled(&self) -> bool {
+        if let Some(explicit) = self.explicit_redact {
+            return explicit;
+        }
+        if let Some(ref shared) = self.shared_redact {
+            return shared.load(Ordering::Relaxed);
+        }
+        if let Some(shared) = RUNTIME_REDACT_COMMAND_LINES.get() {
+            return shared.load(Ordering::Relaxed);
+        }
+        *INITIAL_REDACT_FROM_CONFIG.get_or_init(|| {
+            AgentConfig::load()
+                .map(|c| c.redact_command_lines)
+                .unwrap_or(true)
+        })
+    }
+
+    /// Captures a point-in-time running process tree snapshot without draining `EtwCollectorHub`.
+    /// Used for on-demand case evidence retrieval so periodic telemetry streams are preserved.
+    pub fn collect_process_tree_snapshot(&self) -> CollectorResult {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tunneling_names = ["ngrok", "ssh", "plink", "localtunnel", "chisel", "frpc"];
+        let redact_enabled = self.redact_enabled();
+        let proc_guard = ProcessRegistry::global().lock().ok();
+        let (processes, temp_exe_count, tunneling_count, admin_process_count, unsigned_count) =
+            snapshot_running_processes(
+                proc_guard.as_deref(),
+                now_ms,
+                &tunneling_names,
+                redact_enabled,
+                "snapshot-on-demand",
+            );
+        let total = processes.len();
+        CollectorResult::success(
+            self.name(),
+            now,
+            json!({
+                "daily_unique_process_count": total,
+                "executables_from_temp_folder": temp_exe_count,
+                "admin_process_count": admin_process_count,
+                "tunneling_process_count": tunneling_count,
+                "unsigned_process_count": unsigned_count,
+                "cmd_redaction_enabled": redact_enabled,
+                "process_count": total,
+                "etw_realtime_active": EtwCollectorHub::global().is_active(),
+                "processes": processes,
+            }),
+            QualityFlags {
+                exact: true,
+                partial: false,
+                elevated: false,
+                heuristic: false,
+            },
+        )
+    }
+}
+
+fn snapshot_running_processes(
+    proc_registry: Option<&ProcessRegistry>,
+    now_ms: i64,
+    tunneling_names: &[&str],
+    redact_enabled: bool,
+    source_label: &str,
+) -> (Vec<serde_json::Value>, usize, usize, usize, usize) {
+    let mut processes = Vec::new();
+    let mut temp_exe_count = 0usize;
+    let mut tunneling_count = 0usize;
+    let mut admin_process_count = 0usize;
+    let mut unsigned_count = 0usize;
+
+    unsafe {
+        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name =
+                        String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+
+                    if tunneling_names.iter().any(|&t| exe_name.contains(t)) {
+                        tunneling_count += 1;
+                    }
+                    let p_inst = proc_registry.and_then(|r| r.resolve_at(entry.th32ProcessID, now_ms));
+                    if let Some(sid) = p_inst.as_ref().and_then(|p| p.user_sid.as_deref()) {
+                        if sid.contains("S-1-5-18") || sid.contains("S-1-5-32-544") {
+                            admin_process_count += 1;
+                        }
+                    }
+                    let full_img = query_process_full_image_path(entry.th32ProcessID);
+                    let sig = full_img
+                        .as_deref()
+                        .map(query_pe_signature_status)
+                        .unwrap_or("unknown");
+                    if sig == "unsigned_or_invalid" {
+                        unsigned_count += 1;
+                    }
+                    if let Some(ref p) = full_img {
+                        let pl = p.to_ascii_lowercase();
+                        if pl.contains("\\temp\\") || pl.contains("\\tmp\\") {
+                            temp_exe_count += 1;
+                        }
+                    }
+
+                    let cmd = p_inst.as_ref().and_then(|p| {
+                        if p.command_line.is_empty() {
+                            None
+                        } else if redact_enabled {
+                            Some(redact_command_line(&p.command_line))
+                        } else {
+                            Some(p.command_line.clone())
+                        }
+                    });
+
+                    processes.push(json!({
+                        "pid": entry.th32ProcessID,
+                        "ppid": entry.th32ParentProcessID,
+                        "process_guid": p_inst.as_ref().map(|p| p.process_guid.clone()),
+                        "name": exe_name,
+                        "image_path": full_img,
+                        "command_line": cmd,
+                        "user_name": p_inst.as_ref().and_then(|p| p.user_name.clone()),
+                        "session_id": p_inst.as_ref().and_then(|p| p.session_id),
+                        "session_type": p_inst.as_ref().map(|p| p.session_type.as_str()).unwrap_or("unknown"),
+                        "signature_status": sig,
+                        "source": source_label,
+                    }));
+
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+    }
+
+    (processes, temp_exe_count, tunneling_count, admin_process_count, unsigned_count)
+}
+
+fn query_process_command_line(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut core::ffi::c_void,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut needed: u32 = 0;
+        let _ = NtQueryInformationProcess(
+            h.0 as *mut core::ffi::c_void,
+            60, // ProcessCommandLineInformation
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 || needed > 32_768 {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut written: u32 = 0;
+        let status = NtQueryInformationProcess(
+            h.0 as *mut core::ffi::c_void,
+            60,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut written,
+        );
+        let _ = CloseHandle(h);
+        if status < 0 || (written as usize) < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        let us = std::ptr::read_unaligned(buf.as_ptr() as *const UnicodeString);
+        if us.buffer.is_null() || us.length == 0 {
+            return None;
+        }
+        let base_addr = buf.as_ptr() as usize;
+        let ptr_addr = us.buffer as usize;
+        let end_addr = ptr_addr.checked_add(us.length as usize)?;
+        if ptr_addr < base_addr || end_addr > base_addr + buf.len() {
+            return None;
+        }
+        let words = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
+        let cmd = String::from_utf16_lossy(words).trim().to_string();
+        (!cmd.is_empty()).then_some(cmd)
     }
 }
 
@@ -426,16 +701,14 @@ impl Collector for ProcessWatcherCollector {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tunneling_names = ["ngrok", "ssh", "plink", "localtunnel", "chisel", "frpc"];
         let hub = EtwCollectorHub::global();
-        let redact_enabled = AgentConfig::load()
-            .map(|c| c.redact_command_lines)
-            .unwrap_or(true);
+        let redact_enabled = self.redact_enabled();
 
         let mut processes = Vec::new();
         let mut temp_exe_count = 0usize;
         let mut tunneling_count = 0usize;
         let mut admin_process_count = 0usize;
         let mut unsigned_count = 0usize;
-        let etw_active = hub.is_active();
+        let etw_active = hub.is_kernel_process_active();
         let proc_guard = ProcessRegistry::global().lock().ok();
 
         if etw_active {
@@ -494,60 +767,19 @@ impl Collector for ProcessWatcherCollector {
             }
 
             if processes.is_empty() {
-                unsafe {
-                    if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-                        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-                        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-                        if Process32FirstW(snapshot, &mut entry).is_ok() {
-                            loop {
-                                let len = entry
-                                    .szExeFile
-                                    .iter()
-                                    .position(|&c| c == 0)
-                                    .unwrap_or(entry.szExeFile.len());
-                                let exe_name =
-                                    String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-
-                                if tunneling_names.iter().any(|&t| exe_name.contains(t)) {
-                                    tunneling_count += 1;
-                                }
-                                let p_inst = proc_guard
-                                    .as_deref()
-                                    .and_then(|r| r.resolve_at(entry.th32ProcessID, now_ms));
-                                let full_img = query_process_full_image_path(entry.th32ProcessID);
-                                let sig = full_img
-                                    .as_deref()
-                                    .map(query_pe_signature_status)
-                                    .unwrap_or("unknown");
-                                if let Some(ref p) = full_img {
-                                    let pl = p.to_ascii_lowercase();
-                                    if pl.contains("\\temp\\") || pl.contains("\\tmp\\") {
-                                        temp_exe_count += 1;
-                                    }
-                                }
-
-                                processes.push(json!({
-                                    "pid": entry.th32ProcessID,
-                                    "ppid": entry.th32ParentProcessID,
-                                    "process_guid": p_inst.as_ref().map(|p| p.process_guid.clone()),
-                                    "name": exe_name,
-                                    "image_path": full_img,
-                                    "user_name": p_inst.as_ref().and_then(|p| p.user_name.clone()),
-                                    "session_id": p_inst.as_ref().and_then(|p| p.session_id),
-                                    "session_type": p_inst.as_ref().map(|p| p.session_type.as_str()).unwrap_or("unknown"),
-                                    "signature_status": sig,
-                                    "source": "snapshot-baseline",
-                                }));
-
-                                if Process32NextW(snapshot, &mut entry).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        let _ = CloseHandle(snapshot);
-                    }
-                }
+                let (snap_procs, snap_temp, snap_tun, snap_admin, snap_unsigned) =
+                    snapshot_running_processes(
+                        proc_guard.as_deref(),
+                        now_ms,
+                        &tunneling_names,
+                        redact_enabled,
+                        "snapshot-baseline",
+                    );
+                processes = snap_procs;
+                temp_exe_count += snap_temp;
+                tunneling_count += snap_tun;
+                admin_process_count += snap_admin;
+                unsigned_count += snap_unsigned;
             }
 
             let total = processes.len();
@@ -583,83 +815,48 @@ impl Collector for ProcessWatcherCollector {
                 },
             )
         } else {
-            unsafe {
-                if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-                    let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-                    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-                    if Process32FirstW(snapshot, &mut entry).is_ok() {
-                        loop {
-                            let len = entry
-                                .szExeFile
-                                .iter()
-                                .position(|&c| c == 0)
-                                .unwrap_or(entry.szExeFile.len());
-                            let exe_name =
-                                String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-
-                            if tunneling_names.iter().any(|&t| exe_name.contains(t)) {
-                                tunneling_count += 1;
+            let (mut snap_procs, snap_temp, mut snap_tun, snap_admin, snap_unsigned) =
+                snapshot_running_processes(
+                    proc_guard.as_deref(),
+                    now_ms,
+                    &tunneling_names,
+                    redact_enabled,
+                    "snapshot-fallback",
+                );
+            for p_obj in &mut snap_procs {
+                if p_obj.get("command_line").map_or(true, |v| v.is_null()) {
+                    if let Some(pid) = p_obj.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32) {
+                        if let Some(raw_cmd) = query_process_command_line(pid) {
+                            let cmd_lower = raw_cmd.to_lowercase();
+                            if tunneling_names.iter().any(|&t| cmd_lower.contains(t)) {
+                                snap_tun += 1;
                             }
-                            let p_inst = proc_guard
-                                .as_deref()
-                                .and_then(|r| r.resolve_at(entry.th32ProcessID, now_ms));
-                            if let Some(sid) = p_inst.as_ref().and_then(|p| p.user_sid.as_deref()) {
-                                if sid.contains("S-1-5-18") || sid.contains("S-1-5-32-544") {
-                                    admin_process_count += 1;
-                                }
-                            }
-                            let full_img = query_process_full_image_path(entry.th32ProcessID);
-                            let sig = full_img
-                                .as_deref()
-                                .map(query_pe_signature_status)
-                                .unwrap_or("unknown");
-                            if sig == "unsigned_or_invalid" {
-                                unsigned_count += 1;
-                            }
-                            if let Some(ref p) = full_img {
-                                let pl = p.to_ascii_lowercase();
-                                if pl.contains("\\temp\\") || pl.contains("\\tmp\\") {
-                                    temp_exe_count += 1;
-                                }
-                            }
-
-                            processes.push(json!({
-                                "pid": entry.th32ProcessID,
-                                "ppid": entry.th32ParentProcessID,
-                                "process_guid": p_inst.as_ref().map(|p| p.process_guid.clone()),
-                                "name": exe_name,
-                                "image_path": full_img,
-                                "user_name": p_inst.as_ref().and_then(|p| p.user_name.clone()),
-                                "session_id": p_inst.as_ref().and_then(|p| p.session_id),
-                                "session_type": p_inst.as_ref().map(|p| p.session_type.as_str()).unwrap_or("unknown"),
-                                "signature_status": sig,
-                                "source": "snapshot-fallback",
-                            }));
-
-                            if Process32NextW(snapshot, &mut entry).is_err() {
-                                break;
+                            let stored = if redact_enabled {
+                                redact_command_line(&raw_cmd)
+                            } else {
+                                raw_cmd
+                            };
+                            if let Some(map) = p_obj.as_object_mut() {
+                                map.insert("command_line".to_string(), json!(stored));
                             }
                         }
                     }
-                    let _ = CloseHandle(snapshot);
                 }
             }
-
-            let total = processes.len();
+            let total = snap_procs.len();
             CollectorResult::success(
                 self.name(),
                 now,
                 json!({
                     "daily_unique_process_count": total,
-                    "executables_from_temp_folder": temp_exe_count,
-                    "admin_process_count": admin_process_count,
-                    "tunneling_process_count": tunneling_count,
-                    "unsigned_process_count": unsigned_count,
+                    "executables_from_temp_folder": snap_temp,
+                    "admin_process_count": snap_admin,
+                    "tunneling_process_count": snap_tun,
+                    "unsigned_process_count": snap_unsigned,
                     "cmd_redaction_enabled": redact_enabled,
                     "process_count": total,
                     "etw_realtime_active": false,
-                    "processes": processes,
+                    "processes": snap_procs,
                 }),
                 QualityFlags {
                     exact: true,

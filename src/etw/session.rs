@@ -22,6 +22,9 @@ pub struct EtwSession {
     session_handle: CONTROLTRACE_HANDLE,
     trace_handle: PROCESSTRACE_HANDLE,
     is_running: Arc<AtomicBool>,
+    kernel_process_active: Arc<AtomicBool>,
+    dns_client_active: Arc<AtomicBool>,
+    kernel_file_active: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
     event_tx: broadcast::Sender<EtwEvent>,
 }
@@ -31,7 +34,7 @@ unsafe impl Sync for EtwSession {}
 
 impl EtwSession {
     pub fn start() -> Result<Self, String> {
-        let (tx, _) = broadcast::channel(1024);
+        let (tx, _) = broadcast::channel(4096);
 
         // 1. Prepare EVENT_TRACE_PROPERTIES buffer
         // Size must accommodate properties + 2 * MAX_PATH * sizeof(u16)
@@ -84,15 +87,15 @@ impl EtwSession {
 
         info!("ETW Kernel Session started successfully (Handle: {:?})", session_handle);
 
-        // 2. Enable Providers: Kernel-Process & DNS-Client
-        unsafe {
-            // Kernel-Process Provider
+        // 2. Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-File
+        let (k_proc_ok, dns_ok, k_file_ok) = unsafe {
+            // Kernel-Process Provider (WINEVENT_KEYWORD_PROCESS=0x10 | WINEVENT_KEYWORD_IMAGE=0x40)
             let k_res = EnableTraceEx2(
                 session_handle,
                 &KERNEL_PROCESS_GUID,
                 1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
                 4, // TRACE_LEVEL_INFORMATION
-                0, // MatchAnyKeyword
+                0x50,
                 0, // MatchAllKeyword
                 0,
                 None,
@@ -103,13 +106,13 @@ impl EtwSession {
                 info!("Enabled Microsoft-Windows-Kernel-Process ETW provider");
             }
 
-            // DNS-Client Provider
+            // DNS-Client Provider (match all operational DNS query keywords)
             let d_res = EnableTraceEx2(
                 session_handle,
                 &DNS_CLIENT_GUID,
                 1,
                 4,
-                0,
+                u64::MAX,
                 0,
                 0,
                 None,
@@ -136,6 +139,19 @@ impl EtwSession {
             } else {
                 info!("Enabled Microsoft-Windows-Kernel-File ETW provider");
             }
+            (k_res.0 == 0, d_res.0 == 0, f_res.0 == 0)
+        };
+
+        if !k_proc_ok && !dns_ok && !k_file_ok {
+            unsafe {
+                let _ = ControlTraceW(
+                    session_handle,
+                    SESSION_NAME_W,
+                    p_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            return Err("No ETW providers could be enabled (elevation or Performance Log Users required)".to_string());
         }
 
         // 3. Prepare OpenTraceW
@@ -188,9 +204,20 @@ impl EtwSession {
             session_handle,
             trace_handle,
             is_running,
+            kernel_process_active: Arc::new(AtomicBool::new(k_proc_ok)),
+            dns_client_active: Arc::new(AtomicBool::new(dns_ok)),
+            kernel_file_active: Arc::new(AtomicBool::new(k_file_ok)),
             worker_handle: Some(worker_handle),
             event_tx: tx,
         })
+    }
+
+    pub fn provider_flags(&self) -> (bool, bool, bool) {
+        (
+            self.kernel_process_active.load(Ordering::SeqCst),
+            self.dns_client_active.load(Ordering::SeqCst),
+            self.kernel_file_active.load(Ordering::SeqCst),
+        )
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EtwEvent> {

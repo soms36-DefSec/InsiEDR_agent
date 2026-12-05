@@ -6,8 +6,9 @@ use windows::Win32::System::Services::{
     SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
 };
 
-/// Hardens the Windows Service DACL to prevent unauthorized stoppage or modification
-/// even by users in the local Administrators group.
+/// Hardens the Windows Service DACL so Authenticated Users (`AU`) are strictly read/query-only
+/// (`CCLCSWLOCRRC`), while LocalSystem (`SY`) and Builtin Administrators (`BA`) retain lifecycle
+/// control (`RPWPDT`) without granting `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, or `WRITE_OWNER`.
 pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
     let wide_name: Vec<u16> = service_name.encode_utf16().chain(Some(0)).collect();
     unsafe {

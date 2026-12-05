@@ -3,7 +3,6 @@ pub mod terminate;
 pub mod lock;
 pub mod rollback;
 
-use crate::collectors::Collector;
 use crate::protocol::heartbeat::RemoteTask;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -260,7 +259,14 @@ pub fn execute_remote_task_with_context(
     // 3. Dispatch validated command
     let (exit_code, msg) = match task.command.as_str() {
         "isolate_host" => {
-            match isolate::isolate_host(server_target) {
+            let effective_server = task
+                .params
+                .get("server_ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server_target);
+            match isolate::isolate_host(effective_server) {
                 Ok(_) => (0, "Host isolated successfully. Windows firewall containment active.".to_string()),
                 Err(e) => (1, format!("Failed to isolate host: {e}")),
             }
@@ -298,7 +304,23 @@ pub fn execute_remote_task_with_context(
             if let Some(path) = task.params.get("path").and_then(|p| p.as_str()) {
                 let snap = task.params.get("snapshot").and_then(|s| s.as_str());
                 match rollback::rollback_directory(path, snap) {
-                    Ok(report) => (0, format!("Rollback completed: {} files restored ({} bytes)", report.files_restored, report.bytes_restored)),
+                    Ok(report) => {
+                        let code = if report.success { 0 } else { 1 };
+                        (
+                            code,
+                            format!(
+                                "Rollback {}: {} files restored ({} bytes){}",
+                                if report.success { "completed" } else { "completed with errors" },
+                                report.files_restored,
+                                report.bytes_restored,
+                                if report.errors.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("; errors={}", report.errors.join("; "))
+                                }
+                            ),
+                        )
+                    }
                     Err(e) => (1, format!("Rollback failed: {e}")),
                 }
             } else {
@@ -396,7 +418,8 @@ pub fn execute_remote_task_with_context(
                             }
                         }
                         "process_tree" => {
-                            let proc_list = crate::collectors::process_watcher::ProcessWatcherCollector::new().collect();
+                            let proc_list = crate::collectors::process_watcher::ProcessWatcherCollector::new()
+                                .collect_process_tree_snapshot();
                             let raw_procs = proc_list
                                 .metrics
                                 .get("processes")
@@ -440,6 +463,70 @@ pub fn execute_remote_task_with_context(
                         }
                         other => (2, format!("Unsupported case evidence_type '{other}'")),
                     }
+                }
+            }
+        }
+        "update_runtime_config" => {
+            let autonomous = task
+                .params
+                .get("autonomous_containment_enabled")
+                .and_then(|v| v.as_bool());
+            let keystroke = task
+                .params
+                .get("keystroke_biometrics_enabled")
+                .and_then(|v| v.as_bool());
+            let redact = task
+                .params
+                .get("redact_command_lines")
+                .and_then(|v| v.as_bool());
+            let usb_ids = task
+                .params
+                .get("approved_usb_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<String>>()
+                });
+
+            if autonomous.is_none() && keystroke.is_none() && redact.is_none() && usb_ids.is_none() {
+                (2, "Missing runtime config parameters in update_runtime_config".to_string())
+            } else {
+                let mut applied = Vec::new();
+                if let Some(ids) = usb_ids.clone() {
+                    crate::collectors::usb_devices::UsbDeviceMonitor::global().set_policy(ids.clone());
+                    applied.push(format!("approved_usb_ids({} entries)", ids.len()));
+                }
+                if let Some(k) = keystroke {
+                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(k);
+                    applied.push(format!("keystroke_biometrics_enabled={k}"));
+                }
+                if let Some(r) = redact {
+                    crate::collectors::process_watcher::set_runtime_redact_command_lines(r);
+                    applied.push(format!("redact_command_lines={r}"));
+                }
+                if let Some(a) = autonomous {
+                    let live = crate::engine::evaluator::set_active_autonomous_enabled(a);
+                    applied.push(format!("autonomous_containment_enabled={a} (live={live})"));
+                }
+
+                let config_path_opt = active_config
+                    .and_then(|c| c.active_config_path())
+                    .or_else(|| crate::core::config::AgentConfig::load().ok().and_then(|c| c.active_config_path()));
+                if let Some(path) = config_path_opt {
+                    match crate::core::config::AgentConfig::update_runtime_overrides_on_disk(
+                        &path,
+                        autonomous,
+                        usb_ids,
+                        keystroke,
+                        redact,
+                    ) {
+                        Ok(_) => (0, format!("Updated runtime config [{}] and persisted to {}", applied.join(", "), path.display())),
+                        Err(e) => (1, format!("Applied in-memory config [{}] but failed disk persistence: {e}", applied.join(", "))),
+                    }
+                } else {
+                    (0, format!("Applied in-memory runtime config [{}]", applied.join(", ")))
                 }
             }
         }
@@ -506,5 +593,94 @@ mod tests {
         let (code2, msg2) = execute_remote_task(&task, "127.0.0.1", Some(key));
         assert_eq!(code2, 3);
         assert!(msg2.contains("idempotent replay"));
+    }
+
+    #[test]
+    fn sorted_hmac_case_evidence_and_runtime_config_work_end_to_end() {
+        use hmac::Mac;
+        let _reset_guard = scopeguard_reset();
+        fn scopeguard_reset() -> impl Drop {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    crate::collectors::process_watcher::set_runtime_redact_command_lines(true);
+                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(false);
+                    crate::collectors::usb_devices::UsbDeviceMonitor::global().set_policy(vec![]);
+                }
+            }
+            Guard
+        }
+
+        let key = b"my_super_secret_testing_key_32b";
+        let params = serde_json::json!({
+            "z_last": "tail",
+            "case_id": "CASE-SORTED-1",
+            "operator_id": "soc-op",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "evidence_type": "process_tree",
+        });
+        // Simulate server Python `json.dumps(params, sort_keys=True, separators=(",", ":"))`
+        let sorted_str = serde_json::to_string(&params).unwrap();
+        assert!(sorted_str.starts_with("{\"case_id\":"));
+        let tid = format!("ev-{}", uuid::Uuid::new_v4());
+        let payload = format!("{tid}:retrieve_case_evidence:{sorted_str}");
+        let mut mac = <HmacSha256>::new_from_slice(key).unwrap();
+        mac.update(payload.as_bytes());
+        let sig_hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let task = RemoteTask {
+            task_id: tid,
+            command: "retrieve_case_evidence".to_string(),
+            params,
+            signature: Some(sig_hex),
+        };
+        let (code, msg) = execute_remote_task(&task, "127.0.0.1", Some(key));
+        assert_eq!(code, 0, "retrieve_case_evidence failed: {msg}");
+        let receipt: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(receipt["evidence_type"], "process_tree");
+        assert!(receipt["processes"].as_array().is_some());
+
+        // Test update_runtime_config live toggle + config disk persistence
+        let tmp_cfg = std::env::temp_dir().join(format!("insiedr_rt_cfg_{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_cfg, "{}").unwrap();
+        let mut cfg = crate::core::config::AgentConfig::test_default();
+        cfg.loaded_config_path = Some(tmp_cfg.clone());
+
+        let mut rt_task = RemoteTask {
+            task_id: format!("rt-{}", uuid::Uuid::new_v4()),
+            command: "update_runtime_config".to_string(),
+            params: serde_json::json!({
+                "keystroke_biometrics_enabled": true,
+                "redact_command_lines": false,
+                "approved_usb_ids": ["VID_0951&PID_1666"],
+                "autonomous_containment_enabled": true,
+            }),
+            signature: None,
+        };
+        rt_task.signature = Some(sign_task(&rt_task, key).unwrap());
+        let (rt_code, rt_msg) = execute_remote_task_with_context(
+            &rt_task,
+            "127.0.0.1",
+            Some(key),
+            Some(&cfg),
+            None,
+        );
+        assert_eq!(rt_code, 0, "update_runtime_config failed: {rt_msg}");
+        assert!(crate::collectors::keystroke_biometrics::runtime_keystroke_policy_flag()
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!crate::collectors::process_watcher::runtime_redact_command_lines_flag()
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp_cfg).unwrap()).unwrap();
+        assert_eq!(persisted["keystroke_biometrics_enabled"], true);
+        assert_eq!(persisted["redact_command_lines"], false);
+        assert_eq!(persisted["approved_usb_ids"][0], "VID_0951&PID_1666");
+        let _ = std::fs::remove_file(&tmp_cfg);
+        let _ = std::fs::remove_file(tmp_cfg.with_extension("json.lkg.bak"));
     }
 }

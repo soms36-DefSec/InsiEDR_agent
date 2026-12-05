@@ -1668,6 +1668,40 @@ impl RemovableVolumeWatcherManager {
     }
 }
 
+fn resolve_cached_file_hash(
+    cache: &mut HashMap<String, (u64, u128, String)>,
+    path: &str,
+) -> (Option<u64>, Option<String>) {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => m,
+        _ => return (None, None),
+    };
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    if let Some((c_len, c_mtime, c_sha)) = cache.get(path) {
+        if *c_len == len && *c_mtime == mtime_ns {
+            return (Some(len), Some(c_sha.clone()));
+        }
+    }
+
+    let (sz, sha) = sha256_file_bounded(Path::new(path))
+        .map(|(s, h)| (Some(s), Some(h)))
+        .unwrap_or((Some(len), None));
+    if let Some(ref digest) = sha {
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (len, mtime_ns, digest.clone()));
+    }
+    (sz, sha)
+}
+
 fn watch_volume_loop(
     drive_root: &str,
     stop: Arc<AtomicBool>,
@@ -1700,6 +1734,7 @@ fn watch_volume_loop(
 
         let mut buf = vec![0u8; 65536];
         let mut prev_rename_old: Option<String> = None;
+        let mut hash_cache: HashMap<String, (u64, u128, String)> = HashMap::new();
         while !stop.load(Ordering::Relaxed) {
             let mut returned = 0u32;
             let ok = ReadDirectoryChangesW(
@@ -1738,47 +1773,25 @@ fn watch_volume_loop(
                     .unwrap_or_default();
                 let window_id = current_window_id.as_str();
                 match info.Action {
-                    FILE_ACTION_ADDED => {
-                        let (sz, sha) = sha256_file_bounded(Path::new(&full_path))
-                            .map(|(s, h)| (Some(s), Some(h)))
-                            .unwrap_or((None, None));
+                    FILE_ACTION_ADDED | FILE_ACTION_MODIFIED => {
+                        let is_added = info.Action == FILE_ACTION_ADDED;
+                        let (sz, sha) = resolve_cached_file_hash(&mut hash_cache, &full_path);
                         DataMovementEngine::global().ingest(
                             ObservedFileEvent {
                                 event_id: Uuid::new_v4().to_string(),
                                 timestamp_ms: now_ms,
                                 source_channel: FileEventChannel::RemovableDirectoryWatcher,
-                                op: DataMovementOp::DestinationCreate,
+                                op: if is_added {
+                                    DataMovementOp::DestinationCreate
+                                } else {
+                                    DataMovementOp::DestinationWrite
+                                },
                                 path: full_path,
                                 new_path: None,
                                 file_key: None,
                                 pid: None,
                                 process_name_hint: None,
-                                bytes_delta: sz.unwrap_or(0),
-                                total_bytes: sz,
-                                sha256: sha,
-                                sensitivity_tag: None,
-                                transfer_id: None,
-                                error_reason: None,
-                            },
-                            window_id,
-                        );
-                    }
-                    FILE_ACTION_MODIFIED => {
-                        let (sz, sha) = sha256_file_bounded(Path::new(&full_path))
-                            .map(|(s, h)| (Some(s), Some(h)))
-                            .unwrap_or((None, None));
-                        DataMovementEngine::global().ingest(
-                            ObservedFileEvent {
-                                event_id: Uuid::new_v4().to_string(),
-                                timestamp_ms: now_ms,
-                                source_channel: FileEventChannel::RemovableDirectoryWatcher,
-                                op: DataMovementOp::DestinationWrite,
-                                path: full_path,
-                                new_path: None,
-                                file_key: None,
-                                pid: None,
-                                process_name_hint: None,
-                                bytes_delta: 0,
+                                bytes_delta: if is_added { sz.unwrap_or(0) } else { 0 },
                                 total_bytes: sz,
                                 sha256: sha,
                                 sensitivity_tag: None,

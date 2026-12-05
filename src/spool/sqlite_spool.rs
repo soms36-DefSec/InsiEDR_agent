@@ -731,7 +731,11 @@ impl SqliteSpooler {
             rusqlite::Error::InvalidParameterName(format!("window state serialize error: {e}"))
         })?;
         let (final_nonce, final_blob) = self.encrypt_local(&final_bytes)?;
-        let summary_json = serde_json::to_string(&sealed.summary_payload).unwrap_or_else(|_| "{}".into());
+        let summary = serde_json::to_vec(&sealed.summary_payload).map_err(|e| {
+            rusqlite::Error::InvalidParameterName(format!("window summary serialize error: {e}"))
+        })?;
+        let (nonce, ciphertext) = self.encrypt_local(&summary)?;
+        let summary_json = format!("enc1:{nonce}:{ciphertext}");
 
         let next_sealed = if let Some(next) = next_open {
             let next_bytes = serde_json::to_vec(next).map_err(|e| {
@@ -825,6 +829,23 @@ impl SqliteSpooler {
         }
     }
 
+    /// Older sealed rows contain a JSON object. New rows reuse the spool's local encryption.
+    fn decode_window_summary(&self, stored: &str) -> SqlResult<serde_json::Value> {
+        let plaintext;
+        let bytes = if let Some(encrypted) = stored.strip_prefix("enc1:") {
+            let (nonce, ciphertext) = encrypted.split_once(':').ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName("malformed encrypted window summary".into())
+            })?;
+            plaintext = self.decrypt_local(nonce, ciphertext)?;
+            plaintext.as_slice()
+        } else {
+            stored.as_bytes()
+        };
+        serde_json::from_slice(bytes).map_err(|e| {
+            rusqlite::Error::InvalidParameterName(format!("window summary decode error: {e}"))
+        })
+    }
+
     pub fn list_windows_by_status(&self, status: &str, limit: usize) -> SqlResult<Vec<(String, serde_json::Value)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -835,7 +856,7 @@ impl SqliteSpooler {
         let rows = stmt.query_map(params![status, limit], |r| {
             let wid: String = r.get(0)?;
             let raw: String = r.get(1)?;
-            let val = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            let val = self.decode_window_summary(&raw)?;
             Ok((wid, val))
         })?;
         rows.collect()
@@ -1258,6 +1279,24 @@ impl SqliteSpooler {
     }
 
     /// Fetches up to `limit` non-quarantined pending records ordered by priority DESC, id ASC.
+    fn map_spooled_row(row: &rusqlite::Row<'_>) -> SqlResult<SpooledRecord> {
+        Ok(SpooledRecord {
+            id: row.get(0)?,
+            payload_id: row.get(1)?,
+            envelope_json: row.get(2)?,
+            headers_json: row.get(3)?,
+            retry_count: row.get(4)?,
+            state_json: row.get(5)?,
+            endpoint_kind: row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "legacy".to_string()),
+            expected_event_count: row.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
+            sequence_start: row.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+            sequence_end: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
+            member_window_ids_json: row.get(10)?,
+            created_at: row.get(11)?,
+            wire_bytes: row.get(12)?,
+        })
+    }
+
     pub fn peek_batch(&self, limit: usize) -> SqlResult<Vec<SpooledRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1270,24 +1309,27 @@ impl SqliteSpooler {
              LIMIT ?1",
         )?;
 
-        let rows = stmt.query_map(params![limit], |row| {
-            Ok(SpooledRecord {
-                id: row.get(0)?,
-                payload_id: row.get(1)?,
-                envelope_json: row.get(2)?,
-                headers_json: row.get(3)?,
-                retry_count: row.get(4)?,
-                state_json: row.get(5)?,
-                endpoint_kind: row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "legacy".to_string()),
-                expected_event_count: row.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
-                sequence_start: row.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
-                sequence_end: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
-                member_window_ids_json: row.get(10)?,
-                created_at: row.get(11)?,
-                wire_bytes: row.get(12)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit], Self::map_spooled_row)?;
+        let mut results = Vec::new();
+        for r in rows {
+            results.push(r?);
+        }
+        Ok(results)
+    }
 
+    pub fn peek_batch_with_min_priority(&self, limit: usize, min_priority: i32) -> SqlResult<Vec<SpooledRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, payload_id, envelope_json, headers_json, retry_count, state_json,
+                    endpoint_kind, expected_event_count, sequence_start, sequence_end,
+                    member_window_ids_json, created_at, wire_bytes
+             FROM telemetry_spool
+             WHERE quarantined = 0 AND priority >= ?1
+             ORDER BY priority DESC, id ASC
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![min_priority, limit], Self::map_spooled_row)?;
         let mut results = Vec::new();
         for r in rows {
             results.push(r?);
@@ -1496,7 +1538,7 @@ impl SqliteSpooler {
             let sealed_at: String = r.get(1)?;
             let partial: i32 = r.get(2)?;
             let raw: String = r.get(3)?;
-            let val = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            let val = self.decode_window_summary(&raw)?;
             Ok((wid, sealed_at, partial != 0, val))
         })?;
         rows.collect()

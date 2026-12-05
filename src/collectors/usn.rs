@@ -544,12 +544,18 @@ impl UsnCollector {
         if gap {
             days.clear();
         }
+        let file_delete_count = if gap {
+            serde_json::Value::Null
+        } else {
+            json!(days.values().copied().sum::<u64>())
+        };
         CollectorResult::success(
             self.name(),
             now,
             json!({
                 "usn_records_captured": records,
                 "daily_file_deletes_utc": days,
+                "file_delete_count": file_delete_count,
                 "volumes": volumes,
                 "journal_gap_detected": gap,
                 "loss_intervals": loss_intervals,

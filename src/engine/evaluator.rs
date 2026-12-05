@@ -1,7 +1,31 @@
 use chrono::{DateTime, Utc};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+static ACTIVE_AUTONOMOUS_ENGINE: OnceLock<Mutex<Option<Weak<AutonomousEngine>>>> = OnceLock::new();
+
+pub fn register_active_engine(engine: &Arc<AutonomousEngine>) {
+    let slot = ACTIVE_AUTONOMOUS_ENGINE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(Arc::downgrade(engine));
+    }
+}
+
+pub fn set_active_autonomous_enabled(enabled: bool) -> bool {
+    if let Some(slot) = ACTIVE_AUTONOMOUS_ENGINE.get() {
+        if let Ok(guard) = slot.lock() {
+            if let Some(weak) = guard.as_ref() {
+                if let Some(engine) = weak.upgrade() {
+                    engine.set_autonomous_enabled(enabled);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 use crate::collectors::memory_scanner::MemoryThreat;
 use crate::control::isolate::isolate_host;
@@ -28,7 +52,7 @@ pub struct SecurityAlert {
 pub struct AutonomousEngine {
     server_ip: String,
     alert_history: Arc<Mutex<Vec<SecurityAlert>>>,
-    dry_run: bool,
+    dry_run: AtomicBool,
 }
 
 impl AutonomousEngine {
@@ -43,8 +67,20 @@ impl AutonomousEngine {
         Self {
             server_ip: server_target,
             alert_history: Arc::new(Mutex::new(Vec::new())),
-            dry_run,
+            dry_run: AtomicBool::new(dry_run),
         }
+    }
+
+    pub fn set_autonomous_enabled(&self, enabled: bool) {
+        let force_dry = cfg!(test)
+            || std::env::var("INSIEDR_CONTAINMENT_DRY_RUN")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(false);
+        self.dry_run.store(force_dry || !enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_autonomous_enabled(&self) -> bool {
+        !self.dry_run.load(Ordering::SeqCst)
     }
 
     pub fn evaluate_process_start(&self, ps: &EtwProcessStart) -> Option<SecurityAlert> {
@@ -81,6 +117,32 @@ impl AutonomousEngine {
         )
     }
 
+    pub fn evaluate_amsi_threat(
+        &self,
+        reason: &str,
+        pid: u32,
+        process_name: &str,
+        content_len: usize,
+    ) -> SecurityAlert {
+        let lower = reason.to_ascii_lowercase();
+        let rule_id = if lower.contains("shadow") {
+            "IOA-001"
+        } else if lower.contains("mimikatz") || lower.contains("lsass") || lower.contains("credential") {
+            "IOA-004"
+        } else if lower.contains("memory") || lower.contains("injection") || lower.contains("thread") {
+            "IOA-003"
+        } else {
+            "IOA-005"
+        };
+        let rule = crate::engine::rules::get_rule_by_id(rule_id).unwrap_or(&BUILTIN_RULES[4]);
+        self.execute_containment(
+            rule,
+            pid,
+            process_name,
+            &format!("AMSI blocked malicious script buffer ({content_len} bytes): {reason}"),
+        )
+    }
+
     fn execute_containment(
         &self,
         rule: &DetectionRule,
@@ -98,7 +160,7 @@ impl AutonomousEngine {
 
         let current_pid = std::process::id();
 
-        if self.dry_run {
+        if self.dry_run.load(Ordering::SeqCst) {
             action_taken = format!("[DRY RUN] Containment action {:?} simulated for PID {} (rule: {})", rule.action, pid, rule.id);
             info!("[AUTONOMOUS SIMULATION] {}", action_taken);
             containment_success = true;
@@ -150,13 +212,23 @@ impl AutonomousEngine {
                 ContainmentAction::KillProcessAndLockWorkstation => {
                     let mut actions = Vec::new();
                     if pid > 4 && pid != current_pid {
-                        let _ = terminate_process_by_pid(pid);
-                        actions.push(format!("PID {} killed", pid));
+                        match terminate_process_by_pid(pid) {
+                            Ok(_) => actions.push(format!("PID {} killed", pid)),
+                            Err(e) => {
+                                actions.push(format!("PID kill failed ({})", e));
+                                containment_success = false;
+                            }
+                        }
                     } else if pid == current_pid {
                         actions.push("Self-kill skipped".to_string());
                     }
-                    let _ = lock_workstation();
-                    actions.push("Workstation locked".to_string());
+                    match lock_workstation() {
+                        Ok(_) => actions.push("Workstation locked".to_string()),
+                        Err(e) => {
+                            actions.push(format!("Workstation lock failed ({})", e));
+                            containment_success = false;
+                        }
+                    }
                     action_taken = actions.join("; ");
                     info!("[AUTONOMOUS CONTAINMENT] {}", action_taken);
                 }
@@ -195,14 +267,35 @@ impl AutonomousEngine {
             Vec::new()
         }
     }
+
+    pub fn pop_alert_by_id(&self, alert_id: &str) -> bool {
+        if let Ok(mut hist) = self.alert_history.lock() {
+            if let Some(pos) = hist.iter().position(|a| a.alert_id == alert_id) {
+                hist.remove(pos);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Consumes real-time ETW events for the Autonomous IOA Engine without exiting on
 /// `RecvError::Lagged`, recording missed-event gaps on `EtwCollectorHub` instead.
 pub async fn run_ioa_etw_loop(
+    rx: tokio::sync::broadcast::Receiver<crate::etw::EtwEvent>,
+    engine: Arc<AutonomousEngine>,
+    hub: &crate::etw::EtwCollectorHub,
+) {
+    run_ioa_etw_loop_with_notifier(rx, engine, hub, None).await;
+}
+
+/// Consumes real-time ETW events for the Autonomous IOA Engine without exiting on
+/// `RecvError::Lagged`, notifying an optional critical-alert channel immediately on match.
+pub async fn run_ioa_etw_loop_with_notifier(
     mut rx: tokio::sync::broadcast::Receiver<crate::etw::EtwEvent>,
     engine: Arc<AutonomousEngine>,
     hub: &crate::etw::EtwCollectorHub,
+    on_alert: Option<tokio::sync::mpsc::UnboundedSender<SecurityAlert>>,
 ) {
     loop {
         match rx.recv().await {
@@ -213,6 +306,10 @@ pub async fn run_ioa_etw_loop(
                             "[IOA-ALERT] Autonomous engine detected threat: {} (Rule {})",
                             alert.rule_name, alert.rule_id
                         );
+                        if let Some(ref tx) = on_alert {
+                            engine.pop_alert_by_id(&alert.alert_id);
+                            let _ = tx.send(alert);
+                        }
                     }
                 }
             }

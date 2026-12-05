@@ -20,9 +20,10 @@ use crate::protocol::{
 };
 use crate::spool::sqlite_spool::{SpoolPressure, SqliteSpooler};
 use crate::transport::client::{BatchUploadOutcome, InsiTransportClient, TransportError};
-use base64::{engine::general_purpose::URL_SAFE, Engine as _};
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE}, Engine as _};
 use chrono::Utc;
 use prost::Message;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +63,9 @@ pub struct SenderRuntimeState {
     pub total_batches_sent: u64,
     pub total_windows_packed: u64,
     pub pending_task_results: Vec<TaskResultPayload>,
+    pub active_key_id: Option<String>,
+    pub active_aes_key_bytes: Option<[u8; 32]>,
+    pub active_config_version: Option<String>,
 }
 
 impl SenderRuntimeState {
@@ -76,8 +80,116 @@ impl SenderRuntimeState {
             total_batches_sent: 0,
             total_windows_packed: 0,
             pending_task_results: Vec::new(),
+            active_key_id: None,
+            active_aes_key_bytes: None,
+            active_config_version: None,
         }
     }
+}
+
+fn effective_config<'a>(config: &'a AgentConfig, state: &SenderRuntimeState) -> Cow<'a, AgentConfig> {
+    if state.active_key_id.is_none() && state.active_aes_key_bytes.is_none() {
+        return Cow::Borrowed(config);
+    }
+    let mut cloned = config.clone();
+    if let Some(ref kid) = state.active_key_id {
+        cloned.key_id = kid.clone();
+    }
+    if let Some(aes) = state.active_aes_key_bytes {
+        cloned.aes_key_bytes = aes.to_vec();
+    }
+    Cow::Owned(cloned)
+}
+
+/// Freezes live/non-window `CollectorResult` events atomically into the durable SQLite spool
+/// (`priority >= 2` for critical real-time alerts, `priority = 1` for state-cached routine batches).
+pub fn freeze_live_collector_batch(
+    config: &AgentConfig,
+    spooler: &SqliteSpooler,
+    username: &str,
+    priority: BatchPriority,
+    spool_priority: i32,
+    state_json: Option<&str>,
+    events: &[CollectorResult],
+) -> Result<String, String> {
+    if events.is_empty() {
+        return Err("cannot freeze empty live batch".to_string());
+    }
+    let batch_id = Uuid::new_v4().to_string();
+    let cap = config.batch_max_events.clamp(1, 1000);
+    let slice = &events[..events.len().min(cap)];
+    spooler
+        .freeze_wire_for_endpoint(
+            &batch_id,
+            slice.len(),
+            spool_priority,
+            &[],
+            state_json,
+            config.use_batch_ingest,
+            |epoch, seq_start| {
+                if !config.use_batch_ingest {
+                    let record = &slice[0];
+                    let created_at = record.collected_at.clone();
+                    let (wire, binary, headers) = match config.serialization_format {
+                        SerializationFormat::Json => {
+                            let mut payload = TelemetryPayload::with_username(
+                                config.agent_id.clone(),
+                                config.hostname.clone(),
+                                username.to_string(),
+                                batch_id.clone(),
+                                created_at.clone(),
+                            );
+                            for ev in slice {
+                                payload.add_collector(ev.clone());
+                            }
+                            let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
+                            let (env, headers) =
+                                encrypt_wire_bytes_for_config(config, &batch_id, &raw, created_at)?;
+                            (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
+                        }
+                        SerializationFormat::Protobuf => {
+                            let batch = TelemetryBatch::from_collectors(
+                                batch_id.clone(),
+                                config.agent_id.clone(),
+                                epoch.into(),
+                                config.hostname.clone(),
+                                username.into(),
+                                priority,
+                                seq_start,
+                                slice,
+                            );
+                            let (env, headers) = encrypt_wire_proto_for_config(
+                                config,
+                                &batch_id,
+                                &batch.to_protobuf_bytes(),
+                                created_at,
+                                "",
+                                CONTENT_FORMAT_PROTOBUF,
+                            )?;
+                            (env.encode_to_vec(), true, headers)
+                        }
+                    };
+                    let headers_json = serde_json::to_string(&headers).map_err(|e| e.to_string())?;
+                    return Ok((wire, binary, headers_json));
+                }
+                let (wire_payload, is_proto, hdr_json, _decoded, _wire_len) =
+                    build_frozen_batch_wire_for_config(
+                        config,
+                        &batch_id,
+                        epoch,
+                        seq_start,
+                        priority,
+                        &config.hostname,
+                        username,
+                        slice,
+                        None,
+                        None,
+                    )?;
+                Ok((wire_payload, is_proto, hdr_json))
+            },
+        )
+        .map_err(|e| format!("freeze live batch failed: {e}"))?;
+    Ok(batch_id)
 }
 
 pub fn encrypt_wire_bytes_for_config(
@@ -457,10 +569,25 @@ pub fn pack_sealed_windows_with_control(
             },
         );
         res.hostname = hostname.to_string();
-        let item_bytes = serde_json::to_vec(&res)
-            .map(|v| v.len())
-            .unwrap_or(1024)
-            .saturating_add(256);
+        let encoded_len = |res: &CollectorResult| {
+            serde_json::to_vec(res).map(|v| v.len() + 256).map_err(|e| e.to_string())
+        };
+        let mut item_bytes = encoded_len(&res)?;
+        // Large reference lists can exceed one envelope on a busy host. Keep the
+        // complete lists in the encrypted sealed row identified by window_id.
+        for field in ["evidence_refs", "open_incident_ids"] {
+            if item_bytes <= MAX_WIRE_BATCH_BYTES / 2 {
+                break;
+            }
+            if let Some(refs) = res.metrics.get_mut(field).and_then(|v| v.as_array_mut()) {
+                let count = refs.len();
+                if count > 0 {
+                    refs.clear();
+                    res.metrics[format!("{field}_spooled_count")] = count.into();
+                    item_bytes = encoded_len(&res)?;
+                }
+            }
+        }
 
         if !chosen_results.is_empty()
             && (approx_decoded + item_bytes > MAX_DECODED_BATCH_BYTES
@@ -481,6 +608,7 @@ pub fn pack_sealed_windows_with_control(
     let count = chosen_results.len();
     let mut captured_wire_bytes = 0usize;
 
+    let eff = effective_config(config, state);
     spooler
         .freeze_wire_for_endpoint(
             &batch_id,
@@ -488,32 +616,32 @@ pub fn pack_sealed_windows_with_control(
             BatchPriority::Normal.spool_level(),
             &chosen_ids,
             None,
-            config.use_batch_ingest,
+            eff.use_batch_ingest,
             |epoch, seq_start| {
-                if !config.use_batch_ingest {
+                if !eff.use_batch_ingest {
                     let record = &chosen_results[0];
                     let created_at = record.collected_at.clone();
-                    let (wire, binary, headers) = match config.serialization_format {
+                    let (wire, binary, headers) = match eff.serialization_format {
                         SerializationFormat::Json => {
                             let mut payload = TelemetryPayload::with_username(
-                                config.agent_id.clone(), hostname.into(), username.into(),
+                                eff.agent_id.clone(), hostname.into(), username.into(),
                                 batch_id.clone(), created_at.clone(),
                             );
                             payload.add_collector(record.clone());
                             let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
                             let (env, headers) = encrypt_wire_bytes_for_config(
-                                config, &batch_id, &raw, created_at,
+                                &eff, &batch_id, &raw, created_at,
                             )?;
                             (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
                         }
                         SerializationFormat::Protobuf => {
                             let batch = TelemetryBatch::from_collectors(
-                                batch_id.clone(), config.agent_id.clone(), epoch.into(),
+                                batch_id.clone(), eff.agent_id.clone(), epoch.into(),
                                 hostname.into(), username.into(), BatchPriority::Normal,
                                 seq_start, &chosen_results,
                             );
                             let (env, headers) = encrypt_wire_proto_for_config(
-                                config, &batch_id, &batch.to_protobuf_bytes(), created_at,
+                                &eff, &batch_id, &batch.to_protobuf_bytes(), created_at,
                                 "", CONTENT_FORMAT_PROTOBUF,
                             )?;
                             (env.encode_to_vec(), true, headers)
@@ -525,7 +653,7 @@ pub fn pack_sealed_windows_with_control(
                 }
                 let (wire_payload, is_proto, hdr_json, _decoded, wire_len) =
                     build_frozen_batch_wire_for_config(
-                        config,
+                        &eff,
                         &batch_id,
                         epoch,
                         seq_start,
@@ -554,9 +682,10 @@ pub enum DrainStepOutcome {
     TransientError { retry_after_ms: u64 },
 }
 
-fn apply_control_directive(
+async fn apply_control_directive(
     config: &AgentConfig,
     spooler: &SqliteSpooler,
+    transport: &InsiTransportClient,
     runtime: &mut SenderRuntimeState,
     directive: BatchControlDirective,
 ) {
@@ -566,25 +695,23 @@ fn apply_control_directive(
     if let Some(allow) = directive.allow_background_replay {
         runtime.allow_background_replay = allow;
     }
-    if let (Some(matrix_val), Some(sig_hex)) = (directive.policy_matrix, directive.signature_hmac) {
-        match crate::engine::policy_matrix::verify_signed_policy_matrix_hmac(
-            &matrix_val,
-            &sig_hex,
-            &config.aes_key_bytes,
-        ) {
-            Ok(matrix) => {
-                let _ = matrix.save_to_path(std::path::Path::new(&config.policy_matrix_path));
-                crate::engine::policy_matrix::set_active_policy_matrix(matrix);
-            }
-            Err(e) => {
-                eprintln!("[Sender] Ignoring invalid server PolicyMatrix signature: {e}");
-            }
-        }
-    }
     if let Some(ref upd) = directive.config_update {
         let new_tok = upd.get("agent_token").and_then(|v| v.as_str());
         let new_kid = upd.get("key_id").and_then(|v| v.as_str());
         let new_aes = upd.get("aes_key_base64").and_then(|v| v.as_str());
+        if let Some(tok) = new_tok {
+            transport.set_agent_token(Some(tok.to_string()));
+        }
+        if let Some(kid) = new_kid {
+            runtime.active_key_id = Some(kid.to_string());
+        }
+        if let Some(aes_b64) = new_aes {
+            if let Ok(decoded) = URL_SAFE.decode(aes_b64).or_else(|_| STANDARD.decode(aes_b64)) {
+                if let Ok(arr) = <[u8; 32]>::try_from(decoded.as_slice()) {
+                    runtime.active_aes_key_bytes = Some(arr);
+                }
+            }
+        }
         if new_tok.is_some() || new_kid.is_some() || new_aes.is_some() {
             if let Some(cfg_path) = config.active_config_path() {
                 if let Err(e) =
@@ -595,20 +722,46 @@ fn apply_control_directive(
             }
         }
     }
+    let eff = effective_config(config, runtime);
+    if let (Some(matrix_val), Some(sig_hex)) = (directive.policy_matrix, directive.signature_hmac) {
+        match crate::engine::policy_matrix::verify_signed_policy_matrix_hmac(
+            &matrix_val,
+            &sig_hex,
+            &eff.aes_key_bytes,
+        ) {
+            Ok(matrix) => {
+                runtime.active_config_version = Some(matrix.policy_version.clone());
+                let _ = matrix.save_to_path(std::path::Path::new(&eff.policy_matrix_path));
+                crate::engine::policy_matrix::set_active_policy_matrix(matrix);
+            }
+            Err(e) => {
+                eprintln!("[Sender] Ignoring invalid server PolicyMatrix signature: {e}");
+            }
+        }
+    }
     for task in directive.pending_tasks {
         println!(
             "[ControlPlane] Executing server task: {} (id={})",
             task.command, task.task_id
         );
+        if eff.egress_profile != EgressProfile::Strict {
+            let _ = transport.send_task_ack(&eff.agent_id, &task.task_id).await;
+        }
         let (exit_code, msg) = crate::control::execute_remote_task_with_context(
             &task,
-            &config.server_url,
-            Some(&config.aes_key_bytes),
-            Some(config),
+            &eff.server_url,
+            Some(&eff.aes_key_bytes),
+            Some(eff.as_ref()),
             Some(spooler),
         );
+        if exit_code == 0 && task.command == "apply_signed_policy" {
+            let ver = crate::engine::policy_matrix::get_active_policy_matrix().policy_version;
+            if !ver.is_empty() {
+                runtime.active_config_version = Some(ver);
+            }
+        }
         runtime.pending_task_results.push(TaskResultPayload {
-            agent_id: config.agent_id.clone(),
+            agent_id: eff.agent_id.clone(),
             task_id: task.task_id,
             status: if exit_code == 0 {
                 "success".into()
@@ -632,7 +785,11 @@ async fn drain_spool_slice_inner(
     min_priority: Option<i32>,
     allow_inline_401_refresh: bool,
 ) -> (DrainStepOutcome, Option<BatchControlDirective>) {
-    let backlog = match spooler.peek_batch(16) {
+    let backlog = match min_priority {
+        Some(min_p) => spooler.peek_batch_with_min_priority(16, min_p),
+        None => spooler.peek_batch(16),
+    };
+    let backlog = match backlog {
         Ok(records) => records,
         Err(e) => {
             eprintln!("[Sender] Unable to read spool: {e}");
@@ -925,13 +1082,18 @@ pub async fn execute_scheduled_slot<F>(
             }
         }
 
+        let cfg_ver = runtime
+            .active_config_version
+            .as_deref()
+            .unwrap_or(&status_provider.config_version)
+            .to_string();
         let piggy_hb = PiggybackedHeartbeat {
             hostname: config.hostname.clone(),
             ip_address: status_provider.local_ip.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             status: hb_status.clone(),
             metrics: host_metrics.clone(),
-            config_version: status_provider.config_version.clone(),
+            config_version: cfg_ver,
         };
         let has_existing_pending = spooler
             .peek_batch(1)
@@ -972,49 +1134,21 @@ pub async fn execute_scheduled_slot<F>(
             false
         };
 
-        // If no existing/packed telemetry batch exists but we have queued task results, wrap them with heartbeat
-        // into one minimal control-exchange TelemetryBatch so task results + heartbeat + control happen in 1 request.
-        if !has_existing_pending && !packed_now && !runtime.pending_task_results.is_empty() {
-            let now_rfc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let status_ev = CollectorResult::success(
-                "sensor-health",
-                &now_rfc,
-                serde_json::json!({
-                    "spool_queue_depth": host_metrics.spool_queue_depth,
-                    "memory_status": host_metrics.memory_status,
-                    "cpu_status": host_metrics.cpu_status,
-                }),
-                QualityFlags::default(),
-            );
-            let task_batch_id = Uuid::new_v4().to_string();
-            let pending_tasks_copy = runtime.pending_task_results.clone();
-            let freeze_res = spooler.freeze_batch_atomic_wire(
-                &task_batch_id,
-                1,
-                BatchPriority::Normal.spool_level(),
-                &[],
-                None,
-                |epoch, seq_start| {
-                    let (wire_payload, is_proto, hdr_json, _, _) =
-                        build_frozen_batch_wire_for_config(
-                            config,
-                            &task_batch_id,
-                            epoch,
-                            seq_start,
-                            BatchPriority::Normal,
-                            &config.hostname,
-                            &active_user,
-                            std::slice::from_ref(&status_ev),
-                            Some(piggy_hb.clone()),
-                            Some(pending_tasks_copy.clone()),
-                        )?;
-                    Ok((wire_payload, is_proto, hdr_json))
-                },
-            );
-            if freeze_res.is_ok() {
-                runtime.pending_task_results.clear();
+        // A control-only slot uses the existing task-result route without inventing a telemetry event.
+        if !has_existing_pending && !packed_now {
+            if let Some(task) = runtime.pending_task_results.first() {
+                match transport.send_task_result(task).await {
+                    Ok(()) => { runtime.pending_task_results.remove(0); }
+                    Err(TransportError::ServerRejected(401 | 403, _)) => runtime.needs_token_refresh = true,
+                    Err(TransportError::ServerRejected(429 | 503, _)) => {
+                        runtime.throttled_until = Some(TokioInstant::now() + Duration::from_secs(5));
+                    }
+                    Err(e) => eprintln!("[Sender/Strict] Task result remains pending: {e}"),
+                }
+                return;
             }
-        } else if packed_now && staged_tasks_for_pack.is_some() {
+        }
+        if packed_now && staged_tasks_for_pack.is_some() {
             runtime.pending_task_results.clear();
         }
 
@@ -1035,10 +1169,15 @@ pub async fn execute_scheduled_slot<F>(
             )
             .await;
             if let Some(directive) = control_opt {
-                apply_control_directive(config, spooler, runtime, directive);
+                apply_control_directive(config, spooler, transport, runtime, directive).await;
             }
         } else {
             // Spool empty & no pending task results: send ONE heartbeat HTTP exchange which also receives policy & control info.
+            let cfg_ver = runtime
+                .active_config_version
+                .as_deref()
+                .unwrap_or(&status_provider.config_version)
+                .to_string();
             let hb_req = HeartbeatRequest {
                 agent_id: config.agent_id.clone(),
                 hostname: config.hostname.clone(),
@@ -1046,7 +1185,7 @@ pub async fn execute_scheduled_slot<F>(
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
                 status: hb_status,
                 metrics: host_metrics,
-                config_version: status_provider.config_version.clone(),
+                config_version: cfg_ver,
             };
             match transport.send_heartbeat(&hb_req).await {
                 Ok(hb_resp) => {
@@ -1057,7 +1196,7 @@ pub async fn execute_scheduled_slot<F>(
                     if directive.config_update.is_none() {
                         directive.config_update = hb_resp.config_update;
                     }
-                    apply_control_directive(config, spooler, runtime, directive);
+                    apply_control_directive(config, spooler, transport, runtime, directive).await;
                 }
                 Err(TransportError::ServerRejected(401 | 403, _)) => {
                     runtime.needs_token_refresh = true;
@@ -1076,18 +1215,44 @@ pub async fn execute_scheduled_slot<F>(
     }
 
     // Default profile: responsive policy + multi-batch recovery + heartbeat + immediate task result delivery
+    if runtime.needs_token_refresh {
+        if let Some(ref enroll_tok) = config.enrollment_token {
+            let epoch = spooler.ensure_epoch().unwrap_or_default();
+            if let Ok(Some(new_token)) = transport
+                .register_agent(&config.agent_id, &config.hostname, &epoch, enroll_tok)
+                .await
+            {
+                runtime.needs_token_refresh = false;
+                if let Some(cfg_path) = config.active_config_path() {
+                    let _ = AgentConfig::rotate_credentials_on_disk(
+                        &cfg_path,
+                        Some(&new_token),
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     if let Ok(policy) = transport.fetch_policy(&config.agent_id).await {
         if let Some(th) = policy.throttle_hint {
             runtime.server_pressure_state = th.pressure_state;
             runtime.allow_background_replay = th.allow_background_replay;
         }
         if let (Some(matrix_val), Some(sig_hex)) = (policy.policy_matrix, policy.signature_hmac) {
+            let eff_key = runtime
+                .active_aes_key_bytes
+                .as_ref()
+                .map(|a| a.as_slice())
+                .unwrap_or(&config.aes_key_bytes);
             match crate::engine::policy_matrix::verify_signed_policy_matrix_hmac(
                 &matrix_val,
                 &sig_hex,
-                &config.aes_key_bytes,
+                eff_key,
             ) {
                 Ok(matrix) => {
+                    runtime.active_config_version = Some(matrix.policy_version.clone());
                     let _ = matrix.save_to_path(std::path::Path::new(&config.policy_matrix_path));
                     crate::engine::policy_matrix::set_active_policy_matrix(matrix);
                 }
@@ -1117,7 +1282,13 @@ pub async fn execute_scheduled_slot<F>(
         Err(e) => eprintln!("[Sender] Recovery packing deferred: {e}"),
     }
 
-    for _ in 0..8 {
+    // Cap reconnect burst rate in Default profile to protect HDD ingest servers from thundering herds.
+    let max_drain: usize = if runtime.server_pressure_state == "normal" && runtime.allow_background_replay {
+        4
+    } else {
+        1
+    };
+    for drain_idx in 0..max_drain {
         let (out, ctrl) = drain_spool_slice_inner(
             config,
             spooler,
@@ -1129,10 +1300,19 @@ pub async fn execute_scheduled_slot<F>(
         )
         .await;
         if let Some(d) = ctrl {
-            apply_control_directive(config, spooler, runtime, d);
+            apply_control_directive(config, spooler, transport, runtime, d).await;
         }
         match out {
-            DrainStepOutcome::SentBatch { .. } => continue,
+            DrainStepOutcome::SentBatch { .. } => {
+                if drain_idx + 1 < max_drain
+                    && runtime.server_pressure_state == "normal"
+                    && runtime.allow_background_replay
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    continue;
+                }
+                break;
+            }
             _ => break,
         }
     }
@@ -1146,6 +1326,11 @@ pub async fn execute_scheduled_slot<F>(
         }
     }
 
+    let cfg_ver = runtime
+        .active_config_version
+        .as_deref()
+        .unwrap_or(&status_provider.config_version)
+        .to_string();
     let hb_req = HeartbeatRequest {
         agent_id: config.agent_id.clone(),
         hostname: config.hostname.clone(),
@@ -1153,24 +1338,31 @@ pub async fn execute_scheduled_slot<F>(
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         status: hb_status,
         metrics: host_metrics,
-        config_version: status_provider.config_version.clone(),
+        config_version: cfg_ver,
     };
-    if let Ok(hb_resp) = transport.send_heartbeat(&hb_req).await {
-        let mut directive = hb_resp.control.unwrap_or_default();
-        if directive.pending_tasks.is_empty() && !hb_resp.pending_tasks.is_empty() {
-            directive.pending_tasks = hb_resp.pending_tasks;
-        }
-        if directive.config_update.is_none() {
-            directive.config_update = hb_resp.config_update;
-        }
-        apply_control_directive(config, spooler, runtime, directive);
-        let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
-        for res in ready {
-            if transport.send_task_result(&res).await.is_err() {
-                runtime.pending_task_results.push(res);
-                break;
+    match transport.send_heartbeat(&hb_req).await {
+        Ok(hb_resp) => {
+            let mut directive = hb_resp.control.unwrap_or_default();
+            if directive.pending_tasks.is_empty() && !hb_resp.pending_tasks.is_empty() {
+                directive.pending_tasks = hb_resp.pending_tasks;
+            }
+            if directive.config_update.is_none() {
+                directive.config_update = hb_resp.config_update;
+            }
+            apply_control_directive(config, spooler, transport, runtime, directive).await;
+            let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
+            for res in ready {
+                if transport.send_task_result(&res).await.is_err() {
+                    runtime.pending_task_results.push(res);
+                    break;
+                }
             }
         }
+        Err(TransportError::ServerRejected(401 | 403, _)) => {
+            runtime.needs_token_refresh = true;
+            runtime.auth_retry_after = Some(TokioInstant::now() + Duration::from_secs(15));
+        }
+        Err(_) => {}
     }
 
     if let Ok(mut reg) = ProcessRegistry::global().lock() {
@@ -1201,10 +1393,14 @@ pub async fn run_unified_sender_loop<F>(
         config.window_interval_secs,
     );
     let mut next_slot = TokioInstant::now() + initial_wait;
+    let hb_enabled = config.egress_profile != EgressProfile::Strict;
+    let hb_interval = Duration::from_secs(config.heartbeat_interval_secs.max(5));
+    let mut next_hb = TokioInstant::now() + Duration::from_secs(2);
 
     loop {
         let now_inst = TokioInstant::now();
         let sleep_dur = next_slot.saturating_duration_since(now_inst);
+        let hb_sleep_dur = next_hb.saturating_duration_since(now_inst);
         tokio::select! {
             _ = tokio::time::sleep(sleep_dur), if phase_offset_secs.is_some() => {
                 execute_scheduled_slot(
@@ -1222,6 +1418,21 @@ pub async fn run_unified_sender_loop<F>(
                     config.window_interval_secs,
                 );
                 next_slot = TokioInstant::now() + wait;
+                if hb_enabled {
+                    next_hb = TokioInstant::now() + hb_interval;
+                }
+            }
+            _ = tokio::time::sleep(hb_sleep_dur), if hb_enabled => {
+                execute_scheduled_slot(
+                    &config,
+                    &spooler,
+                    &transport,
+                    &state_cache,
+                    &mut runtime,
+                    &status_provider,
+                    &mut sample_host_metrics,
+                ).await;
+                next_hb = TokioInstant::now() + hb_interval;
             }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
@@ -1247,7 +1458,7 @@ pub async fn run_unified_sender_loop<F>(
                             }
                             let (outcome, ctrl) = drain_spool_slice_inner(&config, &spooler, &transport, &state_cache, &mut runtime, Some(2), true).await;
                             if let Some(d) = ctrl {
-                                apply_control_directive(&config, &spooler, &mut runtime, d);
+                                apply_control_directive(&config, &spooler, &transport, &mut runtime, d).await;
                             }
                             match outcome {
                                 DrainStepOutcome::SentBatch { .. } => {
@@ -1267,8 +1478,37 @@ pub async fn run_unified_sender_loop<F>(
                             &status_provider,
                             &mut sample_host_metrics,
                         ).await;
+                        if hb_enabled {
+                            next_hb = TokioInstant::now() + hb_interval;
+                        }
                     }
-                    Some(SenderCommand::WakeRoutine) => {}
+                    Some(SenderCommand::WakeRoutine) => {
+                        if config.egress_profile == EgressProfile::Strict {
+                            continue;
+                        }
+                        if let Some(until) = runtime.throttled_until {
+                            if TokioInstant::now() < until {
+                                continue;
+                            }
+                        }
+                        for _ in 0..4 {
+                            let (outcome, ctrl) = drain_spool_slice_inner(&config, &spooler, &transport, &state_cache, &mut runtime, None, true).await;
+                            if let Some(d) = ctrl {
+                                apply_control_directive(&config, &spooler, &transport, &mut runtime, d).await;
+                            }
+                            match outcome {
+                                DrainStepOutcome::SentBatch { .. } => continue,
+                                _ => break,
+                            }
+                        }
+                        let ready: Vec<TaskResultPayload> = std::mem::take(&mut runtime.pending_task_results);
+                        for res in ready {
+                            if transport.send_task_result(&res).await.is_err() {
+                                runtime.pending_task_results.push(res);
+                                break;
+                            }
+                        }
+                    }
                     Some(SenderCommand::Shutdown) | None => break,
                 }
             }
@@ -1617,5 +1857,347 @@ mod tests {
 
         let _ = std::fs::remove_file(&cfg.policy_matrix_path);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn default_profile_recovery_drain_caps_burst_and_respects_pressure() {
+        let mut cfg = AgentConfig::test_default();
+        cfg.egress_profile = EgressProfile::Default;
+        cfg.use_batch_ingest = true;
+        cfg.recovery_packing_enabled = false;
+        cfg.serialization_format = SerializationFormat::Json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break 0;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    if hdr_end == 0 {
+                        return;
+                    }
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..hdr_end]).to_string();
+                    let cl = hdr_str
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while req_buf.len() < hdr_end + 4 + cl {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_str = String::from_utf8_lossy(&req_buf[hdr_end + 4..]).to_string();
+                    let bid = serde_json::from_str::<serde_json::Value>(&body_str)
+                        .ok()
+                        .and_then(|v| v["payload_id"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| "rec-batch".to_string());
+                    let resp_body = serde_json::json!({
+                        "ok": true,
+                        "batch_id": bid,
+                        "status": "durably_accepted",
+                        "accepted_events": 1,
+                        "rejected_events": 0,
+                        "duplicate": false
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        cfg.server_url = format!("http://{addr}");
+
+        let spooler = Arc::new(SqliteSpooler::new(":memory:", 100).unwrap());
+        spooler.init_boot_generation(1_700_000_000).unwrap();
+
+        for idx in 1..=6u64 {
+            let batch_id = format!("batch-rec-{idx}");
+            let ev = CollectorResult::success(
+                "process-monitor",
+                "2026-11-29T12:00:00Z",
+                serde_json::json!({"seq": idx}),
+                QualityFlags::default(),
+            );
+            spooler
+                .freeze_batch_atomic(&batch_id, 1, 1, &[], None, |ep, seq| {
+                    let (e, h, _, _) = build_frozen_batch_wire(
+                        &cfg,
+                        &batch_id,
+                        ep,
+                        seq,
+                        BatchPriority::Normal,
+                        "WIN-REC",
+                        "alice",
+                        &[ev.clone()],
+                    )?;
+                    Ok((e, h))
+                })
+                .unwrap();
+        }
+        assert_eq!(spooler.queue_depth(), 6);
+
+        let transport = InsiTransportClient::new(&cfg.server_url);
+        let cache = AsyncMutex::new(TelemetryStateCache::new(300));
+        let sp = HostStatusProvider {
+            local_ip: "127.0.0.1".into(),
+            config_version: "v1".into(),
+        };
+
+        // Under elevated pressure, Default profile must drain at most 1 batch per slot.
+        let mut rt_elevated = SenderRuntimeState::new();
+        rt_elevated.server_pressure_state = "elevated".to_string();
+        let t_elev = std::time::Instant::now();
+        execute_scheduled_slot(&cfg, &spooler, &transport, &cache, &mut rt_elevated, &sp, || {
+            (Some(1.0), Some(20.0))
+        })
+        .await;
+        assert_eq!(spooler.queue_depth(), 5, "Elevated pressure must cap recovery drain at 1 batch");
+        assert!(t_elev.elapsed() < Duration::from_millis(1200));
+
+        // Under normal pressure, Default profile must cap recovery drain at 4 batches and space them by 1500ms.
+        let mut rt_normal = SenderRuntimeState::new();
+        let t_norm = std::time::Instant::now();
+        execute_scheduled_slot(&cfg, &spooler, &transport, &cache, &mut rt_normal, &sp, || {
+            (Some(1.0), Some(20.0))
+        })
+        .await;
+        assert_eq!(spooler.queue_depth(), 1, "Normal pressure must cap recovery drain at 4 batches of the 5 remaining");
+        assert!(
+            t_norm.elapsed() >= Duration::from_millis(4000),
+            "Recovery drain must pace 3 inter-batch gaps (~4500ms), actual {:?}",
+            t_norm.elapsed()
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wake_critical_dispatches_ioa_alerts_without_waiting_for_180s_slot() {
+        let mut cfg = AgentConfig::test_default();
+        cfg.egress_profile = EgressProfile::Default;
+        cfg.use_batch_ingest = true;
+        cfg.serialization_format = SerializationFormat::Protobuf;
+
+        let path = std::env::temp_dir().join(format!("insiedr-wake-crit-{}.sqlite", Uuid::new_v4()));
+        let spooler = Arc::new(SqliteSpooler::new(&path, 500).unwrap());
+        spooler.init_boot_generation(1_700_000_000).unwrap();
+
+        let (addr, hits, srv) = spawn_stub_batch_server(202, |req| {
+            let batch_id = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("x-payload-id:"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_else(|| "live-crit".to_string());
+            serde_json::json!({
+                "ok": true,
+                "batch_id": batch_id,
+                "status": "durably_accepted",
+                "accepted_events": 1,
+                "rejected_events": 0,
+                "duplicate": false
+            })
+            .to_string()
+        })
+        .await;
+        cfg.server_url = format!("http://{addr}");
+
+        let mut alert = CollectorResult::success(
+            "ioa-alerts",
+            "2026-11-29T12:00:00Z",
+            serde_json::json!({
+                "alert_count": 1,
+                "threats_detected": 1,
+                "alerts": [{"rule_id": "IOA-001", "rule_name": "Recovery Inhibition"}],
+            }),
+            QualityFlags {
+                exact: true,
+                partial: false,
+                elevated: true,
+                heuristic: false,
+            },
+        );
+        alert.status = "critical".to_string();
+
+        let started = std::time::Instant::now();
+        freeze_live_collector_batch(
+            &cfg,
+            &spooler,
+            "alice",
+            BatchPriority::Critical,
+            2,
+            None,
+            &[alert],
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel(8);
+        let transport = Arc::new(InsiTransportClient::new(&cfg.server_url));
+        let cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(300)));
+        let cfg_arc = Arc::new(cfg.clone());
+        let sender_handle = tokio::spawn(run_unified_sender_loop(
+            cfg_arc,
+            spooler.clone(),
+            transport,
+            cache,
+            HostStatusProvider {
+                local_ip: "127.0.0.1".into(),
+                config_version: "v1".into(),
+            },
+            None,
+            rx,
+            || (Some(1.0), Some(20.0)),
+        ));
+
+        tx.send(SenderCommand::WakeCritical).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(hits.load(Ordering::SeqCst) >= 1, "WakeCritical must deliver immediately");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(spooler.queue_depth(), 0, "acknowledged critical batch must be retired from spool");
+
+        let _ = tx.send(SenderCommand::Shutdown).await;
+        let _ = sender_handle.await;
+        srv.abort();
+        drop(spooler);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path.with_extension("key"));
+    }
+
+    #[tokio::test]
+    async fn config_update_rotates_token_and_key_in_memory_without_restart() {
+        let mut cfg = AgentConfig::test_default();
+        let tmp_cfg = std::env::temp_dir().join(format!("insiedr-rot-mem-{}.json", Uuid::new_v4()));
+        std::fs::write(&tmp_cfg, "{}").unwrap();
+        cfg.loaded_config_path = Some(tmp_cfg.clone());
+
+        let path = std::env::temp_dir().join(format!("insiedr-rot-sp-{}.sqlite", Uuid::new_v4()));
+        let spooler = SqliteSpooler::new(&path, 500).unwrap();
+        spooler.init_boot_generation(1_700_000_000).unwrap();
+        let transport = InsiTransportClient::new(&cfg.server_url).with_agent_token(Some("old-tok".into()));
+        let mut rt = SenderRuntimeState::new();
+
+        let new_aes = vec![0x42u8; 32];
+        let new_aes_b64 = URL_SAFE.encode(&new_aes);
+        let directive = BatchControlDirective {
+            config_update: Some(serde_json::json!({
+                "agent_token": "rotated-tok-999",
+                "key_id": "key-v2",
+                "aes_key_base64": new_aes_b64,
+            })),
+            ..Default::default()
+        };
+        apply_control_directive(&cfg, &spooler, &transport, &mut rt, directive).await;
+
+        assert_eq!(rt.active_key_id.as_deref(), Some("key-v2"));
+        assert_eq!(rt.active_aes_key_bytes, Some([0x42u8; 32]));
+        let eff = effective_config(&cfg, &rt);
+        assert_eq!(eff.key_id, "key-v2");
+        assert_eq!(eff.aes_key_bytes, new_aes);
+
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp_cfg).unwrap()).unwrap();
+        assert_eq!(disk["agent_token"], "rotated-tok-999");
+        assert_eq!(disk["key_id"], "key-v2");
+
+        drop(spooler);
+        let _ = std::fs::remove_file(&tmp_cfg);
+        let _ = std::fs::remove_file(tmp_cfg.with_extension("json.lkg.bak"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path.with_extension("key"));
+    }
+
+    #[test]
+    fn peak_retention_rollover_and_480_offline_windows_pack_cleanly() {
+        let mut cfg = AgentConfig::test_default();
+        cfg.recovery_packing_enabled = true;
+        cfg.recovery_pack_max_windows = 9;
+        let spooler = SqliteSpooler::new(":memory:", 5000).unwrap();
+        spooler.init_boot_generation(1_700_000_000).unwrap();
+
+        let b0 = WindowBounds::for_timestamp_ms(1_700_000_000_000, 0);
+        let mut w0 = WindowReducerState::new("ep-480", b0, 1, "v1", 0);
+        // Spike poll: 250 processes, 45 suspicious DNS, memory threat
+        let spike = CollectorResult::success(
+            "process-watcher",
+            "2023-11-14T22:13:20Z",
+            serde_json::json!({"process_count": 250, "admin_process_count": 12}),
+            QualityFlags { exact: true, ..Default::default() },
+        );
+        w0.ingest_collector_result(CollectorId::ProcessWatcher, &spike);
+        // Calm poll later in SAME 180s window: only 15 processes
+        let calm = CollectorResult::success(
+            "process-watcher",
+            "2023-11-14T22:14:50Z",
+            serde_json::json!({"process_count": 15, "admin_process_count": 2}),
+            QualityFlags { exact: true, ..Default::default() },
+        );
+        w0.ingest_collector_result(CollectorId::ProcessWatcher, &calm);
+        assert_eq!(w0.latched_peaks.get("process-watcher.process_count").copied(), Some(250.0));
+        assert_eq!(w0.latched_peaks.get("peak_process_count").copied(), Some(250.0));
+        assert_eq!(w0.ending_gauges.get("ending_process_count").and_then(|v| v.as_u64()), Some(15));
+
+        let sealed0 = w0.into_sealed_record(b0.end_unix_ms);
+        assert_eq!(sealed0.summary_payload["latched_peaks"]["process-watcher.process_count"], 250.0);
+        let b1 = WindowBounds::for_timestamp_ms(b0.end_unix_ms, 0);
+        let w1 = w0.start_successor(b1, 1);
+        assert!(
+            !w1.latched_peaks.contains_key("process-watcher.process_count")
+                && !w1.latched_peaks.contains_key("peak_process_count"),
+            "successor 180s window must start fresh without prior process spike"
+        );
+
+        // Pack 480 offline sealed windows (24h outage simulation)
+        let mut b = b0;
+        for i in 0..480 {
+            let mut w = WindowReducerState::new("ep-480", b, 1, "v1", i);
+            w.increment_counter("process_starts", 10 + (i % 7) as u64);
+            let s = w.into_sealed_record(b.end_unix_ms);
+            spooler.seal_window_atomic(&s, &w, None).unwrap();
+            b = WindowBounds::for_timestamp_ms(b.end_unix_ms, 0);
+        }
+        assert_eq!(spooler.count_windows_by_status("sealed"), 480);
+
+        let rt = SenderRuntimeState::new();
+        let mut packed_batches = 0usize;
+        let mut packed_windows = 0usize;
+        while let Some((_, cnt, wire_len)) =
+            pack_sealed_windows_for_recovery(&cfg, &spooler, &rt, "WIN-480", "alice").unwrap()
+        {
+            assert!(cnt <= 9);
+            assert!(wire_len < MAX_WIRE_BATCH_BYTES);
+            packed_batches += 1;
+            packed_windows += cnt;
+        }
+        assert_eq!(packed_windows, 480);
+        assert_eq!(packed_batches, 54); // 53 * 9 + 1 * 3 = 480
+        assert_eq!(spooler.count_windows_by_status("sealed"), 0);
+        assert_eq!(spooler.count_windows_by_status("frozen"), 480);
     }
 }

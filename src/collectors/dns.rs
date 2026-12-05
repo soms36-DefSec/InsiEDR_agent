@@ -37,7 +37,7 @@ impl Collector for DnsCollector {
             "chisel",
         ];
 
-        if hub.is_active() {
+        if hub.is_dns_client_active() {
             let queries = hub.drain_dns_queries();
             let mut captured = Vec::new();
             let mut suspicious_count = 0u64;

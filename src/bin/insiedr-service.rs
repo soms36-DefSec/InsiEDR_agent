@@ -12,39 +12,103 @@ use insiedr_core::collectors::dns::DnsCollector;
 use insiedr_core::collectors::driver_monitor::DriverMonitorCollector;
 use insiedr_core::collectors::email::EmailCollector;
 use insiedr_core::collectors::file_integrity::FileIntegrityCollector;
-use insiedr_core::collectors::keystroke_biometrics::KeystrokeBiometricsCollector;
+use insiedr_core::collectors::keystroke_biometrics::{
+    runtime_keystroke_policy_flag, set_runtime_keystroke_policy_enabled,
+    KeystrokeBiometricsCollector,
+};
 use insiedr_core::collectors::logon::LogonCollector;
 use insiedr_core::collectors::lsass::LsassCollector;
 use insiedr_core::collectors::named_pipe::NamedPipeCollector;
 use insiedr_core::collectors::network::NetworkCollector;
 use insiedr_core::collectors::persistence::PersistenceCollector;
 use insiedr_core::collectors::printer::PrintMonitorCollector;
-use insiedr_core::collectors::process_watcher::ProcessWatcherCollector;
+use insiedr_core::collectors::process_watcher::{
+    runtime_redact_command_lines_flag, set_runtime_redact_command_lines, ProcessWatcherCollector,
+};
 use insiedr_core::collectors::sensor_health::SensorHealthCollector;
 use insiedr_core::collectors::short_term_edr::ShortTermEdrCollector;
 use insiedr_core::collectors::usb_devices::{UsbDeviceCollector, UsbDeviceMonitor};
 use insiedr_core::collectors::usn::UsnCollector;
 use insiedr_core::collectors::wmi_activity::WmiActivityCollector;
-use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
+use insiedr_core::collectors::memory_scanner::{MemoryScannerCollector, MemoryThreat};
 use insiedr_core::collectors::{CollectionTier, Collector, CollectorId};
-use insiedr_core::core::config::AgentConfig;
+use insiedr_core::core::config::{AgentConfig, EgressProfile};
 use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::state_cache::TelemetryStateCache;
-use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
+use insiedr_core::protocol::payload::{BatchPriority, CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    execute_scheduled_slot, run_unified_sender_loop, HostStatusProvider, SenderCommand,
-    SenderRuntimeState,
+    execute_scheduled_slot, freeze_live_collector_batch, run_unified_sender_loop,
+    HostStatusProvider, SenderCommand, SenderRuntimeState,
 };
 use std::env;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
+
+static MIDWINDOW_MEMORY_SCAN: AtomicBool = AtomicBool::new(false);
+static MIDWINDOW_PERSISTENCE_SCAN: AtomicBool = AtomicBool::new(false);
+static LAST_MIDWINDOW_SCAN_MS: AtomicI64 = AtomicI64::new(0);
+const MIDWINDOW_SCAN_COOLDOWN_MS: i64 = 15_000;
+
+fn request_midwindow_scans() {
+    MIDWINDOW_MEMORY_SCAN.store(true, AtomicOrdering::Release);
+    MIDWINDOW_PERSISTENCE_SCAN.store(true, AtomicOrdering::Release);
+}
+
+fn is_high_risk_image_or_cmd(name: &str, cmd: &str) -> bool {
+    let img_l = name.to_ascii_lowercase();
+    let cmd_l = cmd.to_ascii_lowercase();
+    const TRIGGERS: &[&str] = &[
+        "powershell",
+        "pwsh",
+        "cmd.exe",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "wscript",
+        "cscript",
+        "certutil",
+        "schtasks",
+        "sc.exe",
+        "reg.exe",
+        "wmic",
+        "bitsadmin",
+    ];
+    TRIGGERS
+        .iter()
+        .any(|t| img_l.contains(t) || cmd_l.contains(t))
+}
+
+fn security_alerts_to_collector_result(
+    alerts: &[insiedr_core::engine::evaluator::SecurityAlert],
+    now: &str,
+) -> CollectorResult {
+    let alerts_count = alerts.len();
+    let alerts_json = serde_json::to_value(alerts).unwrap_or_else(|_| serde_json::json!([]));
+    let mut res = CollectorResult::success(
+        "ioa-alerts",
+        now,
+        serde_json::json!({
+            "alert_count": alerts_count,
+            "threats_detected": alerts_count,
+            "alerts": alerts_json,
+        }),
+        QualityFlags {
+            exact: true,
+            partial: false,
+            elevated: true,
+            heuristic: false,
+        },
+    );
+    res.status = "critical".to_string();
+    res
+}
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, FILETIME};
@@ -300,6 +364,12 @@ fn init_spooler_and_window(
         if let (Some(sealed), Some(mut snapshot)) = (expired_sealed, prev_open) {
             snapshot.partial = sealed.partial;
             snapshot.gap_reasons = sealed.gap_reasons.clone();
+            snapshot.usb_ending_known = sealed
+                .summary_payload
+                .get("usb")
+                .and_then(|u| u.get("ending_state_known"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             spooler.seal_window_atomic(&sealed, &snapshot, Some(&active_win))?;
             println!(
                 "[Window] Reconciled expired window {} on startup (partial={}, gaps={:?})",
@@ -386,6 +456,8 @@ struct ServiceWindow {
     phase_offset_secs: u64,
     spooler: Arc<SqliteSpooler>,
     sender: mpsc::Sender<SenderCommand>,
+    dirty_seq: u64,
+    last_checkpoint_seq: u64,
 }
 
 impl ServiceWindow {
@@ -401,17 +473,25 @@ impl ServiceWindow {
         self.accounted_until_ms = self.accounted_until_ms.max(covered_until);
     }
 
-    /// Returns the open window without implicitly rolling over mid-cycle.
-    /// Rollover is coordinated at window boundaries after in-flight cycles complete.
-    fn active_mut(&mut self) -> &mut WindowReducerState {
-        let now = chrono::Utc::now().timestamp_millis();
-        self.update_coverage(now);
-        &mut self.open
+    fn mark_dirty(&mut self) {
+        self.dirty_seq = self.dirty_seq.saturating_add(1);
+    }
+
+    /// The locked handoff of a completed sample determines its observation window.
+    fn active_mut(&mut self) -> rusqlite::Result<&mut WindowReducerState> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let end = self.open.bounds.end_unix_ms;
+        if now_ms.saturating_sub(end) <= 5_000 {
+            self.update_coverage(now_ms);
+        }
+        if now_ms >= end {
+            self.seal_open_window(now_ms)?;
+        }
+        Ok(&mut self.open)
     }
 
     fn seal_open_window(&mut self, now: i64) -> rusqlite::Result<()> {
         let end = self.open.bounds.end_unix_ms;
-        self.update_coverage(now);
         let missed_boundary = now - end > 5_000;
         if missed_boundary {
             self.open.add_gap_reason("missed_window_boundary_or_sleep");
@@ -420,16 +500,17 @@ impl ServiceWindow {
         if self.open.covered_ms < (WINDOW_DURATION_MS as u64).saturating_sub(1_000) {
             self.open.add_gap_reason("incomplete_window_coverage");
         }
-        let next_anchor = now.max(end);
-        let bounds = WindowBounds::for_timestamp_ms(next_anchor, self.phase_offset_secs);
+        let bounds = WindowBounds::for_timestamp_ms(now, self.phase_offset_secs);
         let mut next = self.open.start_successor(bounds, self.open.boot_generation);
         if bounds.start_unix_ms > end {
             next.add_gap_reason("skipped_window_interval_after_sleep");
         }
-        let sealed = self.open.into_sealed_record(end.min(now));
+        let sealed = self.open.into_sealed_record(end);
         self.spooler.seal_window_atomic(&sealed, &self.open, Some(&next))?;
-        self.accounted_until_ms = if now < end || missed_boundary { now } else { end };
+        self.accounted_until_ms = if missed_boundary { now } else { end };
         self.open = next;
+        self.dirty_seq = self.dirty_seq.saturating_add(1);
+        self.last_checkpoint_seq = self.dirty_seq;
         RemovableVolumeWatcherManager::global().set_window_id(&self.open.window_id);
         // A full channel already has a pending slot. SQLite owns every sealed record.
         let _ = self.sender.try_send(SenderCommand::FlushOnce);
@@ -437,15 +518,18 @@ impl ServiceWindow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_cycle(
+    cfg: &AgentConfig,
     collectors: &[Box<dyn Collector>],
     window: &Mutex<ServiceWindow>,
     spooler: &SqliteSpooler,
+    state_cache: &AsyncMutex<TelemetryStateCache>,
+    sender_tx: &mpsc::Sender<SenderCommand>,
     autonomous_engine: &insiedr_core::engine::evaluator::AutonomousEngine,
-    inv_mem_due: bool,
 ) -> rusqlite::Result<()> {
     let usb_monitor = UsbDeviceMonitor::global();
-    let window_id = window.lock().unwrap().active_mut().window_id.clone();
+    let window_id = window.lock().unwrap().active_mut()?.window_id.clone();
     // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
     for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
         let ts_ms = fio.timestamp.timestamp_millis();
@@ -488,70 +572,297 @@ fn collect_cycle(
     if !transitions.is_empty() {
         let id = {
             let mut guard = window.lock().unwrap();
-            let active = guard.active_mut();
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            for transition in transitions {
-                active.apply_usb_transition(transition, &now);
+            {
+                let active = guard.active_mut()?;
+                for transition in transitions {
+                    active.apply_usb_transition(transition, &now);
+                }
             }
-            active.window_id.clone()
+            guard.mark_dirty();
+            guard.open.window_id.clone()
         };
         RemovableVolumeWatcherManager::global().sync_watchers(&usb_monitor.mounted_usb_volumes(), &id);
     }
 
-    for c in collectors {
-        let id = c.id();
-        let (window_id, due) = {
-            let mut guard = window.lock().unwrap();
-            let active = guard.active_mut();
-            let due = match id.tier() {
-                CollectionTier::Routine => true,
-                CollectionTier::Inventory | CollectionTier::Memory => {
-                    !active.window_collectors_seen.iter().any(|name| name == id.as_str())
-                        || inv_mem_due
-                        || (id == CollectorId::Http
-                            && insiedr_core::collectors::browser_history::has_pending_extension_events())
-                }
-            };
-            (active.window_id.clone(), due)
-        };
-        let live_usb = id == CollectorId::Devices && !usb_events.is_empty();
-        if !due && !live_usb {
-            continue;
-        }
-        let result = if id == CollectorId::Devices {
-            UsbDeviceCollector::new().collect_observations(std::mem::take(&mut usb_events), due)
-        } else {
-            c.collect_with_spool(Some(spooler), &window_id)
-        };
-        window.lock().unwrap().active_mut().ingest_collector_result(id, &result);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let cooldown_ready =
+        now_ms.saturating_sub(LAST_MIDWINDOW_SCAN_MS.load(AtomicOrdering::Relaxed)) >= MIDWINDOW_SCAN_COOLDOWN_MS;
+    let trigger_mem_mid = cooldown_ready && MIDWINDOW_MEMORY_SCAN.swap(false, AtomicOrdering::AcqRel);
+    let trigger_pers_mid = cooldown_ready && MIDWINDOW_PERSISTENCE_SCAN.swap(false, AtomicOrdering::AcqRel);
+    if trigger_mem_mid || trigger_pers_mid {
+        LAST_MIDWINDOW_SCAN_MS.store(now_ms, AtomicOrdering::Release);
     }
 
+    // Snapshot due status under one short lock before parallel collection
+    let (active_window_id, due_flags) = {
+        let mut guard = window.lock().unwrap();
+        let active = guard.active_mut()?;
+        let flags: Vec<(usize, CollectorId, bool)> = collectors
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let id = c.id();
+                let due = match id {
+                    CollectorId::Http => !active.latched_peaks.contains_key("http.profiles_scanned"),
+                    CollectorId::Devices => !active.latched_peaks.contains_key("devices.usbstor_registry_count"),
+                    CollectorId::MemoryScanner => {
+                        trigger_mem_mid
+                            || !active.window_collectors_seen.iter().any(|name| name == id.as_str())
+                    }
+                    CollectorId::PersistenceMonitor => {
+                        trigger_pers_mid
+                            || !active.window_collectors_seen.iter().any(|name| name == id.as_str())
+                    }
+                    _ => {
+                        id.tier() == CollectionTier::Routine
+                            || !active.window_collectors_seen.iter().any(|name| name == id.as_str())
+                    }
+                };
+                (idx, id, due)
+            })
+            .collect();
+        (active.window_id.clone(), flags)
+    };
+
+    let mut special_results: Vec<(usize, CollectorId, CollectorResult)> = Vec::new();
+    let mut regular_tasks: Vec<(usize, CollectorId)> = Vec::new();
+    let mut sensor_health_slot: Option<(usize, CollectorId)> = None;
+
+    for (idx, id, due) in due_flags {
+        if id == CollectorId::SensorHealth && due {
+            sensor_health_slot = Some((idx, id));
+        } else if id == CollectorId::Http && !due {
+            if let Some(events) = BrowserHistoryCollector::collect_pending_extension_events() {
+                special_results.push((idx, id, events));
+            }
+        } else if id == CollectorId::Devices {
+            let live_usb = !usb_events.is_empty();
+            if due || live_usb {
+                special_results.push((
+                    idx,
+                    id,
+                    UsbDeviceCollector::new().collect_observations(std::mem::take(&mut usb_events), due),
+                ));
+            }
+        } else if due {
+            regular_tasks.push((idx, id));
+        }
+    }
+
+    // Run independent due collectors concurrently across up to 4 scoped worker threads
+    let collected_regular: Mutex<Vec<(usize, CollectorId, CollectorResult)>> =
+        Mutex::new(Vec::with_capacity(regular_tasks.len()));
+    let next_task = AtomicUsize::new(0);
+    let worker_count = regular_tasks.len().min(4).max(1);
+    if !regular_tasks.is_empty() {
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    while let Some(&(idx, id)) = {
+                        let i = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+                        regular_tasks.get(i)
+                    } {
+                        let res = collectors[idx].collect_with_spool(Some(spooler), &active_window_id);
+                        collected_regular.lock().unwrap().push((idx, id, res));
+                    }
+                });
+            }
+        });
+    }
+
+    let mut all_collected = collected_regular.into_inner().unwrap();
+    all_collected.extend(special_results);
+    // Run SensorHealth after other collectors so ETW/drop stats reflect the cycle accurately.
+    if let Some((idx, id)) = sensor_health_slot {
+        let res = collectors[idx].collect_with_spool(Some(spooler), &active_window_id);
+        all_collected.push((idx, id, res));
+    }
+    all_collected.sort_by_key(|(idx, _, _)| *idx);
+
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ioa_alerts = autonomous_engine.drain_alerts();
-    if !ioa_alerts.is_empty() {
-        let alerts_count = ioa_alerts.len();
-        let alerts_json = serde_json::to_value(&ioa_alerts).unwrap_or_else(|_| serde_json::json!([]));
-        let mut alert_res = CollectorResult::success(
-            "ioa-alerts",
-            &now,
-            serde_json::json!({
-                "alert_count": alerts_count,
-                "threats_detected": alerts_count,
-                "alerts": alerts_json,
-            }),
-            QualityFlags {
-                exact: true,
-                partial: false,
-                elevated: true,
-                heuristic: false,
-            },
-        );
-        alert_res.status = "critical".to_string();
+    let mut high_risk_proc_seen = false;
+    let mut critical_events: Vec<CollectorResult> = Vec::new();
+    let mut routine_candidates: Vec<CollectorResult> = Vec::new();
+
+    for (_, id, mut result) in all_collected {
+        result.hostname = cfg.hostname.clone();
+        if id == CollectorId::ProcessWatcher {
+            let etw_proc_active = insiedr_core::etw::EtwCollectorHub::global().is_kernel_process_active();
+            static SEEN_FALLBACK_PIDS: std::sync::OnceLock<Mutex<std::collections::HashSet<(u32, String)>>> =
+                std::sync::OnceLock::new();
+            let seen_cache = SEEN_FALLBACK_PIDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            if let Some(procs) = result.metrics.get("processes").and_then(|v| v.as_array()) {
+                for p in procs {
+                    let src = p.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = p
+                        .get("cmd")
+                        .or_else(|| p.get("command_line"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if src == "etw-kernel-realtime" {
+                        if is_high_risk_image_or_cmd(name, cmd) {
+                            high_risk_proc_seen = true;
+                            break;
+                        }
+                    } else if src == "snapshot-fallback" && !etw_proc_active {
+                        let pid = p.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let ppid = p.get("ppid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let is_new = if let Ok(mut guard) = seen_cache.lock() {
+                            if guard.len() > 4096 {
+                                guard.clear();
+                            }
+                            guard.insert((pid, name.to_string()))
+                        } else {
+                            false
+                        };
+                        if is_new {
+                            if is_high_risk_image_or_cmd(name, cmd) {
+                                high_risk_proc_seen = true;
+                            }
+                            if !cmd.is_empty() {
+                                let ps = insiedr_core::etw::types::EtwProcessStart {
+                                    pid,
+                                    parent_pid: ppid,
+                                    image_name: name.to_string(),
+                                    command_line: cmd.to_string(),
+                                    user_sid: None,
+                                    timestamp: chrono::Utc::now(),
+                                };
+                                let _ = autonomous_engine.evaluate_process_start(&ps);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if id == CollectorId::DecoyMonitor && result.status == "critical" {
+            let affected = result
+                .metrics
+                .get("affected_object")
+                .and_then(|v| v.as_str())
+                .unwrap_or("decoy");
+            let _ = autonomous_engine.evaluate_decoy_tampering(affected, None);
+            request_midwindow_scans();
+        } else if id == CollectorId::MemoryScanner && result.status == "critical" {
+            static SEEN_MEM_ALERTS: std::sync::OnceLock<Mutex<std::collections::HashSet<(u32, String)>>> =
+                std::sync::OnceLock::new();
+            let seen_mem = SEEN_MEM_ALERTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            if let Some(threats) = result.metrics.get("sample_threats").and_then(|v| v.as_array()) {
+                for tv in threats.iter().take(5) {
+                    if let Ok(threat) = serde_json::from_value::<MemoryThreat>(tv.clone()) {
+                        let ttype_low = threat.threat_type.to_ascii_lowercase();
+                        let pname_low = threat.process_name.to_ascii_lowercase();
+                        let is_jit_host = [
+                            "powershell", "dotnet", "w3wp", "node", "electron", "teams", "slack", "chrome", "msedge",
+                        ]
+                        .iter()
+                        .any(|&j| pname_low.contains(j));
+                        let high_conf = ttype_low.contains("reflective pe")
+                            || ttype_low.contains("hollowing")
+                            || !is_jit_host;
+                        if high_conf {
+                            let is_new = if let Ok(mut guard) = seen_mem.lock() {
+                                if guard.len() > 2048 {
+                                    guard.clear();
+                                }
+                                guard.insert((threat.pid, threat.base_address.clone()))
+                            } else {
+                                true
+                            };
+                            if is_new {
+                                let _ = autonomous_engine.evaluate_memory_threat(&threat);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if result.status == "critical" {
+            critical_events.push(result.clone());
+        } else {
+            routine_candidates.push(result.clone());
+        }
+
+        // Put back temporarily by mutating tuple isn't needed; re-ingest cleanly below.
         window
             .lock()
             .unwrap()
-            .active_mut()
+            .active_mut()?
+            .ingest_collector_result(id, &result);
+    }
+    if high_risk_proc_seen {
+        request_midwindow_scans();
+    }
+
+    let ioa_alerts = autonomous_engine.drain_alerts();
+    if !ioa_alerts.is_empty() {
+        request_midwindow_scans();
+        let mut alert_res = security_alerts_to_collector_result(&ioa_alerts, &now);
+        alert_res.hostname = cfg.hostname.clone();
+        window
+            .lock()
+            .unwrap()
+            .active_mut()?
             .ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
+        critical_events.push(alert_res);
+    }
+
+    window.lock().unwrap().mark_dirty();
+
+    // Under Default egress profile, freeze immediate critical alerts (priority >= 2)
+    // and state-cached routine streams for responsive server ingestion & dashboards,
+    // while keeping EgressProfile::Strict strictly within its 1-request-per-slot envelope.
+    if cfg.egress_profile != EgressProfile::Strict {
+        let username = insiedr_core::core::session::get_active_console_username()
+            .unwrap_or_else(|| cfg.username.clone());
+        if !critical_events.is_empty() {
+            match freeze_live_collector_batch(
+                cfg,
+                spooler,
+                &username,
+                BatchPriority::Critical,
+                2,
+                None,
+                &critical_events,
+            ) {
+                Ok(_) => {
+                    let _ = sender_tx.try_send(SenderCommand::WakeCritical);
+                }
+                Err(e) => eprintln!("[Spool] Critical live batch freeze failed: {e}"),
+            }
+        }
+        if !routine_candidates.is_empty() {
+            let (pending_json, to_send) = {
+                let mut cache = state_cache.blocking_lock();
+                let mut pending = cache.begin_batch(Instant::now());
+                let mut kept = Vec::new();
+                for ev in routine_candidates {
+                    if cache.stage_result(&mut pending, &ev, false).unwrap_or(true) {
+                        kept.push(ev);
+                    }
+                }
+                let p_json = serde_json::to_string(&pending).ok();
+                (p_json, kept)
+            };
+            if !to_send.is_empty() {
+                match freeze_live_collector_batch(
+                    cfg,
+                    spooler,
+                    &username,
+                    BatchPriority::Normal,
+                    1,
+                    pending_json.as_deref(),
+                    &to_send,
+                ) {
+                    Ok(_) => {
+                        let _ = sender_tx.try_send(SenderCommand::WakeRoutine);
+                    }
+                    Err(e) => eprintln!("[Spool] Routine live batch freeze failed: {e}"),
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -565,8 +876,15 @@ async fn run_sensor_runtime(
     println!("=== InsiEDR Enterprise Agent v{} ({}) ===", AGENT_VERSION, if scm_managed { "SCM Service" } else { "Console" });
 
     // 0. Enable Windows Enterprise EDR Privileges (SeDebugPrivilege, SeSecurityPrivilege, SeBackupPrivilege)
-    insiedr_core::core::privileges::enable_core_edr_privileges();
-    println!("[Privileges] Windows SeDebugPrivilege, SeSecurityPrivilege & SeBackupPrivilege enabled");
+    let (enabled_privs, failed_privs) = insiedr_core::core::privileges::enable_core_edr_privileges();
+    if failed_privs.is_empty() {
+        println!("[Privileges] Enabled all core privileges: {:?}", enabled_privs);
+    } else {
+        println!(
+            "[Privileges] Enabled {:?}; unavailable {:?} (user-mode/limited token drops unsupported privileges cleanly)",
+            enabled_privs, failed_privs
+        );
+    }
 
     // 1. Enforce Resource Governor (Max 3.00% CPU via Windows Job Object hard cap)
     if let Err(e) = set_cpu_rate_cap(300) {
@@ -600,16 +918,23 @@ async fn run_sensor_runtime(
         config.server_url.clone(),
         config.autonomous_containment_enabled,
     ));
+    insiedr_core::engine::evaluator::register_active_engine(&autonomous_engine);
+    set_runtime_keystroke_policy_enabled(config.keystroke_biometrics_enabled);
+    set_runtime_redact_command_lines(config.redact_command_lines);
+    let (crit_alert_tx, mut crit_alert_rx) =
+        mpsc::unbounded_channel::<insiedr_core::engine::evaluator::SecurityAlert>();
     let _etw_session = insiedr_core::etw::initialize_etw();
     if let Some(ref session) = _etw_session {
         println!("[ETW] Real-time Kernel ETW Session active with Autonomous IOA Engine");
         let rx = session.subscribe();
         let engine_clone = autonomous_engine.clone();
+        let alert_tx_etw = crit_alert_tx.clone();
         tokio::spawn(async move {
-            insiedr_core::engine::evaluator::run_ioa_etw_loop(
+            insiedr_core::engine::evaluator::run_ioa_etw_loop_with_notifier(
                 rx,
                 engine_clone,
                 insiedr_core::etw::EtwCollectorHub::global(),
+                Some(alert_tx_etw),
             )
             .await;
         });
@@ -620,7 +945,10 @@ async fn run_sensor_runtime(
     // 3. Session 0 IPC Named Pipe Server (create first pipe instance synchronously before reporting SERVICE_RUNNING)
     // Run the blocking ConnectNamedPipe accept loop on a dedicated OS thread rather than
     // `tokio::task::spawn_blocking`, so Tokio runtime drop on `--once`/service stop cannot hang.
-    let keystrokes_policy_enabled = config.keystroke_biometrics_enabled;
+    let keystroke_flag_ipc = Arc::clone(runtime_keystroke_policy_flag());
+    let corp_domains_ipc = Arc::new(config.corporate_domains.clone());
+    let engine_ipc = autonomous_engine.clone();
+    let crit_ipc_tx = crit_alert_tx.clone();
     let initial_pipe_server = insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME)
         .map_err(|e| format!("Failed creating Session 0 IPC pipe: {e}"))?;
     let pipe_shutdown_rx = shutdown_rx.clone();
@@ -688,6 +1016,10 @@ async fn run_sensor_runtime(
             match server_res {
                 Ok(server) => {
                     if server.wait_for_client() {
+                        let engine_ipc = Arc::clone(&engine_ipc);
+                        let crit_ipc_tx = crit_ipc_tx.clone();
+                        let corp_domains_ipc = Arc::clone(&corp_domains_ipc);
+                        let keystroke_flag_ipc = Arc::clone(&keystroke_flag_ipc);
                         std::thread::spawn(move || {
                             while let Ok(msg_bytes) = server.read_message() {
                                 if let Ok(msg_str) = std::str::from_utf8(&msg_bytes) {
@@ -707,6 +1039,39 @@ async fn run_sensor_runtime(
                                             }
                                             Some("insiedr-amsi-provider") => {
                                                 println!("[AMSI-IPC] AMSI telemetry received: {}", msg_str.trim());
+                                                let blocked = val
+                                                    .get("blocked")
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or_else(|| {
+                                                        val.get("result")
+                                                            .and_then(|v| v.as_str())
+                                                            .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "clean" | "allowed"))
+                                                            .unwrap_or(true)
+                                                    });
+                                                if blocked {
+                                                    let reason = val
+                                                        .get("reason")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("malicious_script_detected");
+                                                    let pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                                    let proc_name = val
+                                                        .get("process_name")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("script-host");
+                                                    let content_len = val
+                                                        .get("content_len")
+                                                        .and_then(|v| v.as_u64())
+                                                        .unwrap_or(0) as usize;
+                                                    let alert = engine_ipc.evaluate_amsi_threat(
+                                                        reason,
+                                                        pid,
+                                                        proc_name,
+                                                        content_len,
+                                                    );
+                                                    engine_ipc.pop_alert_by_id(&alert.alert_id);
+                                                    let _ = crit_ipc_tx.send(alert);
+                                                    request_midwindow_scans();
+                                                }
                                             }
                                             Some("insiedr-broker-clipboard") => {
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "clipboard") {
@@ -750,19 +1115,16 @@ async fn run_sensor_runtime(
                                             }
                                             Some("insiedr-browser-extension") => {
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "browser-extension") {
-                                                    let corp_domains = AgentConfig::load()
-                                                        .map(|c| c.corporate_domains)
-                                                        .unwrap_or_default();
                                                     insiedr_core::collectors::browser_history::ingest_browser_extension_event(
                                                         verified_sid,
                                                         &verified_user,
                                                         &val,
-                                                        &corp_domains,
+                                                        &corp_domains_ipc,
                                                     );
                                                 }
                                             }
                                             Some("insiedr-broker-keystrokes") => {
-                                                if !keystrokes_policy_enabled {
+                                                if !keystroke_flag_ipc.load(AtomicOrdering::Relaxed) {
                                                     continue;
                                                 }
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "keystrokes") {
@@ -843,6 +1205,11 @@ async fn run_sensor_runtime(
     usb_monitor.start_monitoring();
     {
         let now_boot = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        if usb_monitor.is_healthy() {
+            // Refresh ending presence after downtime while retaining this window's peaks.
+            open_window.present_usb_devices.clear();
+            open_window.usb_ending_known = true;
+        }
         let (startup_usb_tr, _) = usb_monitor.drain_transitions();
         for tr in startup_usb_tr {
             open_window.apply_usb_transition(tr, &now_boot);
@@ -883,8 +1250,10 @@ async fn run_sensor_runtime(
         Box::new(LogonCollector::new()),
         Box::new(NetworkCollector::new()),
         Box::new(UsbDeviceCollector::new()),
-        Box::new(BrowserHistoryCollector::new()),
-        Box::new(KeystrokeBiometricsCollector::with_enabled(config.keystroke_biometrics_enabled)),
+        Box::new(BrowserHistoryCollector::with_corporate_domains(config.corporate_domains.clone())),
+        Box::new(KeystrokeBiometricsCollector::with_shared_policy_flag(Arc::clone(
+            runtime_keystroke_policy_flag(),
+        ))),
         Box::new(ActivityCollector::new()),
         Box::new(ClipboardCollector::new()),
         Box::new(NamedPipeCollector::new()),
@@ -892,10 +1261,12 @@ async fn run_sensor_runtime(
         Box::new(PersistenceCollector::new()),
         Box::new(DecoyCollector::new()),
         Box::new(UsnCollector::new()),
-        Box::new(ProcessWatcherCollector::new()),
+        Box::new(ProcessWatcherCollector::with_shared_redact(Arc::clone(
+            runtime_redact_command_lines_flag(),
+        ))),
         Box::new(FileIntegrityCollector::new()),
         Box::new(ShortTermEdrCollector::new()),
-        Box::new(EmailCollector::new()),
+        Box::new(EmailCollector::with_corporate_domains(config.corporate_domains.clone())),
         Box::new(DnsCollector::new()),
         Box::new(LsassCollector::new()),
         Box::new(WmiActivityCollector::new()),
@@ -905,14 +1276,18 @@ async fn run_sensor_runtime(
         Box::new(SensorHealthCollector::new()),
     ];
 
+    let config_arc = Arc::new(config.clone());
     let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(config.snapshot_interval_secs)));
-    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(1);
+    let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(16);
+    let initial_window_dirty = open_window.window_collectors_seen.len() as u64;
     let window = Arc::new(Mutex::new(ServiceWindow {
         open: open_window,
         accounted_until_ms: chrono::Utc::now().timestamp_millis(),
         phase_offset_secs,
         spooler: spooler.clone(),
         sender: sender_tx.clone(),
+        dirty_seq: initial_window_dirty,
+        last_checkpoint_seq: initial_window_dirty,
     }));
     let status_provider = HostStatusProvider { local_ip, config_version: active_policy_version };
     let mut cpu_tracker = CpuTracker::new();
@@ -921,11 +1296,59 @@ async fn run_sensor_runtime(
         None
     } else {
         Some(tokio::spawn(run_unified_sender_loop(
-            Arc::new(config.clone()), spooler.clone(), transport.clone(), state_cache.clone(),
-            status_provider.clone(), None, sender_rx,
+            config_arc.clone(), spooler.clone(), transport.clone(), state_cache.clone(),
+            status_provider.clone(), Some(phase_offset_secs), sender_rx,
             move || (cpu_tracker.get_cpu_percent(), get_process_memory_mb()),
         )))
     };
+
+    // Real-time critical IOA/AMSI alert lane: dispatches alerts within < 1s via WakeCritical
+    // while latching them into the active 180s window.
+    {
+        let crit_window = window.clone();
+        let crit_spooler = spooler.clone();
+        let crit_cfg = config_arc.clone();
+        let crit_sender = sender_tx.clone();
+        tokio::spawn(async move {
+            while let Some(alert) = crit_alert_rx.recv().await {
+                request_midwindow_scans();
+                let mut batch = vec![alert];
+                while let Ok(more) = crit_alert_rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 32 {
+                        break;
+                    }
+                }
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut alert_res = security_alerts_to_collector_result(&batch, &now);
+                alert_res.hostname = crit_cfg.hostname.clone();
+                if let Ok(mut guard) = crit_window.lock() {
+                    if let Ok(active) = guard.active_mut() {
+                        active.ingest_collector_result(CollectorId::IoaAlerts, &alert_res);
+                    }
+                    guard.mark_dirty();
+                }
+                if crit_cfg.egress_profile != EgressProfile::Strict {
+                    let username = insiedr_core::core::session::get_active_console_username()
+                        .unwrap_or_else(|| crit_cfg.username.clone());
+                    match freeze_live_collector_batch(
+                        &crit_cfg,
+                        &crit_spooler,
+                        &username,
+                        BatchPriority::Critical,
+                        2,
+                        None,
+                        &[alert_res],
+                    ) {
+                        Ok(_) => {
+                            let _ = crit_sender.try_send(SenderCommand::WakeCritical);
+                        }
+                        Err(e) => eprintln!("[IOA-Spool] Critical alert freeze failed: {e}"),
+                    }
+                }
+            }
+        });
+    }
 
     SERVICE_READY.store(true, AtomicOrdering::SeqCst);
     if scm_managed {
@@ -939,51 +1362,18 @@ async fn run_sensor_runtime(
     sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut checkpoint = tokio::time::interval(Duration::from_secs(config.checkpoint_interval_secs.max(1)));
     checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let inv_mem_interval_ms = (sample_secs.max(60) as i64) * 1_000;
-    let mut last_inv_mem_ms: i64 = 0;
-    let mut last_cycle_done_ms: i64 = 0;
+    let mut sampled_bounds = None;
     while !*shutdown_rx.borrow() {
-        let bounds = window.lock().unwrap().active_mut().bounds;
+        let bounds = window.lock().unwrap().active_mut()?.bounds;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        if now_ms >= bounds.end_unix_ms {
-            while let Some(done) = cycles.join_next().await {
-                done??;
-                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
+        if now_ms < bounds.start_unix_ms {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis((bounds.start_unix_ms - now_ms) as u64)) => continue,
             }
-            let now_after_join = chrono::Utc::now().timestamp_millis();
-            let missed_boundary = now_after_join - bounds.end_unix_ms > 5_000;
-            if !once_mode
-                && !missed_boundary
-                && now_after_join.saturating_sub(last_cycle_done_ms) >= 500
-            {
-                let inv_mem_due = now_after_join.saturating_sub(last_inv_mem_ms) >= 15_000;
-                if inv_mem_due {
-                    last_inv_mem_ms = now_after_join;
-                }
-                let collectors = collectors.clone();
-                let window_drain = window.clone();
-                let spooler_drain = spooler.clone();
-                let engine_drain = autonomous_engine.clone();
-                tokio::task::spawn_blocking(move || {
-                    collect_cycle(
-                        &collectors,
-                        &window_drain,
-                        &spooler_drain,
-                        &engine_drain,
-                        inv_mem_due,
-                    )
-                })
-                .await??;
-                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
-            }
-            let seal_now = chrono::Utc::now().timestamp_millis();
-            window.lock().unwrap().seal_open_window(seal_now)?;
-            if missed_boundary {
-                sample.reset_immediately();
-            } else {
-                sample.reset();
-            }
-            continue;
+        }
+        if sampled_bounds != Some(bounds) {
+            sample.reset_immediately();
         }
         let wait_ms = bounds.end_unix_ms.saturating_sub(now_ms).max(0);
         tokio::select! {
@@ -991,27 +1381,30 @@ async fn run_sensor_runtime(
             _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) => continue,
             _ = checkpoint.tick() => {
                 let mut guard = window.lock().unwrap();
-                if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()) {
-                    eprintln!("[Window] Checkpoint write warning: {e}");
+                if guard.dirty_seq != guard.last_checkpoint_seq {
+                    let target_seq = guard.dirty_seq;
+                    if let Err(e) = spooler.save_open_window_checkpoint(guard.active_mut()?) {
+                        eprintln!("[Window] Checkpoint write warning: {e}");
+                    } else {
+                        guard.last_checkpoint_seq = target_seq;
+                    }
                 }
             }
             Some(done) = cycles.join_next(), if !cycles.is_empty() => {
                 done??;
-                last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
                 if once_mode { break; }
             }
             _ = sample.tick(), if cycles.is_empty() => {
-                let now_tick = chrono::Utc::now().timestamp_millis();
-                let inv_mem_due = now_tick.saturating_sub(last_inv_mem_ms) >= inv_mem_interval_ms;
-                if inv_mem_due {
-                    last_inv_mem_ms = now_tick;
-                }
+                sampled_bounds = Some(bounds);
+                let cfg_c = config_arc.clone();
                 let collectors = collectors.clone();
                 let window = window.clone();
                 let spooler = spooler.clone();
+                let state_cache = state_cache.clone();
+                let sender_tx = sender_tx.clone();
                 let engine = autonomous_engine.clone();
                 cycles.spawn_blocking(move || {
-                    collect_cycle(&collectors, &window, &spooler, &engine, inv_mem_due)
+                    collect_cycle(&cfg_c, &collectors, &window, &spooler, &state_cache, &sender_tx, &engine)
                 });
             }
         }
@@ -1021,14 +1414,7 @@ async fn run_sensor_runtime(
     }
 
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
-    if once_mode {
-        window
-            .lock()
-            .unwrap()
-            .seal_open_window(chrono::Utc::now().timestamp_millis())?;
-    } else {
-        spooler.save_open_window_checkpoint(window.lock().unwrap().active_mut())?;
-    }
+    spooler.save_open_window_checkpoint(window.lock().unwrap().active_mut()?)?;
     if let Some(handle) = sender_handle {
         let _ = sender_tx.send(SenderCommand::Shutdown).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;

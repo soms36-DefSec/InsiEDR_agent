@@ -2,6 +2,7 @@ use super::Collector;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -241,8 +242,20 @@ fn chars_per_minute(mean_flight_ms: f64) -> f64 {
 
 // ─── Collector ───────────────────────────────────────────────────────────────
 
+static RUNTIME_KEYSTROKE_ENABLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+pub fn runtime_keystroke_policy_flag() -> &'static Arc<AtomicBool> {
+    RUNTIME_KEYSTROKE_ENABLED.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+
+pub fn set_runtime_keystroke_policy_enabled(enabled: bool) -> bool {
+    runtime_keystroke_policy_flag().store(enabled, Ordering::SeqCst);
+    enabled
+}
+
 pub struct KeystrokeBiometricsCollector {
     policy_enabled: bool,
+    shared_flag: Option<Arc<AtomicBool>>,
 }
 
 impl KeystrokeBiometricsCollector {
@@ -256,7 +269,25 @@ impl KeystrokeBiometricsCollector {
         // keystrokes are captured in Session 1+ by insiedr-broker and ingested via IPC
         // only when explicitly enabled by enterprise policy.
         let _ = get_or_init_state();
-        Self { policy_enabled }
+        Self {
+            policy_enabled,
+            shared_flag: None,
+        }
+    }
+
+    pub fn with_shared_policy_flag(flag: Arc<AtomicBool>) -> Self {
+        let _ = get_or_init_state();
+        Self {
+            policy_enabled: flag.load(Ordering::Relaxed),
+            shared_flag: Some(flag),
+        }
+    }
+
+    fn is_policy_enabled(&self) -> bool {
+        self.shared_flag
+            .as_ref()
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(self.policy_enabled)
     }
 }
 
@@ -271,7 +302,7 @@ impl Collector for KeystrokeBiometricsCollector {
 
     fn collect(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        if !self.policy_enabled {
+        if !self.is_policy_enabled() {
             let mut fq = std::collections::BTreeMap::new();
             fq.insert("keystroke_timings".to_string(), "policy_disabled".to_string());
             return CollectorResult::unsupported(

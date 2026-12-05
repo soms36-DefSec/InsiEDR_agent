@@ -7,8 +7,8 @@ use windows::Win32::System::Diagnostics::Etw::{
 };
 use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwProcessStart, EtwProcessStop};
 
-pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2ad6_0e1b_42e0_a572_18645b2a2626);
-pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c950233_bece_49a9_b6e4_9ae8d41c61f1);
+pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
 
 #[derive(Debug, Clone)]
@@ -305,7 +305,9 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         let query_results = map.get("QueryResults")
             .map(|v| v.as_string())
             .unwrap_or_default();
-        let status = map.get("Status")
+        let status = map
+            .get("Status")
+            .or_else(|| map.get("QueryStatus"))
             .map(|v| v.as_u32())
             .unwrap_or(0);
 
@@ -378,6 +380,13 @@ mod tests {
 
         // Corrupted / too short
         assert_eq!(parse_sid_bytes(&[1, 1, 0, 0]), None);
+    }
+
+    #[test]
+    fn etw_provider_guids_match_windows_manifests() {
+        assert_eq!(KERNEL_PROCESS_GUID.to_u128(), 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+        assert_eq!(DNS_CLIENT_GUID.to_u128(), 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
+        assert_eq!(KERNEL_FILE_GUID.to_u128(), 0xedd08927_9cc4_4e65_b970_c2560fb5c289);
     }
 }
 

@@ -22,11 +22,35 @@ fn mail_cursor() -> &'static Mutex<MailAuditCursor> {
     MAIL_AUDIT_CURSOR.get_or_init(|| Mutex::new(MailAuditCursor::default()))
 }
 
-pub struct EmailCollector;
+static DEFAULT_EMAIL_CORP_DOMAINS: OnceLock<Vec<String>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct EmailCollector {
+    corporate_domains: Option<Vec<String>>,
+}
 
 impl EmailCollector {
     pub fn new() -> Self {
-        Self
+        Self {
+            corporate_domains: None,
+        }
+    }
+
+    pub fn with_corporate_domains(domains: Vec<String>) -> Self {
+        Self {
+            corporate_domains: Some(domains),
+        }
+    }
+
+    fn effective_corporate_domains(&self) -> &[String] {
+        if let Some(ref domains) = self.corporate_domains {
+            return domains;
+        }
+        DEFAULT_EMAIL_CORP_DOMAINS.get_or_init(|| {
+            AgentConfig::load()
+                .map(|c| c.corporate_domains)
+                .unwrap_or_default()
+        })
     }
 
     fn discover_email_clients() -> Vec<String> {
@@ -132,15 +156,13 @@ impl Collector for EmailCollector {
     fn collect(&self) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let clients_detected = Self::discover_email_clients();
-        let corporate_domains = AgentConfig::load()
-            .map(|c| c.corporate_domains)
-            .unwrap_or_default();
+        let corporate_domains = self.effective_corporate_domains();
 
         let mut feature_quality = BTreeMap::new();
         feature_quality.insert("email_clients_installed".to_string(), "observed".to_string());
 
         if let Some((confirmed_sends, att_sends, events)) =
-            Self::poll_connector_audit(MAIL_AUDIT_LOG_PATH, &corporate_domains)
+            Self::poll_connector_audit(MAIL_AUDIT_LOG_PATH, corporate_domains)
         {
             feature_quality.insert("outbound_attachment_count".to_string(), "observed".to_string());
             feature_quality.insert("confirmed_sends".to_string(), "observed".to_string());

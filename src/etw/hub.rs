@@ -23,6 +23,9 @@ pub struct EtwBuffers {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EtwHealthSnapshot {
     pub etw_active: bool,
+    pub kernel_process_etw_active: bool,
+    pub dns_client_etw_active: bool,
+    pub kernel_file_etw_active: bool,
     pub hub_lagged_events: u64,
     pub ioa_lagged_events: u64,
     pub dropped_process_starts: u64,
@@ -39,6 +42,9 @@ pub struct EtwHealthSnapshot {
 pub struct EtwCollectorHub {
     buffers: Arc<Mutex<EtwBuffers>>,
     active: Arc<AtomicBool>,
+    kernel_process_active: Arc<AtomicBool>,
+    dns_client_active: Arc<AtomicBool>,
+    kernel_file_active: Arc<AtomicBool>,
     hub_lagged_events: Arc<AtomicU64>,
     ioa_lagged_events: Arc<AtomicU64>,
     dropped_process_starts: Arc<AtomicU64>,
@@ -55,6 +61,9 @@ impl Clone for EtwCollectorHub {
         Self {
             buffers: self.buffers.clone(),
             active: self.active.clone(),
+            kernel_process_active: self.kernel_process_active.clone(),
+            dns_client_active: self.dns_client_active.clone(),
+            kernel_file_active: self.kernel_file_active.clone(),
             hub_lagged_events: self.hub_lagged_events.clone(),
             ioa_lagged_events: self.ioa_lagged_events.clone(),
             dropped_process_starts: self.dropped_process_starts.clone(),
@@ -75,6 +84,9 @@ impl EtwCollectorHub {
         Self {
             buffers: Arc::new(Mutex::new(EtwBuffers::default())),
             active: Arc::new(AtomicBool::new(false)),
+            kernel_process_active: Arc::new(AtomicBool::new(false)),
+            dns_client_active: Arc::new(AtomicBool::new(false)),
+            kernel_file_active: Arc::new(AtomicBool::new(false)),
             hub_lagged_events: Arc::new(AtomicU64::new(0)),
             ioa_lagged_events: Arc::new(AtomicU64::new(0)),
             dropped_process_starts: Arc::new(AtomicU64::new(0)),
@@ -93,6 +105,24 @@ impl EtwCollectorHub {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_kernel_process_active(&self) -> bool {
+        self.is_active() && self.kernel_process_active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_dns_client_active(&self) -> bool {
+        self.is_active() && self.dns_client_active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_kernel_file_active(&self) -> bool {
+        self.is_active() && self.kernel_file_active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_provider_status(&self, kernel_process: bool, dns_client: bool, kernel_file: bool) {
+        self.kernel_process_active.store(kernel_process, Ordering::SeqCst);
+        self.dns_client_active.store(dns_client, Ordering::SeqCst);
+        self.kernel_file_active.store(kernel_file, Ordering::SeqCst);
     }
 
     fn set_gap_reason(&self, reason: String) {
@@ -225,6 +255,9 @@ impl EtwCollectorHub {
         let last_gap_reason = self.last_gap_reason.lock().ok().and_then(|g| g.clone());
         EtwHealthSnapshot {
             etw_active: self.is_active(),
+            kernel_process_etw_active: self.is_kernel_process_active(),
+            dns_client_etw_active: self.is_dns_client_active(),
+            kernel_file_etw_active: self.is_kernel_file_active(),
             hub_lagged_events: hub_lag,
             ioa_lagged_events: ioa_lag,
             dropped_process_starts: dp_start,
@@ -261,6 +294,9 @@ impl EtwCollectorHub {
         };
         EtwHealthSnapshot {
             etw_active: self.is_active(),
+            kernel_process_etw_active: self.is_kernel_process_active(),
+            dns_client_etw_active: self.is_dns_client_active(),
+            kernel_file_etw_active: self.is_kernel_file_active(),
             hub_lagged_events: hub_lag,
             ioa_lagged_events: ioa_lag,
             dropped_process_starts: dp_start,
@@ -277,6 +313,9 @@ impl EtwCollectorHub {
 
     pub fn start_consumer(&self, mut rx: broadcast::Receiver<EtwEvent>) {
         self.active.store(true, Ordering::SeqCst);
+        self.kernel_process_active.store(true, Ordering::SeqCst);
+        self.dns_client_active.store(true, Ordering::SeqCst);
+        self.kernel_file_active.store(true, Ordering::SeqCst);
         let hub_clone = self.clone();
 
         std::thread::Builder::new()
@@ -325,8 +364,14 @@ pub fn initialize_etw() -> Option<EtwSession> {
     match EtwSession::start() {
         Ok(session) => {
             let rx = session.subscribe();
-            EtwCollectorHub::global().start_consumer(rx);
-            info!("ETW real-time kernel streaming initialized and attached to Collector Hub");
+            let (k_proc, dns, k_file) = session.provider_flags();
+            let hub = EtwCollectorHub::global();
+            hub.start_consumer(rx);
+            hub.set_provider_status(k_proc, dns, k_file);
+            info!(
+                "ETW real-time streaming attached to Collector Hub (kernel_process={}, dns_client={}, kernel_file={})",
+                k_proc, dns, k_file
+            );
             Some(session)
         }
         Err(err) => {

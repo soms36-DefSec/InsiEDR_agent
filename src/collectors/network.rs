@@ -227,6 +227,47 @@ impl NetworkCollector {
                     if if_ok { "delta" } else { "unavailable" }.to_string(),
                 );
 
+                let (external_connection_count, unique_remote_ip_count) = {
+                    use std::net::IpAddr;
+                    let mut uniq_ips: HashSet<String> = HashSet::new();
+                    let mut ext_count = 0usize;
+                    for r in &snap.rows {
+                        let raw_ip = r
+                            .remote_addr
+                            .strip_prefix('[')
+                            .and_then(|s| s.split(']').next())
+                            .unwrap_or_else(|| {
+                                r.remote_addr
+                                    .rsplit_once(':')
+                                    .map(|(h, _)| h)
+                                    .unwrap_or(&r.remote_addr)
+                            });
+                        if let Ok(ip) = raw_ip.parse::<IpAddr>() {
+                            if !ip.is_unspecified() {
+                                uniq_ips.insert(raw_ip.to_string());
+                                let is_internal = match ip {
+                                    IpAddr::V4(v4) => {
+                                        v4.is_loopback()
+                                            || v4.is_private()
+                                            || v4.is_link_local()
+                                            || v4.is_multicast()
+                                    }
+                                    IpAddr::V6(v6) => {
+                                        v6.is_loopback()
+                                            || v6.is_multicast()
+                                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                                            || (v6.segments()[0] & 0xfe00) == 0xfc00
+                                    }
+                                };
+                                if !is_internal {
+                                    ext_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    (ext_count, uniq_ips.len())
+                };
+
                 CollectorResult::success(
                     self.name(),
                     now,
@@ -236,11 +277,15 @@ impl NetworkCollector {
                         "listening_sockets_count": diff.listening_sockets_count,
                         "connections_opened": diff.connections_opened,
                         "connections_closed": diff.connections_closed,
+                        "external_connection_count": external_connection_count,
+                        "unique_remote_ip_count": unique_remote_ip_count,
                         "sampled_ipv4_tcp_count": snap.ipv4_sample_count,
                         "sampled_ipv6_tcp_count": snap.ipv6_sample_count,
                         "total_table_rows": snap.total_table_rows,
                         "rx_bytes_delta": if if_ok { Some(diff.rx_bytes_delta) } else { None },
                         "tx_bytes_delta": if if_ok { Some(diff.tx_bytes_delta) } else { None },
+                        "bytes_received": if if_ok { Some(diff.rx_bytes_delta) } else { None },
+                        "bytes_sent": if if_ok { Some(diff.tx_bytes_delta) } else { None },
                         "bytes_delta_total": if if_ok { Some(diff.rx_bytes_delta.saturating_add(diff.tx_bytes_delta)) } else { None },
                         "truncated": snap.truncated,
                         "measurement_scope": "sampled_ipv4_ipv6_flow_diff_and_if_deltas",

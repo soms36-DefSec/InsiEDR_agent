@@ -9,22 +9,54 @@ use std::time::Duration;
 
 static ISOLATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Extracts clean IP or hostname from a URL or socket address (e.g. "https://192.168.1.5:8080/api" -> "192.168.1.5")
+/// Extracts clean IP or hostname from a URL or socket address (e.g. "https://192.168.1.5:8080/api" -> "192.168.1.5", "http://[::1]:5000" -> "::1")
 pub fn extract_ip_or_host(input: &str) -> &str {
-    let mut s = input;
+    let mut s = input.trim();
     if let Some(pos) = s.find("://") {
         s = &s[pos + 3..];
     }
     if let Some(pos) = s.find('/') {
         s = &s[..pos];
     }
-    if let Some(pos) = s.find(':') {
-        s = &s[..pos];
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let inner = &rest[..end];
+            return if inner.is_empty() { "127.0.0.1" } else { inner };
+        }
+    }
+    if s.matches(':').count() == 1 {
+        if let Some(pos) = s.find(':') {
+            s = &s[..pos];
+        }
     }
     if s.is_empty() {
         "127.0.0.1"
     } else {
         s
+    }
+}
+
+fn netsh_error(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match (stderr.is_empty(), stdout.is_empty()) {
+        (false, false) => format!("{stderr} | {stdout}"),
+        (false, true) => stderr,
+        (true, false) => stdout,
+        (true, true) => format!("netsh exited with status {}", out.status),
+    }
+}
+
+fn run_netsh(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("netsh")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed executing netsh: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(netsh_error(&out))
     }
 }
 
@@ -78,82 +110,34 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
     }
 
     // 2. Add Allow Rules for InsiEDR C2 server (Outbound + Inbound)
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowServer",
-            "dir=out", "action=allow", "enable=yes",
-            &format!("remoteip={resolved_ip}")
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    run_netsh(&[
+        "advfirewall", "firewall", "add", "rule",
+        "name=InsiEDR_Isolation_AllowServer",
+        "dir=out", "action=allow", "enable=yes",
+        &format!("remoteip={resolved_ip}"),
+    ]).map_err(|e| format!("Failed adding outbound server allow rule: {e}"))?;
 
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowServer_In",
-            "dir=in", "action=allow", "enable=yes",
-            &format!("remoteip={resolved_ip}")
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    run_netsh(&[
+        "advfirewall", "firewall", "add", "rule",
+        "name=InsiEDR_Isolation_AllowServer_In",
+        "dir=in", "action=allow", "enable=yes",
+        &format!("remoteip={resolved_ip}"),
+    ]).map_err(|e| format!("Failed adding inbound server allow rule: {e}"))?;
 
     // 3. Add Essential Network Rules (DHCP lease preservation + DNS resolution)
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowDHCP_Out",
-            "dir=out", "action=allow", "protocol=UDP", "remoteport=67,68", "enable=yes"
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowDHCP_In",
-            "dir=in", "action=allow", "protocol=UDP", "localport=67,68", "enable=yes"
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowDNS_Out",
-            "dir=out", "action=allow", "protocol=UDP", "remoteport=53", "enable=yes"
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowLoopback_Out",
-            "dir=out", "action=allow", "remoteip=127.0.0.1", "enable=yes"
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall", "firewall", "add", "rule",
-            "name=InsiEDR_Isolation_AllowLoopback_In",
-            "dir=in", "action=allow", "remoteip=127.0.0.1", "enable=yes"
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    for args in [
+        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDHCP_Out", "dir=out", "action=allow", "protocol=UDP", "remoteport=67,68", "enable=yes"][..],
+        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDHCP_In", "dir=in", "action=allow", "protocol=UDP", "localport=67,68", "enable=yes"][..],
+        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDNS_Out", "dir=out", "action=allow", "protocol=UDP", "remoteport=53", "enable=yes"][..],
+        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowLoopback_Out", "dir=out", "action=allow", "remoteip=127.0.0.1", "enable=yes"][..],
+        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowLoopback_In", "dir=in", "action=allow", "remoteip=127.0.0.1", "enable=yes"][..],
+    ] {
+        run_netsh(args).map_err(|e| format!("Failed adding essential isolation rule: {e}"))?;
+    }
 
     // 4. Set outbound policy to Block (default drop) across all firewall profiles
-    let out_policy = Command::new("netsh")
-        .args(["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    run_netsh(&["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"])
         .map_err(|e| format!("Failed to set isolation firewall policy: {e}"))?;
-
-    if !out_policy.status.success() {
-        return Err(String::from_utf8_lossy(&out_policy.stderr).to_string());
-    }
 
     ISOLATION_ACTIVE.store(true, Ordering::SeqCst);
     // Schedule 10-minute (600s) fail-safe rollback to prevent permanent lockout
@@ -164,13 +148,10 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
 
 /// Restores normal network connectivity by removing isolation rules and restoring default outbound policy.
 pub fn unisolate_host() -> Result<(), String> {
-    ISOLATION_ACTIVE.store(false, Ordering::SeqCst);
-
     // 1. Restore standard Windows firewall policy (block inbound, allow outbound)
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    run_netsh(&["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"])
+        .map_err(|e| format!("Failed restoring default firewall policy: {e}"))?;
+    ISOLATION_ACTIVE.store(false, Ordering::SeqCst);
 
     // 2. Remove temporary isolation rules
     let rules = [
@@ -184,10 +165,7 @@ pub fn unisolate_host() -> Result<(), String> {
         "InsiEDR_Isolation_BlockAll",
     ];
     for rule in rules {
-        let _ = Command::new("netsh")
-            .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")]);
     }
 
     Ok(())
@@ -201,6 +179,7 @@ mod tests {
     fn test_extract_ip_or_host() {
         assert_eq!(extract_ip_or_host("http://192.168.1.50:8080/api"), "192.168.1.50");
         assert_eq!(extract_ip_or_host("https://edr.corp.internal:443"), "edr.corp.internal");
+        assert_eq!(extract_ip_or_host("http://[::1]:5000/api"), "::1");
         assert_eq!(extract_ip_or_host("10.0.0.1"), "10.0.0.1");
         assert_eq!(extract_ip_or_host("127.0.0.1:9000"), "127.0.0.1");
         assert_eq!(extract_ip_or_host(""), "127.0.0.1");

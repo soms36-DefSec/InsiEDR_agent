@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use windows::core::{GUID, PCWSTR};
@@ -912,6 +913,7 @@ unsafe extern "system" fn pnp_notify_callback(
     if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL
         || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL
     {
+        invalidate_usb_vid_pid_cache();
         let monitor = &*(context as *const UsbDeviceMonitor);
         let _ = monitor.reconcile_from_os();
     }
@@ -979,7 +981,47 @@ fn enumerate_usbstor_registry() -> Vec<String> {
     devices
 }
 
-fn lookup_usb_vid_pid_map() -> HashMap<String, (Option<String>, Option<String>, Option<String>)> {
+type VidPidMap = HashMap<String, (Option<String>, Option<String>, Option<String>)>;
+
+struct VidPidCacheEntry {
+    drive_signature: String,
+    refreshed_at: Instant,
+    map: VidPidMap,
+}
+
+static USB_VID_PID_CACHE: OnceLock<Mutex<Option<VidPidCacheEntry>>> = OnceLock::new();
+
+fn invalidate_usb_vid_pid_cache() {
+    if let Some(cell) = USB_VID_PID_CACHE.get() {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn cached_usb_vid_pid_map(drive_signature: &str) -> VidPidMap {
+    let cell = USB_VID_PID_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(ref entry) = *guard {
+            if entry.drive_signature == drive_signature
+                && entry.refreshed_at.elapsed() < Duration::from_secs(60)
+            {
+                return entry.map.clone();
+            }
+        }
+    }
+    let fresh = lookup_usb_vid_pid_map();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(VidPidCacheEntry {
+            drive_signature: drive_signature.to_string(),
+            refreshed_at: Instant::now(),
+            map: fresh.clone(),
+        });
+    }
+    fresh
+}
+
+fn lookup_usb_vid_pid_map() -> VidPidMap {
     let mut map = HashMap::new();
     let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\USB\0"
         .encode_utf16()
@@ -1095,8 +1137,14 @@ pub fn enumerate_os_usb_volumes() -> Result<Vec<VolumeDiskObservation>, String> 
             return Err("GetLogicalDriveStringsW read failed".to_string());
         }
 
+        let drive_signature: String = buffer
+            .split(|c| *c == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf16_lossy(s))
+            .collect::<Vec<_>>()
+            .join("|");
         let mut results = Vec::new();
-        let vid_pid_map = lookup_usb_vid_pid_map();
+        let mut vid_pid_map: Option<VidPidMap> = None;
         for drive_w in buffer.split(|c| *c == 0).filter(|s| !s.is_empty()) {
             let drive_type = GetDriveTypeW(PCWSTR::from_raw(drive_w.as_ptr()));
             if drive_type != DRIVE_REMOVABLE && drive_type != DRIVE_FIXED {
@@ -1245,9 +1293,9 @@ pub fn enumerate_os_usb_volumes() -> Result<Vec<VolumeDiskObservation>, String> 
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase())
                 .and_then(|s_up| {
-                    vid_pid_map.get(&s_up).cloned().or_else(|| {
-                        vid_pid_map
-                            .iter()
+                    let map = vid_pid_map.get_or_insert_with(|| cached_usb_vid_pid_map(&drive_signature));
+                    map.get(&s_up).cloned().or_else(|| {
+                        map.iter()
                             .find(|(k, _)| k.starts_with(&s_up) || s_up.starts_with(k.as_str()))
                             .map(|(_, v)| v.clone())
                     })
@@ -1309,7 +1357,7 @@ impl UsbDeviceCollector {
             .filter(|e| e.action == UsbEventAction::Removal)
             .count();
         let unauthorized = present.iter().any(|d| !d.approved)
-            || events.iter().any(|e| !e.approved);
+            || events.iter().any(|e| e.action != UsbEventAction::SourceUnavailable && !e.approved);
         let registry_count = inventory.then(|| enumerate_usbstor_registry().len());
 
         let mut after_hours_usage = 0usize;
@@ -1344,6 +1392,7 @@ impl UsbDeviceCollector {
             now,
             json!({
                 "usb_devices_count": present.len(),
+                "distinct_usb_devices": present.len(),
                 "usb_connect_count": arrivals as f64,
                 "usb_disconnect_count": removals as f64,
                 "ending_connected": ending_connected,

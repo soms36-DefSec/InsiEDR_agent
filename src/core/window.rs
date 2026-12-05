@@ -3,7 +3,7 @@ use crate::protocol::payload::{CollectorResult, QualityFlags};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const WINDOW_DURATION_SECS: i64 = 180;
 pub const WINDOW_DURATION_MS: i64 = WINDOW_DURATION_SECS * 1000;
@@ -122,7 +122,7 @@ pub struct WindowReducerState {
     pub window_collectors_seen: Vec<String>,
     #[serde(default)]
     pub carried_activity_intervals: Vec<crate::core::session::ActivityInterval>,
-    pub evidence_refs: Vec<String>,
+    pub evidence_refs: BTreeSet<String>,
     pub updated_at: String,
 }
 
@@ -197,7 +197,7 @@ impl WindowReducerState {
             open_incident_ids: Vec::new(),
             window_collectors_seen: Vec::new(),
             carried_activity_intervals: Vec::new(),
-            evidence_refs: Vec::new(),
+            evidence_refs: BTreeSet::new(),
             updated_at: now,
         }
     }
@@ -322,6 +322,9 @@ impl WindowReducerState {
                         | "op"
                         | "outcome"
                         | "tenant_class"
+                        | "attribution_confidence"
+                        | "relationship_basis"
+                        | "trust"
                 ) || field.ends_with("_status")
                 {
                     match state.to_ascii_lowercase().as_str() {
@@ -336,7 +339,10 @@ impl WindowReducerState {
     }
 
     pub fn add_delta(&mut self, key: &str, delta: f64) {
-        *self.deltas.entry(key.to_string()).or_insert(0.0) += delta;
+        if delta.is_finite() && delta >= 0.0 {
+            let sum = self.deltas.entry(key.to_string()).or_default();
+            *sum = (*sum + delta).min(f64::MAX);
+        }
     }
 
     pub fn add_cumulative_sample(&mut self, source_key: &str, generation: &str, value: u64) -> u64 {
@@ -353,10 +359,7 @@ impl WindowReducerState {
     }
 
     pub fn record_evidence_ref(&mut self, event_id: impl Into<String>) {
-        let id = event_id.into();
-        if !self.evidence_refs.contains(&id) {
-            self.evidence_refs.push(id);
-        }
+        self.evidence_refs.insert(event_id.into());
     }
 
     pub fn open_incident(&mut self, incident_id: impl Into<String>) {
@@ -1271,7 +1274,7 @@ impl WindowReducerState {
             partial: self.partial,
             gap_reasons: self.gap_reasons.clone(),
             summary_payload,
-            evidence_refs: self.evidence_refs.clone(),
+            evidence_refs: self.evidence_refs.iter().cloned().collect(),
             sealed_at,
         }
     }
@@ -1348,6 +1351,12 @@ pub fn reconcile_on_startup(
     match prev_open {
         Some(mut prev) => {
             let same_boot = prev.boot_generation == current_boot_gen;
+            // An older one-shot run or a wall-clock rollback can leave a future
+            // open checkpoint. Its predecessor has already been sealed.
+            if now_ms < prev.bounds.start_unix_ms {
+                prev.add_gap_reason("clock_before_open_window");
+                return (None, prev);
+            }
             let same_window = prev.bounds.contains(now_ms);
             if same_window {
                 if !same_boot {
