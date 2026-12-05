@@ -1522,6 +1522,9 @@ fn store_task_results(spooler: &SqliteSpooler, runtime: &SenderRuntimeState, sto
 }
 
 #[cfg(test)]
+mod integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::window::{WindowBounds, WindowReducerState};
