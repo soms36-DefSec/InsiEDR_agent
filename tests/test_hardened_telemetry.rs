@@ -2272,7 +2272,7 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
     )
     .unwrap();
     assert!(ver_out.status.success(), "candidate --version must succeed");
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("2.0.0"));
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let bad_init = run_command_with_timeout(
         service_bin,
@@ -2303,8 +2303,8 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
     let sign_manifest = |bytes: &[u8], pub_at: &str| {
         let mut m = SignedUpdateManifest {
             artifact_kind: ArtifactKind::BinaryPackage,
-            version: "2.0.0".into(),
-            min_compatible_version: Some("2.0.0".into()),
+            version: env!("CARGO_PKG_VERSION").into(),
+            min_compatible_version: Some(env!("CARGO_PKG_VERSION").into()),
             published_at: pub_at.into(),
             sha256: up_sha256(bytes),
             size_bytes: bytes.len() as u64,
@@ -2393,7 +2393,7 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
                     return Err(format!("Expected version '{exp}', got '{}'", stdout.trim()));
                 }
             }
-            Ok(serde_json::json!({"ok": true, "ready": true, "version": "2.0.0"}))
+            Ok(serde_json::json!({"ok": true, "ready": true, "version": env!("CARGO_PKG_VERSION")}))
         }
 
         fn run_probe(
