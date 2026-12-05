@@ -91,6 +91,42 @@ unsafe fn query_wts_string(session_id: u32, info_class: u32) -> Option<String> {
     None
 }
 
+const WTS_SESSION_INFO_CLASS: u32 = 24; // WTSSessionInfo -> WTSINFOW
+/// Byte offset of WTSINFOW.LogonTime (LARGE_INTEGER, FILETIME units): 8 header bytes, six u32
+/// counters, WinStationName[32], Domain[17], UserName[21] UTF-16, aligned to 8, then CurrentTime,
+/// DisconnectTime, LastInputTime, LogonTime.
+const WTSINFOW_LOGON_TIME_OFFSET: usize = 200;
+
+/// When the user of a WTS session logged on, as Unix seconds. None if Windows does not say.
+pub fn query_session_logon_unix(session_id: u32) -> Option<i64> {
+    unsafe {
+        let mut buffer: *mut u16 = std::ptr::null_mut();
+        let mut bytes_returned: u32 = 0;
+        let ok = WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTS_SESSION_INFO_CLASS,
+            &mut buffer,
+            &mut bytes_returned,
+        ) != 0;
+        if buffer.is_null() {
+            return None;
+        }
+        let mut result = None;
+        if ok && bytes_returned as usize >= WTSINFOW_LOGON_TIME_OFFSET + 8 {
+            let bytes = std::slice::from_raw_parts(buffer as *const u8, bytes_returned as usize);
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[WTSINFOW_LOGON_TIME_OFFSET..WTSINFOW_LOGON_TIME_OFFSET + 8]);
+            let filetime = i64::from_le_bytes(raw);
+            if filetime > UNIX_EPOCH_FILETIME {
+                result = Some((filetime - UNIX_EPOCH_FILETIME) / 10_000_000);
+            }
+        }
+        WTSFreeMemory(buffer as *mut _);
+        result
+    }
+}
+
 unsafe fn query_wts_u16(session_id: u32, info_class: u32) -> Option<u16> {
     let mut buffer: *mut u16 = std::ptr::null_mut();
     let mut bytes_returned: u32 = 0;

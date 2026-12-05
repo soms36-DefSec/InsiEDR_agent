@@ -28,6 +28,12 @@ pub const EVENT_SESSION_DISCONNECT: u32 = 4779;
 /// NTLM credential validation; a non-zero status is a failed password check (also for network logons).
 pub const EVENT_CREDENTIAL_VALIDATION: u32 = 4776;
 pub const EVENT_ACCOUNT_LOCKOUT: u32 = 4740;
+/// Windows (and with it the security audit) starting up / shutting down.
+pub const EVENT_SYSTEM_STARTUP: u32 = 4608;
+pub const EVENT_SYSTEM_SHUTDOWN: u32 = 4609;
+/// The event logging service shut down; the audit log was cleared (tampering).
+pub const EVENT_LOG_SERVICE_SHUTDOWN: u32 = 1100;
+pub const EVENT_AUDIT_LOG_CLEARED: u32 = 1102;
 pub const EVENT_OBJECT_HANDLE: u32 = 4656;
 pub const EVENT_OBJECT_ACCESS: u32 = 4663;
 
@@ -402,6 +408,45 @@ struct WtsSessionTracker {
 
 static WTS_SESSION_TRACKER: OnceLock<Mutex<WtsSessionTracker>> = OnceLock::new();
 
+/// Start times of interactive sessions, to measure how long they last.
+#[derive(Debug, Default)]
+struct SessionDurationTracker {
+    /// (session id, lower-case user) -> logon time (Unix seconds)
+    started: HashMap<(u32, String), i64>,
+}
+
+static SESSION_DURATIONS: OnceLock<Mutex<SessionDurationTracker>> = OnceLock::new();
+
+impl SessionDurationTracker {
+    /// `current` pairs each active session with its logon time from Windows, if known; a session
+    /// without one counts from when it was first seen. Returns the summed elapsed time of the
+    /// active sessions and the mean length of the sessions that ended since the previous call.
+    fn update(&mut self, current: &[(ActiveWtsSession, Option<i64>)], now: i64) -> (i64, Option<f64>) {
+        let keys: HashSet<(u32, String)> = current
+            .iter()
+            .map(|(s, _)| (s.session_id, s.username.to_ascii_lowercase()))
+            .collect();
+        let mut ended = Vec::new();
+        self.started.retain(|key, start| {
+            let keep = keys.contains(key);
+            if !keep {
+                ended.push((now - *start).max(0));
+            }
+            keep
+        });
+        let mut interactive = 0i64;
+        for (s, logon) in current {
+            let start = *self
+                .started
+                .entry((s.session_id, s.username.to_ascii_lowercase()))
+                .or_insert_with(|| logon.filter(|t| *t <= now).unwrap_or(now));
+            interactive += (now - start).max(0);
+        }
+        let avg = (!ended.is_empty()).then(|| ended.iter().sum::<i64>() as f64 / ended.len() as f64);
+        (interactive, avg)
+    }
+}
+
 fn wts_tracker() -> &'static Mutex<WtsSessionTracker> {
     WTS_SESSION_TRACKER.get_or_init(|| Mutex::new(WtsSessionTracker::default()))
 }
@@ -475,6 +520,15 @@ impl Collector for LogonCollector {
             .lock()
             .map(|mut t| t.diff(&active_wts))
             .unwrap_or((0, 0));
+        let with_logon: Vec<(ActiveWtsSession, Option<i64>)> = active_wts
+            .iter()
+            .map(|s| (s.clone(), crate::core::session::query_session_logon_unix(s.session_id)))
+            .collect();
+        let (interactive_duration_seconds, session_duration_avg) = SESSION_DURATIONS
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut t| t.update(&with_logon, now_dt.timestamp()))
+            .unwrap_or((0, None));
 
         // Incremental bookmarked Security EventLog (4624/4625/4634/4647/4778/4779)
         let sec = read_security_events_incremental_with_spool(
@@ -488,6 +542,10 @@ impl Collector for LogonCollector {
                 EVENT_SESSION_DISCONNECT,
                 EVENT_CREDENTIAL_VALIDATION,
                 EVENT_ACCOUNT_LOCKOUT,
+                EVENT_SYSTEM_STARTUP,
+                EVENT_SYSTEM_SHUTDOWN,
+                EVENT_LOG_SERVICE_SHUTDOWN,
+                EVENT_AUDIT_LOG_CLEARED,
             ],
             MAX_RECORDS_PER_READ as u32,
             Some(lookback_cutoff),
@@ -529,6 +587,11 @@ impl Collector for LogonCollector {
                     "account_lockouts": null,
                     "failed_logon_unique_users": null,
                     "failed_auth_total": null,
+                    "event_count": null,
+                    "etw_lifecycle_events_started_count": null,
+                    "etw_lifecycle_events_stopped_count": null,
+                    "interactive_duration_seconds": interactive_duration_seconds,
+                    "session_duration_avg": session_duration_avg,
                 }),
                 QualityFlags {
                     exact: false,
@@ -543,6 +606,8 @@ impl Collector for LogonCollector {
         let mut failed_logons = 0u32;
         let mut failed_credential_validations = 0u32;
         let mut account_lockouts = 0u32;
+        let mut lifecycle_started = 0u32;
+        let mut lifecycle_stopped = 0u32;
         let mut failed_users: HashSet<String> = HashSet::new();
         let mut logoff_count = 0u32;
         let mut rdp_reconnects = 0u32;
@@ -668,6 +733,19 @@ impl Collector for LogonCollector {
                         "workstation": ev.strings.get(1),
                     }));
                 }
+                EVENT_SYSTEM_STARTUP => {
+                    lifecycle_started += 1;
+                    record("system_startup", json!({}));
+                }
+                EVENT_SYSTEM_SHUTDOWN | EVENT_LOG_SERVICE_SHUTDOWN | EVENT_AUDIT_LOG_CLEARED => {
+                    lifecycle_stopped += 1;
+                    let kind = match ev.event_id {
+                        EVENT_SYSTEM_SHUTDOWN => "system_shutdown",
+                        EVENT_LOG_SERVICE_SHUTDOWN => "event_log_service_shutdown",
+                        _ => "audit_log_cleared",
+                    };
+                    record(kind, json!({"user_name": ev.strings.get(1)}));
+                }
                 EVENT_SESSION_DISCONNECT => {
                     rdp_disconnects += 1;
                     record("rdp_disconnect", json!({
@@ -729,6 +807,11 @@ impl Collector for LogonCollector {
                 "account_lockouts": account_lockouts,
                 "failed_logon_unique_users": failed_users.len(),
                 "failed_auth_total": failed_logons + failed_credential_validations,
+                "event_count": sec.events.len(),
+                "etw_lifecycle_events_started_count": lifecycle_started,
+                "etw_lifecycle_events_stopped_count": lifecycle_stopped,
+                "interactive_duration_seconds": interactive_duration_seconds,
+                "session_duration_avg": session_duration_avg,
             }),
             QualityFlags {
                 exact: !sec.gap_detected,
@@ -756,6 +839,21 @@ mod tests {
         if res.metrics["security_log_status"] == "unavailable" {
             assert!(res.metrics["logon_count"].is_null());
         }
+    }
+
+    #[test]
+    fn session_durations_sum_active_and_average_completed_sessions() {
+        let alice = ActiveWtsSession { session_id: 1, username: "alice".into(), session_type: SessionType::Console };
+        let bob = ActiveWtsSession { session_id: 2, username: "bob".into(), session_type: SessionType::Rdp };
+        let mut t = SessionDurationTracker::default();
+        // alice logged on 600 s ago (Windows knows); bob has no logon time, so he counts from now.
+        let (active, avg) = t.update(&[(alice.clone(), Some(400)), (bob.clone(), None)], 1000);
+        assert_eq!((active, avg), (600, None));
+        let (active, avg) = t.update(&[(alice.clone(), Some(400)), (bob, None)], 1100);
+        assert_eq!((active, avg), (700 + 100, None));
+        // bob logs off: his 200 s session is the only completed one.
+        let (active, avg) = t.update(&[(alice, Some(400))], 1200);
+        assert_eq!((active, avg), (800, Some(200.0)));
     }
 
     #[test]
