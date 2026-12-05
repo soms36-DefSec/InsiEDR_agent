@@ -82,6 +82,8 @@ impl Collector for DnsCollector {
                 }
             }
 
+            let dns_seen = crate::etw::parser::DNS_EVENTS_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            let dns_unparsed = crate::etw::parser::DNS_EVENTS_UNPARSED.load(std::sync::atomic::Ordering::Relaxed);
             CollectorResult::success(
                 self.name(),
                 now,
@@ -93,10 +95,12 @@ impl Collector for DnsCollector {
                     "availability_status": "available",
                     "tunneling_detected": suspicious_count > 0,
                     "etw_realtime_active": true,
-                    "etw_dns_events_seen_total": crate::etw::parser::DNS_EVENTS_SEEN.load(std::sync::atomic::Ordering::Relaxed),
-                    "etw_dns_events_unparsed_total": crate::etw::parser::DNS_EVENTS_UNPARSED.load(std::sync::atomic::Ordering::Relaxed),
+                    "etw_dns_events_seen_total": dns_seen,
+                    "etw_dns_events_unparsed_total": dns_unparsed,
                     "unique_domains_count": queries.iter().map(|q| q.query_name.to_lowercase()).collect::<std::collections::HashSet<_>>().len(),
                     "recent_queries": captured,
+                    "etw_dns_events_seen_window": super::interval_delta("dns.etw_events_seen", dns_seen),
+                    "etw_dns_events_unparsed_window": super::interval_delta("dns.etw_events_unparsed", dns_unparsed),
                 }),
                 QualityFlags {
                     exact: true,

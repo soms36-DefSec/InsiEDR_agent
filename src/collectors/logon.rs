@@ -25,6 +25,9 @@ pub const EVENT_LOGOFF_USER: u32 = 4634;
 pub const EVENT_LOGOFF_INITIATED: u32 = 4647;
 pub const EVENT_SESSION_RECONNECT: u32 = 4778;
 pub const EVENT_SESSION_DISCONNECT: u32 = 4779;
+/// NTLM credential validation; a non-zero status is a failed password check (also for network logons).
+pub const EVENT_CREDENTIAL_VALIDATION: u32 = 4776;
+pub const EVENT_ACCOUNT_LOCKOUT: u32 = 4740;
 pub const EVENT_OBJECT_HANDLE: u32 = 4656;
 pub const EVENT_OBJECT_ACCESS: u32 = 4663;
 
@@ -483,6 +486,8 @@ impl Collector for LogonCollector {
                 EVENT_LOGOFF_INITIATED,
                 EVENT_SESSION_RECONNECT,
                 EVENT_SESSION_DISCONNECT,
+                EVENT_CREDENTIAL_VALIDATION,
+                EVENT_ACCOUNT_LOCKOUT,
             ],
             MAX_RECORDS_PER_READ as u32,
             Some(lookback_cutoff),
@@ -520,6 +525,10 @@ impl Collector for LogonCollector {
                     "session_starts": wts_starts,
                     "session_ends": wts_ends,
                     "active_sessions": active_sessions_json,
+                    "failed_credential_validations": null,
+                    "account_lockouts": null,
+                    "failed_logon_unique_users": null,
+                    "failed_auth_total": null,
                 }),
                 QualityFlags {
                     exact: false,
@@ -532,6 +541,9 @@ impl Collector for LogonCollector {
 
         let mut successful_logons = 0u32;
         let mut failed_logons = 0u32;
+        let mut failed_credential_validations = 0u32;
+        let mut account_lockouts = 0u32;
+        let mut failed_users: HashSet<String> = HashSet::new();
         let mut logoff_count = 0u32;
         let mut rdp_reconnects = 0u32;
         let mut rdp_disconnects = 0u32;
@@ -606,6 +618,9 @@ impl Collector for LogonCollector {
                 }
                 EVENT_LOGON_FAILURE => {
                     failed_logons += 1;
+                    if let Some(user) = ev.strings.get(5).filter(|u| !u.is_empty() && *u != "-") {
+                        failed_users.insert(user.to_ascii_lowercase());
+                    }
                     let lt = logon_type_label(ev.strings.get(10).map(String::as_str).unwrap_or(""));
                     *by_type.entry(format!("failed_{lt}")).or_insert(0) += 1;
                     record("logon_failure", json!({
@@ -629,6 +644,28 @@ impl Collector for LogonCollector {
                         "user_name": ev.strings.first(),
                         "workstation": ev.strings.get(4),
                         "src_ip": ev.strings.get(5),
+                    }));
+                }
+                EVENT_CREDENTIAL_VALIDATION => {
+                    // Strings: PackageName, TargetUserName, Workstation, Status (0x0 = success).
+                    let status = ev.strings.get(3).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+                    if !status.is_empty() && status != "0x0" && status != "0" {
+                        failed_credential_validations += 1;
+                        if let Some(user) = ev.strings.get(1).filter(|u| !u.is_empty() && *u != "-") {
+                            failed_users.insert(user.to_ascii_lowercase());
+                        }
+                        record("credential_validation_failure", json!({
+                            "user_name": ev.strings.get(1),
+                            "workstation": ev.strings.get(2),
+                            "failure_status": ev.strings.get(3),
+                        }));
+                    }
+                }
+                EVENT_ACCOUNT_LOCKOUT => {
+                    account_lockouts += 1;
+                    record("account_lockout", json!({
+                        "user_name": ev.strings.first(),
+                        "workstation": ev.strings.get(1),
                     }));
                 }
                 EVENT_SESSION_DISCONNECT => {
@@ -688,6 +725,10 @@ impl Collector for LogonCollector {
                 "security_log_gap_reason": sec.gap_reason,
                 "security_log_cursor": sec.new_cursor,
                 "recent_events": recent_events,
+                "failed_credential_validations": failed_credential_validations,
+                "account_lockouts": account_lockouts,
+                "failed_logon_unique_users": failed_users.len(),
+                "failed_auth_total": failed_logons + failed_credential_validations,
             }),
             QualityFlags {
                 exact: !sec.gap_detected,

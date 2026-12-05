@@ -4,6 +4,12 @@ use std::collections::BTreeMap;
 
 pub const TELEMETRY_SCHEMA: &str = "insiedr.agent.telemetry.v1";
 
+/// Version of the per-record fields inside collector payloads. Bump it whenever fields are added,
+/// so the server and the ML feature contract can tell old rows from new ones.
+/// 2 (Phase B): record context on every record and per-interval window counts next to daily or
+/// rolling counters. Existing fields are never renamed, removed or reordered.
+pub const RECORD_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectorError {
     #[serde(rename = "type")]
@@ -73,6 +79,30 @@ impl CollectorResult {
             }
         }
         prune(&mut self.metrics);
+    }
+
+    /// Adds who and what produced this record to its payload: the interactive user and session at
+    /// storage time, the agent version and the record schema version. Keys a collector already set
+    /// are kept. The per-record sequence number is added when the record gets its spool sequence.
+    pub fn stamp_record_context(&mut self, username: &str, session_id: Option<u32>) {
+        if let Value::Object(fields) = &mut self.metrics {
+            let mut put = |key: &str, value: Value| {
+                fields.entry(key.to_string()).or_insert(value);
+            };
+            put("record_username", Value::from(username));
+            put("record_session_id", session_id.map(Value::from).unwrap_or(Value::Null));
+            put("agent_version", Value::from(env!("CARGO_PKG_VERSION")));
+            put("record_schema_version", Value::from(RECORD_SCHEMA_VERSION));
+        }
+    }
+
+    /// Adds the durable spool sequence number and agent epoch, so gaps and duplicates per agent
+    /// can be found downstream.
+    pub fn stamp_record_sequence(metrics: &mut Value, seq: u64, agent_epoch: &str) {
+        if let Value::Object(fields) = metrics {
+            fields.insert("record_seq".to_string(), Value::from(seq));
+            fields.insert("record_agent_epoch".to_string(), Value::from(agent_epoch));
+        }
     }
 
     pub fn with_feature_quality(mut self, feature_quality: BTreeMap<String, String>) -> Self {
@@ -402,7 +432,11 @@ impl TelemetryBatch {
                 feature_quality: (!col.feature_quality.is_empty())
                     .then(|| col.feature_quality.clone()),
                 error: col.error.clone(),
-                payload: col.metrics.clone(),
+                payload: {
+                    let mut payload = col.metrics.clone();
+                    CollectorResult::stamp_record_sequence(&mut payload, seq, &agent_epoch);
+                    payload
+                },
             });
         }
         let seq_end = if events.is_empty() { start_seq } else { start_seq + events.len() as u64 - 1 };
@@ -494,5 +528,29 @@ mod batch_tests {
         let compressed = compress_zstd(&json_bytes, 3).unwrap();
         let decoded = zstd::stream::decode_all(std::io::Cursor::new(&compressed)).unwrap();
         assert_eq!(decoded, json_bytes);
+    }
+
+    #[test]
+    fn record_context_and_sequence_are_added_without_overwriting() {
+        let mut r = CollectorResult::success(
+            "network",
+            "2026-12-06T00:00:00.000Z",
+            serde_json::json!({"bytes_sent": 5, "record_username": "kept"}),
+            QualityFlags::default(),
+        );
+        r.stamp_record_context("alice", Some(3));
+        assert_eq!(r.metrics["bytes_sent"], 5);
+        assert_eq!(r.metrics["record_username"], "kept");
+        assert_eq!(r.metrics["record_session_id"], 3);
+        assert_eq!(r.metrics["record_schema_version"], RECORD_SCHEMA_VERSION);
+        assert_eq!(r.metrics["agent_version"], env!("CARGO_PKG_VERSION"));
+
+        let batch = TelemetryBatch::from_collectors(
+            "b".into(), "e".into(), "epoch-1".into(), "h".into(), "alice".into(),
+            BatchPriority::Normal, 41, &[r.clone(), r],
+        );
+        assert_eq!(batch.events[0].payload["record_seq"], 41);
+        assert_eq!(batch.events[1].payload["record_seq"], 42);
+        assert_eq!(batch.events[1].payload["record_agent_epoch"], "epoch-1");
     }
 }

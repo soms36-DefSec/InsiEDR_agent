@@ -453,8 +453,10 @@ fn build_legacy_wire(
             let mut payload = TelemetryPayload::with_username(
                 config.agent_id.clone(), hostname.into(), username.into(), payload_id.into(), created_at.clone(),
             );
-            for result in results {
-                payload.add_collector(result.clone());
+            for (seq, result) in (seq_start..).zip(results) {
+                let mut result = result.clone();
+                CollectorResult::stamp_record_sequence(&mut result.metrics, seq, epoch);
+                payload.add_collector(result);
             }
             let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
             let (env, headers) = encrypt_wire_bytes_for_config(config, payload_id, &raw, created_at)?;
@@ -485,6 +487,7 @@ pub fn freeze_event_batches(
     const MAX_BATCH_BYTES: usize = 1024 * 1024;
     let (critical, normal) = crate::protocol::payload::split_priority_collectors(results);
     let has_critical = !critical.is_empty();
+    let session_id = crate::core::session::get_active_interactive_session().map(|(id, _)| id);
     for (priority, items) in [(BatchPriority::Critical, critical), (BatchPriority::Normal, normal)] {
         let mut batches: Vec<Vec<CollectorResult>> = Vec::new();
         let mut batch_bytes = 0usize;
@@ -492,6 +495,7 @@ pub fn freeze_event_batches(
             if item.hostname.is_empty() {
                 item.hostname = config.hostname.clone();
             }
+            item.stamp_record_context(username, session_id);
             let bytes = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(1024);
             match batches.last_mut() {
                 Some(batch)
@@ -577,6 +581,7 @@ pub fn pack_sealed_windows_with_control(
         return Ok(None);
     }
 
+    let session_id = crate::core::session::get_active_interactive_session().map(|(id, _)| id);
     let mut chosen_results: Vec<CollectorResult> = Vec::with_capacity(candidates.len());
     let mut chosen_ids: Vec<String> = Vec::with_capacity(candidates.len());
     let mut approx_decoded = 512usize;
@@ -594,6 +599,7 @@ pub fn pack_sealed_windows_with_control(
             },
         );
         res.hostname = hostname.to_string();
+        res.stamp_record_context(username, session_id);
         let item_bytes = serde_json::to_vec(&res)
             .map(|v| v.len())
             .unwrap_or(1024)

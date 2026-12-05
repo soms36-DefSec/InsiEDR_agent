@@ -13,8 +13,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -294,16 +294,29 @@ pub fn read_volume_with_cursor(
     let now_str = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
     unsafe {
-        let handle = CreateFileW(
-            PCWSTR::from_raw(path.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            windows::Win32::Foundation::HANDLE(ptr::null_mut()),
-        )
-        .map_err(|e| e.to_string())?;
+        // Volume handles need administrator rights. Backup semantics and the backup/volume privileges
+        // let the SYSTEM service open them even when another program holds the volume; without them
+        // every read failed with access denied and the sensor stayed silent.
+        let open = || {
+            CreateFileW(
+                PCWSTR::from_raw(path.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                windows::Win32::Foundation::HANDLE(ptr::null_mut()),
+            )
+        };
+        let handle = match open() {
+            Ok(h) => h,
+            Err(e) if e.code() == windows::Win32::Foundation::E_ACCESSDENIED => {
+                let _ = crate::core::privileges::enable_privilege("SeBackupPrivilege");
+                let _ = crate::core::privileges::enable_privilege("SeManageVolumePrivilege");
+                open().map_err(|e| format!("volume handle denied (needs elevation): {e}"))?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         if handle == INVALID_HANDLE_VALUE {
             return Err("invalid volume handle".into());
         }

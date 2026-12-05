@@ -133,12 +133,13 @@ pub fn get_session_username(session_id: u32) -> Option<String> {
     unsafe { query_wts_string(session_id, WTS_USER_NAME) }
 }
 
-pub fn get_active_interactive_session_user() -> Option<String> {
+/// The active interactive session and its user: the console session first, then any other active one.
+pub fn get_active_interactive_session() -> Option<(u32, String)> {
     unsafe {
         let console_id = WTSGetActiveConsoleSessionId();
         if console_id != 0xFFFF_FFFF && console_id != 0 {
             if let Some(user) = query_wts_string(console_id, WTS_USER_NAME) {
-                return Some(user);
+                return Some((console_id, user));
             }
         }
 
@@ -152,7 +153,7 @@ pub fn get_active_interactive_session_user() -> Option<String> {
                     if s.session_id != 0 && s.state == WTS_ACTIVE_STATE {
                         if let Some(user) = query_wts_string(s.session_id, WTS_USER_NAME) {
                             WTSFreeMemory(session_info as *mut _);
-                            return Some(user);
+                            return Some((s.session_id, user));
                         }
                     }
                 }
@@ -162,6 +163,10 @@ pub fn get_active_interactive_session_user() -> Option<String> {
     }
 
     None
+}
+
+pub fn get_active_interactive_session_user() -> Option<String> {
+    get_active_interactive_session().map(|(_, user)| user)
 }
 
 pub fn get_active_console_username() -> Option<String> {

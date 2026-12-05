@@ -496,6 +496,21 @@ pub trait Collector: Send + Sync {
     }
 }
 
+/// Change of an ever-growing counter (lifetime or daily total) since the previous collection, so a
+/// per-interval window count can be sent next to the unchanged cumulative field. None for the first
+/// sample after the agent starts (no baseline yet); a counter that went backwards (restart or new
+/// day) counts from zero.
+pub fn interval_delta(key: &str, cumulative: u64) -> Option<u64> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    last.insert(key.to_string(), cumulative)
+        .map(|prev| cumulative.checked_sub(prev).unwrap_or(cumulative))
+}
+
 /// Evaluates whether a collector should execute for the current collection tick
 /// based on its typed `CollectionTier`, cadence flags, and spool pressure.
 pub fn should_collect_for_cycle(
@@ -592,5 +607,14 @@ mod tests {
         // Critical spool pressure skips non-security collectors while keeping security collectors
         assert!(!should_collect_for_cycle(CollectorId::ProcessWatcher, true, true, true, false));
         assert!(should_collect_for_cycle(CollectorId::IoaAlerts, true, true, true, true));
+    }
+
+    #[test]
+    fn interval_delta_reports_change_since_last_sample() {
+        assert_eq!(interval_delta("test.interval_delta", 10), None);
+        assert_eq!(interval_delta("test.interval_delta", 15), Some(5));
+        assert_eq!(interval_delta("test.interval_delta", 15), Some(0));
+        // A restart or new day makes the total go backwards: count from zero.
+        assert_eq!(interval_delta("test.interval_delta", 4), Some(4));
     }
 }

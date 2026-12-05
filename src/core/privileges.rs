@@ -69,6 +69,8 @@ pub fn enable_core_edr_privileges() -> (Vec<&'static str>, Vec<(&'static str, St
         "SeSecurityPrivilege",
         "SeBackupPrivilege",
         "SeRestorePrivilege",
+        // Lets the service open volume handles for USN change-journal reads.
+        "SeManageVolumePrivilege",
     ] {
         match enable_privilege(priv_name) {
             Ok(()) => enabled.push(priv_name),
