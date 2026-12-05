@@ -65,7 +65,11 @@ echo [*] Cleaning installation binaries...
 if exist "C:\Program Files\InsiEDR" (
     rmdir /S /Q "C:\Program Files\InsiEDR"
 )
-if exist "C:\Program Files\InsiEDR" echo [!] WARNING: Some files are in use. Restart the PC and delete "C:\Program Files\InsiEDR".
+if exist "C:\Program Files\InsiEDR" (
+    rem Files still loaded, such as insiedr_amsi.dll held by running PowerShell processes, are deleted at the next restart.
+    powershell -NoProfile -Command "$sig='[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool MoveFileEx(string a,string b,int f);'; $k=Add-Type -MemberDefinition $sig -Name Mfx -Namespace InsiEDR -PassThru; $d='C:\Program Files\InsiEDR'; Get-ChildItem -LiteralPath $d -Recurse -Force -File | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; Get-ChildItem -LiteralPath $d -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; [void]$k::MoveFileEx($d,[NullString]::Value,4)" >nul 2>&1
+    echo [!] Some files are in use. They are removed automatically at the next restart.
+)
 
 if "%KEEP_DATA%"=="1" (
     echo [+] Uninstalled. Data was kept in C:\ProgramData\InsiEDR. It contains the fleet key.

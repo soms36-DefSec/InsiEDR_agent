@@ -185,6 +185,18 @@ Check ($null -eq (Get-Service InsiEDR -ErrorAction SilentlyContinue)) 'service r
 Check (-not (Get-Process insiedr-service -ErrorAction SilentlyContinue)) 'no agent process left'
 Check ($null -eq (Get-ScheduledTask -TaskName 'InsiEDR-Broker' -ErrorAction SilentlyContinue)) 'broker task removed'
 $left = @($installDir, $dataDir | Where-Object { Test-Path $_ })
+# AMSI keeps insiedr_amsi.dll loaded in running PowerShell processes (this runner too), so only that file
+# may stay behind, scheduled for deletion at restart, and only once its AMSI registration is gone.
+$amsiRegistered = Test-Path 'Registry::HKLM\SOFTWARE\Microsoft\AMSI\Providers\{4d8b41d8-927a-45c6-a6f7-4a47e53b0b2e}'
+Check (-not $amsiRegistered) 'AMSI provider registration removed'
+if ($left -contains $installDir) {
+    $remaining = @(Get-ChildItem $installDir -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object Name)
+    $pending = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    if (-not $amsiRegistered -and ($remaining | Where-Object { $_ -ne 'insiedr_amsi.dll' }).Count -eq 0 -and $pending -like '*InsiEDR*') {
+        Write-Host "Install folder left with only insiedr_amsi.dll ($($remaining.Count) file), deletion scheduled at restart"
+        $left = @($left | Where-Object { $_ -ne $installDir })
+    }
+}
 if ($left) {
     Show-Log 'left after uninstall' (@($uninstallLog | Select-Object -Last 15) + @($left | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName }))
 }
