@@ -328,12 +328,20 @@ fn notify_service_ipc(event_type: &str, reason: &str, content_len: usize) {
     use std::os::windows::fs::OpenOptionsExt;
     use std::io::Write;
 
+    let pid = std::process::id();
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "amsi-host.exe".to_string());
+
     // Stream notification to InsiEDR agent Named Pipe if available
     let payload = serde_json::json!({
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "source": "insiedr-amsi-provider",
         "event": event_type,
         "reason": reason,
+        "pid": pid,
+        "process_name": exe_name,
         "content_length_bytes": content_len,
         "action": "BLOCKED"
     });

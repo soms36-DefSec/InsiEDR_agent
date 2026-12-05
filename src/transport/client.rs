@@ -400,6 +400,36 @@ impl InsiTransportClient {
         }
     }
 
+    /// Explicitly acknowledges receipt of a dispatched server task (`POST /api/v1/agent/task-ack`).
+    pub async fn send_task_ack(&self, agent_id: &str, task_id: &str) -> Result<(), TransportError> {
+        let url = format!("{}/api/v1/agent/task-ack", self.server_base_url);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.attach_bearer_if_configured(&mut headers);
+
+        let body = serde_json::json!({
+            "agent_id": agent_id,
+            "task_id": task_id,
+        });
+        self.record_http_attempt();
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(TransportError::HttpError)?;
+
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status().as_u16();
+            let err_body = resp.text().await.unwrap_or_default();
+            Err(TransportError::ServerRejected(status, err_body))
+        }
+    }
+
     /// Sends command execution result back to `POST /api/agent/task_result`.
     pub async fn send_task_result(&self, result: &TaskResultPayload) -> Result<(), TransportError> {
         let url = format!("{}/api/agent/task_result", self.server_base_url);

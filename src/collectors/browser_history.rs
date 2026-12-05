@@ -42,13 +42,6 @@ fn bridge() -> &'static Mutex<BrowserBridgeState> {
     BROWSER_BRIDGE.get_or_init(|| Mutex::new(BrowserBridgeState::default()))
 }
 
-pub fn has_pending_extension_events() -> bool {
-    bridge()
-        .lock()
-        .map(|st| !st.extension_events.is_empty())
-        .unwrap_or(false)
-}
-
 /// Classifies a domain / account tenant strictly into `corporate`, `personal`, or `unknown`
 /// so same-domain consumer vs corporate tenants (e.g. SharePoint/Google Workspace vs gmail) are separated.
 pub fn classify_account_tenant(
@@ -162,11 +155,75 @@ fn profile_owner(db_path: &Path) -> Option<String> {
     parts.next().map(|p| p.into_owned())
 }
 
-pub struct BrowserHistoryCollector;
+/// True when the browser extension has sent uploads or pastes that no collection has reported yet.
+pub fn has_pending_extension_events() -> bool {
+    bridge()
+        .lock()
+        .map(|st| !st.extension_events.is_empty())
+        .unwrap_or(false)
+}
+
+static DEFAULT_BROWSER_CORP_DOMAINS: OnceLock<Vec<String>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct BrowserHistoryCollector {
+    corporate_domains: Option<Vec<String>>,
+}
 
 impl BrowserHistoryCollector {
+    pub fn with_corporate_domains(domains: Vec<String>) -> Self {
+        Self {
+            corporate_domains: Some(domains),
+        }
+    }
+
+    fn effective_corporate_domains(&self) -> &[String] {
+        if let Some(ref domains) = self.corporate_domains {
+            return domains;
+        }
+        DEFAULT_BROWSER_CORP_DOMAINS.get_or_init(|| {
+            AgentConfig::shared()
+                .map(|c| c.corporate_domains.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn drain_extension_metrics() -> (serde_json::Map<String, serde_json::Value>, bool) {
+        let (events, connected) = bridge().lock().map(|mut st| {
+            let connected = st.extension_seen
+                && chrono::Utc::now().timestamp_millis() - st.last_extension_heartbeat_ms < 300_000;
+            (std::mem::take(&mut st.extension_events), connected)
+        }).unwrap_or_default();
+        let available = connected || !events.is_empty();
+        let count = |action: &str| available.then(|| events.iter().filter(|e| e.action == action).count());
+        let metrics = serde_json::Map::from_iter([
+            ("browser_extension_status".into(), json!(if available { "available" } else { "unavailable" })),
+            ("browser_upload_attempts".into(), json!(count("upload_attempt"))),
+            ("cloud_storage_uploads".into(), json!(count("confirmed_upload"))),
+            ("browser_paste_events".into(), json!(count("paste"))),
+            ("extension_events".into(), json!(events)),
+        ]);
+        (metrics, available)
+    }
+
+    /// Drain live uploads and pastes between the once-per-window history database polls.
+    pub fn collect_pending_extension_events() -> Option<CollectorResult> {
+        if bridge().lock().ok()?.extension_events.is_empty() {
+            return None;
+        }
+        let (metrics, _) = Self::drain_extension_metrics();
+        Some(CollectorResult::success(
+            crate::collectors::CollectorId::Http.as_str(),
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            metrics.into(),
+            QualityFlags { exact: true, ..Default::default() },
+        ))
+    }
+
     pub fn new() -> Self {
-        Self
+        Self {
+            corporate_domains: None,
+        }
     }
 
     /// Discovers Chromium & Firefox history databases across all C:\Users profiles plus LOCALAPPDATA.
@@ -378,9 +435,7 @@ impl Collector for BrowserHistoryCollector {
     ) -> CollectorResult {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let candidates = Self::candidate_db_paths();
-        let corporate_domains = AgentConfig::shared()
-            .map(|c| c.corporate_domains.clone())
-            .unwrap_or_default();
+        let corporate_domains = self.effective_corporate_domains();
 
         let mut all_urls = Vec::new();
         let mut after_hours_visits = 0usize;
@@ -490,43 +545,7 @@ impl Collector for BrowserHistoryCollector {
             0.0
         };
 
-        // Drain browser extension upload/paste telemetry if connected
-        let (ext_events, ext_active) = bridge()
-            .lock()
-            .map(|mut st| {
-                let evs = std::mem::take(&mut st.extension_events);
-                let active = st.extension_seen
-                    && (chrono::Utc::now().timestamp_millis() - st.last_extension_heartbeat_ms
-                        < 300_000);
-                (evs, active)
-            })
-            .unwrap_or_default();
-
-        let upload_attempts: Option<u64> = if ext_active || !ext_events.is_empty() {
-            Some(
-                ext_events
-                    .iter()
-                    .filter(|e| e.action == "upload_attempt")
-                    .count() as u64,
-            )
-        } else {
-            None
-        };
-        let confirmed_uploads: Option<u64> = if ext_active || !ext_events.is_empty() {
-            Some(
-                ext_events
-                    .iter()
-                    .filter(|e| e.action == "confirmed_upload")
-                    .count() as u64,
-            )
-        } else {
-            None
-        };
-        let paste_events_cnt: Option<u64> = if ext_active || !ext_events.is_empty() {
-            Some(ext_events.iter().filter(|e| e.action == "paste").count() as u64)
-        } else {
-            None
-        };
+        let (extension, ext_available) = Self::drain_extension_metrics();
 
         let new_domain_count = if let Ok(mut st) = bridge().lock() {
             let mut new_cnt = 0usize;
@@ -541,42 +560,47 @@ impl Collector for BrowserHistoryCollector {
         };
 
         let found = profiles_scanned > 0;
-        CollectorResult::success(
+        let mut result = CollectorResult::success(
             self.name(),
             now,
             json!({
                 "http_count": all_urls.len() as f64,
                 "daily_http_request_count": all_urls.len() as f64,
+                "http_request_count": all_urls.len() as f64,
                 "unique_url_count": unique_urls.len() as f64,
                 "suspicious_url_count": suspicious_urls as f64,
                 "file_sharing_site_visits": file_sharing_visits as f64,
+                "file_sharing_visit_count": file_sharing_visits as f64,
                 "job_search_site_visits": job_search_visits as f64,
                 "corporate_domain_visits": corporate_visits as f64,
                 "http_after_hours": if found { json!(after_hours_visits as f64) } else { serde_json::Value::Null },
                 "daily_unique_domain_count": domain_freq.len() as f64,
+                "unique_domain_count": domain_freq.len() as f64,
                 "daily_new_domain_count": if found { json!(new_domain_count as f64) } else { serde_json::Value::Null },
+                "new_domain_count": if found { json!(new_domain_count as f64) } else { serde_json::Value::Null },
                 "daily_domain_access_entropy": (entropy * 1000.0).round() / 1000.0,
+                "domain_access_entropy": (entropy * 1000.0).round() / 1000.0,
                 "daily_external_domain_ratio": (external_ratio * 1000.0).round() / 1000.0,
+                "external_domain_ratio": (external_ratio * 1000.0).round() / 1000.0,
                 "url_access_count": all_urls.len(),
                 "profiles_scanned": profiles_scanned,
                 "domain_entropy": (entropy * 1000.0).round() / 1000.0,
                 "watchlisted_domain_hits": suspicious_urls,
                 "external_url_ratio": (external_ratio * 1000.0).round() / 1000.0,
                 "browser_db_found": found,
-                "browser_extension_status": if ext_active || !ext_events.is_empty() { "available" } else { "unavailable" },
-                "browser_upload_attempts": upload_attempts,
-                "cloud_storage_uploads": confirmed_uploads,
-                "browser_paste_events": paste_events_cnt,
-                "extension_events": ext_events,
                 "visit_events": visit_events,
             }),
             QualityFlags {
                 exact: found,
-                partial: !found || (!ext_active && ext_events.is_empty()),
+                partial: !found || !ext_available,
                 elevated: false,
                 heuristic: false,
             },
-        )
+        );
+        if let Some(metrics) = result.metrics.as_object_mut() {
+            metrics.extend(extension);
+        }
+        result
     }
 }
 

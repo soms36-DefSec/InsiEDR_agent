@@ -11,6 +11,16 @@ pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_
 pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
 
+/// Microsoft-Windows-DNS-Client event 3008, "DNS query is completed": one per lookup, carrying the final
+/// status and answers. The provider also writes 3006/3009/3010/3011/3020 for the same lookup, so taking
+/// every event with a QueryName counted one lookup several times.
+pub const DNS_QUERY_COMPLETED_EVENT_ID: u16 = 3008;
+
+/// DNS-Client events seen and parsed, so a silent DNS sensor can be told apart in the field: no events
+/// at all (provider not delivering) versus events that arrive but cannot be decoded.
+pub static DNS_EVENTS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DNS_EVENTS_UNPARSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, Clone)]
 pub enum EtwPropertyValue {
     String(String),
@@ -104,6 +114,12 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         && provider_id != KERNEL_FILE_GUID
     {
         return None;
+    }
+    if provider_id == DNS_CLIENT_GUID {
+        if event_id != DNS_QUERY_COMPLETED_EVENT_ID {
+            return None; // skip the expensive TDH decode for the other events of the same lookup
+        }
+        DNS_EVENTS_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     // One lookup raises several DNS-Client events. Only 3008 (query completed) has the result.
@@ -343,6 +359,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                 timestamp,
             }))
         } else {
+            DNS_EVENTS_UNPARSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
         }
     } else if provider_id == KERNEL_FILE_GUID {
@@ -429,6 +446,13 @@ mod tests {
 
         // Corrupted / too short
         assert_eq!(parse_sid_bytes(&[1, 1, 0, 0]), None);
+    }
+
+    #[test]
+    fn etw_provider_guids_match_windows_manifests() {
+        assert_eq!(KERNEL_PROCESS_GUID.to_u128(), 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+        assert_eq!(DNS_CLIENT_GUID.to_u128(), 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
+        assert_eq!(KERNEL_FILE_GUID.to_u128(), 0xedd08927_9cc4_4e65_b970_c2560fb5c289);
     }
 }
 

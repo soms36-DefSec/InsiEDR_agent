@@ -228,7 +228,7 @@ impl CollectorId {
                 &[],
                 "Poll-diff misses ephemeral flows that both open and close between intervals",
                 "network_metadata",
-                "GetExtendedTcpTable(AF_INET+AF_INET6) + GetIfTable",
+                "GetExtendedTcpTable(AF_INET+AF_INET6) + GetIfTable2 (64-bit, physical adapters)",
             ),
             Self::Devices => (
                 InputMode::Subscription,

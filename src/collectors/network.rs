@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetIfTable, MIB_IFROW, MIB_IFTABLE, MIB_TCP6TABLE_OWNER_PID,
+    FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 
@@ -37,7 +37,7 @@ pub struct FlowKey {
 pub struct NetworkFlowTracker {
     initialized_flows: bool,
     active_flows: HashSet<FlowKey>,
-    if_baselines: HashMap<(u32, u32), (u32, u32)>, // (dwIndex, dwType) -> (in_octets, out_octets)
+    if_baselines: HashMap<(u32, u32), (u64, u64)>, // (InterfaceIndex, Type) -> 64-bit (in_octets, out_octets)
 }
 
 #[derive(Debug, Default)]
@@ -61,7 +61,7 @@ impl NetworkFlowTracker {
     pub fn update(
         &mut self,
         rows: &[TcpFlowRow],
-        if_counters: &[(u32, u32, u32, u32)], // (dwIndex, dwType, dwInOctets, dwOutOctets)
+        if_counters: &[(u32, u32, u64, u64)], // (InterfaceIndex, Type, InOctets, OutOctets), 64-bit
         now_rfc: &str,
         proc_reg: Option<&ProcessRegistry>,
     ) -> NetworkDiffOutcome {
@@ -131,8 +131,10 @@ impl NetworkFlowTracker {
             }
             let key = (idx, if_type);
             if let Some(&(prev_in, prev_out)) = self.if_baselines.get(&key) {
-                rx_delta = rx_delta.saturating_add(in_octets.wrapping_sub(prev_in) as u64);
-                tx_delta = tx_delta.saturating_add(out_octets.wrapping_sub(prev_out) as u64);
+                // 64-bit counters do not wrap in practice; a smaller value means the adapter was reset
+                // (driver reload, sleep), so that interval contributes nothing instead of a huge bogus delta.
+                rx_delta = rx_delta.saturating_add(in_octets.checked_sub(prev_in).unwrap_or(0));
+                tx_delta = tx_delta.saturating_add(out_octets.checked_sub(prev_out).unwrap_or(0));
             }
             self.if_baselines.insert(key, (in_octets, out_octets));
         }
@@ -172,7 +174,7 @@ impl NetworkCollector {
     ) -> CollectorResult
     where
         F1: FnOnce() -> Result<TcpCombinedSnapshot, String>,
-        F2: FnOnce() -> Result<Vec<(u32, u32, u32, u32)>, String>,
+        F2: FnOnce() -> Result<Vec<(u32, u32, u64, u64)>, String>,
     {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let tcp_res = tcp_provider();
@@ -227,6 +229,47 @@ impl NetworkCollector {
                     if if_ok { "delta" } else { "unavailable" }.to_string(),
                 );
 
+                let (external_connection_count, unique_remote_ip_count) = {
+                    use std::net::IpAddr;
+                    let mut uniq_ips: HashSet<String> = HashSet::new();
+                    let mut ext_count = 0usize;
+                    for r in &snap.rows {
+                        let raw_ip = r
+                            .remote_addr
+                            .strip_prefix('[')
+                            .and_then(|s| s.split(']').next())
+                            .unwrap_or_else(|| {
+                                r.remote_addr
+                                    .rsplit_once(':')
+                                    .map(|(h, _)| h)
+                                    .unwrap_or(&r.remote_addr)
+                            });
+                        if let Ok(ip) = raw_ip.parse::<IpAddr>() {
+                            if !ip.is_unspecified() {
+                                uniq_ips.insert(raw_ip.to_string());
+                                let is_internal = match ip {
+                                    IpAddr::V4(v4) => {
+                                        v4.is_loopback()
+                                            || v4.is_private()
+                                            || v4.is_link_local()
+                                            || v4.is_multicast()
+                                    }
+                                    IpAddr::V6(v6) => {
+                                        v6.is_loopback()
+                                            || v6.is_multicast()
+                                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                                            || (v6.segments()[0] & 0xfe00) == 0xfc00
+                                    }
+                                };
+                                if !is_internal {
+                                    ext_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    (ext_count, uniq_ips.len())
+                };
+
                 CollectorResult::success(
                     self.name(),
                     now,
@@ -236,11 +279,15 @@ impl NetworkCollector {
                         "listening_sockets_count": diff.listening_sockets_count,
                         "connections_opened": diff.connections_opened,
                         "connections_closed": diff.connections_closed,
+                        "external_connection_count": external_connection_count,
+                        "unique_remote_ip_count": unique_remote_ip_count,
                         "sampled_ipv4_tcp_count": snap.ipv4_sample_count,
                         "sampled_ipv6_tcp_count": snap.ipv6_sample_count,
                         "total_table_rows": snap.total_table_rows,
                         "rx_bytes_delta": if if_ok { Some(diff.rx_bytes_delta) } else { None },
                         "tx_bytes_delta": if if_ok { Some(diff.tx_bytes_delta) } else { None },
+                        "bytes_received": if if_ok { Some(diff.rx_bytes_delta) } else { None },
+                        "bytes_sent": if if_ok { Some(diff.tx_bytes_delta) } else { None },
                         "bytes_delta_total": if if_ok { Some(diff.rx_bytes_delta.saturating_add(diff.tx_bytes_delta)) } else { None },
                         "truncated": snap.truncated,
                         "measurement_scope": "sampled_ipv4_ipv6_flow_diff_and_if_deltas",
@@ -356,7 +403,7 @@ impl NetworkCollector {
         }
     }
 
-    fn query_all_tcp_sockets() -> Result<TcpCombinedSnapshot, String> {
+    pub(crate) fn query_all_tcp_sockets() -> Result<TcpCombinedSnapshot, String> {
         let mut rows = Vec::new();
         let (v4_cnt, v4_tot, v4_trunc) = Self::query_tcp_family(2, &mut rows)?;
         let (v6_cnt, v6_tot, v6_trunc) = Self::query_tcp_family(23, &mut rows).unwrap_or((0, 0, false));
@@ -369,26 +416,28 @@ impl NetworkCollector {
         })
     }
 
-    fn query_interface_counters() -> Result<Vec<(u32, u32, u32, u32)>, String> {
+    /// Reads 64-bit octet counters for physical adapters only. The old 32-bit GetIfTable counters wrap
+    /// every ~34 s at 1 Gbit/s, and filter/virtual rows (WFP, QoS, VPN shims) count the same bytes twice.
+    fn query_interface_counters() -> Result<Vec<(u32, u32, u64, u64)>, String> {
         unsafe {
-            let mut size: u32 = 0;
-            let _ = GetIfTable(None, &mut size, false);
-            if size == 0 {
-                return Err("GetIfTable size probe returned 0".to_string());
+            let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+            let ret = GetIfTable2(&mut table);
+            if ret.0 != 0 || table.is_null() {
+                return Err(format!("GetIfTable2 failed with Win32 code {}", ret.0));
             }
-            let mut buf = vec![0u8; (size as usize) + 2048];
-            let ret = GetIfTable(Some(buf.as_mut_ptr() as *mut MIB_IFTABLE), &mut size, false);
-            if ret != 0 {
-                return Err(format!("GetIfTable failed with Win32 code {ret}"));
-            }
-            let table = &*(buf.as_ptr() as *const MIB_IFTABLE);
-            let n = (table.dwNumEntries as usize).min(256);
-            let ptr: *const MIB_IFROW = table.table.as_ptr();
+            let n = ((*table).NumEntries as usize).min(512);
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
             let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let row = &*ptr.add(i);
-                out.push((row.dwIndex, row.dwType, row.dwInOctets, row.dwOutOctets));
+            for row in rows {
+                let flags = row.InterfaceAndOperStatusFlags._bitfield;
+                let hardware = flags & 0x01 != 0;
+                let filter = flags & 0x02 != 0;
+                if !hardware || filter {
+                    continue;
+                }
+                out.push((row.InterfaceIndex, row.Type, row.InOctets, row.OutOctets));
             }
+            FreeMibTable(table as *const std::ffi::c_void);
             Ok(out)
         }
     }

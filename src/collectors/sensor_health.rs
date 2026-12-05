@@ -47,6 +47,9 @@ impl Collector for SensorHealthCollector {
             now,
             json!({
                 "etw_active": etw.etw_active,
+                "kernel_process_etw_active": etw.kernel_process_etw_active,
+                "dns_client_etw_active": etw.dns_client_etw_active,
+                "kernel_file_etw_active": etw.kernel_file_etw_active,
                 "hub_lagged_events": etw.hub_lagged_events,
                 "ioa_lagged_events": etw.ioa_lagged_events,
                 "dropped_process_starts": etw.dropped_process_starts,

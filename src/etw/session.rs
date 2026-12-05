@@ -22,6 +22,9 @@ pub struct EtwSession {
     session_handle: CONTROLTRACE_HANDLE,
     trace_handle: PROCESSTRACE_HANDLE,
     is_running: Arc<AtomicBool>,
+    kernel_process_active: Arc<AtomicBool>,
+    dns_client_active: Arc<AtomicBool>,
+    kernel_file_active: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
     event_tx: broadcast::Sender<EtwEvent>,
 }
@@ -46,6 +49,12 @@ impl EtwSession {
             (*p_props).Wnode.ClientContext = 1; // QPC timestamp
             (*p_props).FlushTimer = 1; // seconds; the shortest delay ETW offers
             (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
+            // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
+            (*p_props).BufferSize = 64;
+            (*p_props).MinimumBuffers = 32;
+            (*p_props).MaximumBuffers = 256;
+            (*p_props).FlushTimer = 1;
             (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             (*p_props).LogFileNameOffset = 0;
         }
@@ -75,6 +84,12 @@ impl EtwSession {
                 (*p_props).Wnode.BufferSize = buffer_size as u32;
                 (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
                 (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
+                // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
+                (*p_props).BufferSize = 64;
+                (*p_props).MinimumBuffers = 32;
+                (*p_props).MaximumBuffers = 256;
+                (*p_props).FlushTimer = 1;
                 (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             }
             status = unsafe {
@@ -88,9 +103,9 @@ impl EtwSession {
 
         info!("ETW Kernel Session started successfully (Handle: {:?})", session_handle);
 
-        // 2. Enable Providers: Kernel-Process & DNS-Client
-        unsafe {
-            // Kernel-Process Provider
+        // 2. Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-File
+        let (k_proc_ok, dns_ok, k_file_ok) = unsafe {
+            // Kernel-Process Provider (WINEVENT_KEYWORD_PROCESS=0x10 | WINEVENT_KEYWORD_IMAGE=0x40)
             let k_res = EnableTraceEx2(
                 session_handle,
                 &KERNEL_PROCESS_GUID,
@@ -107,13 +122,13 @@ impl EtwSession {
                 info!("Enabled Microsoft-Windows-Kernel-Process ETW provider");
             }
 
-            // DNS-Client Provider
+            // DNS-Client Provider (match all operational DNS query keywords)
             let d_res = EnableTraceEx2(
                 session_handle,
                 &DNS_CLIENT_GUID,
                 1,
                 4,
-                0,
+                u64::MAX,
                 0,
                 0,
                 None,
@@ -140,6 +155,19 @@ impl EtwSession {
             } else {
                 info!("Enabled Microsoft-Windows-Kernel-File ETW provider");
             }
+            (k_res.0 == 0, d_res.0 == 0, f_res.0 == 0)
+        };
+
+        if !k_proc_ok && !dns_ok && !k_file_ok {
+            unsafe {
+                let _ = ControlTraceW(
+                    session_handle,
+                    SESSION_NAME_W,
+                    p_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            return Err("No ETW providers could be enabled (elevation or Performance Log Users required)".to_string());
         }
 
         // 3. Prepare OpenTraceW
@@ -192,9 +220,20 @@ impl EtwSession {
             session_handle,
             trace_handle,
             is_running,
+            kernel_process_active: Arc::new(AtomicBool::new(k_proc_ok)),
+            dns_client_active: Arc::new(AtomicBool::new(dns_ok)),
+            kernel_file_active: Arc::new(AtomicBool::new(k_file_ok)),
             worker_handle: Some(worker_handle),
             event_tx: tx,
         })
+    }
+
+    pub fn provider_flags(&self) -> (bool, bool, bool) {
+        (
+            self.kernel_process_active.load(Ordering::SeqCst),
+            self.dns_client_active.load(Ordering::SeqCst),
+            self.kernel_file_active.load(Ordering::SeqCst),
+        )
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EtwEvent> {
@@ -257,6 +296,12 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
             if start.command_line.is_empty() {
                 start.command_line = crate::core::session::query_process_command_line(start.pid).unwrap_or_default();
             }
+        }
+        // DNS lookups are a few per second among thousands of file events. Through the shared broadcast
+        // channel they were dropped whenever the consumer lagged, so they go straight into the hub buffer.
+        // They are still broadcast for the IOA engine; the hub consumer skips them to avoid duplicates.
+        if let EtwEvent::DnsQuery(_) = &event {
+            crate::etw::hub::EtwCollectorHub::global().push_event(event.clone());
         }
         let _ = tx.send(event);
     }

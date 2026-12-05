@@ -330,12 +330,12 @@ impl AgentConfig {
 
         let batch_flush_interval_ms = file_cfg.batch_flush_interval_ms
             .or_else(|| env::var("INSIEDR_BATCH_FLUSH_MS").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(2000)
+            .unwrap_or(5000)
             .clamp(100, 300_000);
 
         let batch_flush_jitter_ms = file_cfg.batch_flush_jitter_ms
             .or_else(|| env::var("INSIEDR_BATCH_JITTER_MS").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(500)
+            .unwrap_or(2000)
             .min(30_000);
 
         let compression_level = file_cfg.compression_level
@@ -345,7 +345,7 @@ impl AgentConfig {
 
         let spool_max_size_mb = file_cfg.spool_max_size_mb
             .or_else(|| env::var("INSIEDR_SPOOL_MAX_MB").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(1024)
+            .unwrap_or(512)
             .max(1);
 
         let spool_high_watermark_percent = file_cfg.spool_high_watermark_percent.unwrap_or(75).clamp(10, 95);
@@ -405,7 +405,7 @@ impl AgentConfig {
         let critical_lane_min_interval_ms = file_cfg
             .critical_lane_min_interval_ms
             .or_else(|| env::var("INSIEDR_CRITICAL_MIN_INTERVAL_MS").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(1000)
+            .unwrap_or(5000)
             .clamp(100, 60_000);
 
         let keystroke_biometrics_enabled = file_cfg
@@ -626,53 +626,91 @@ impl AgentConfig {
 
     /// Atomically persists a newly rotated bearer token/key_id to a config file
     /// without altering or dropping any locally spooled sealed windows.
-    pub fn rotate_credentials_on_disk(
+    fn mutate_config_file_atomically<F>(
         config_path: &std::path::Path,
-        new_agent_token: Option<&str>,
-        new_key_id: Option<&str>,
-        new_aes_key_base64: Option<&str>,
-    ) -> Result<(), String> {
+        stage_ext: &str,
+        mutate: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut ConfigFile) -> Result<(), String>,
+    {
         let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg_obj: ConfigFile = if config_path.exists() {
             let raw = fs::read_to_string(config_path)
-                .map_err(|e| format!("Failed reading config for rotation: {e}"))?;
+                .map_err(|e| format!("Failed reading config for update: {e}"))?;
             serde_json::from_str(&raw)
-                .map_err(|e| format!("Failed parsing config JSON for rotation: {e}"))?
+                .map_err(|e| format!("Failed parsing config JSON for update: {e}"))?
         } else {
             ConfigFile::default()
         };
-        // New secrets are stored the way the file already stores them.
-        let sealed = [&cfg_obj.aes_key_base64, &cfg_obj.agent_token, &cfg_obj.enrollment_token]
-            .into_iter()
-            .flatten()
-            .any(|value| value.starts_with(SEALED_PREFIX));
-        let store = |plain: &str| if sealed { seal_secret(plain) } else { Ok(plain.to_string()) };
-        if let Some(tok) = new_agent_token {
-            cfg_obj.agent_token = Some(store(tok)?);
-        }
-        if let Some(kid) = new_key_id {
-            cfg_obj.key_id = Some(kid.to_string());
-        }
-        if let Some(aes) = new_aes_key_base64 {
-            cfg_obj.aes_key_base64 = Some(store(aes)?);
-        }
+        mutate(&mut cfg_obj)?;
         if let Some(parent) = config_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let stage = config_path.with_extension("json.rot_tmp");
+        let stage = config_path.with_extension(stage_ext);
         let bak = config_path.with_extension("json.lkg.bak");
         let serialized = serde_json::to_string_pretty(&cfg_obj)
-            .map_err(|e| format!("Serialize rotated config failed: {e}"))?;
+            .map_err(|e| format!("Serialize updated config failed: {e}"))?;
         fs::write(&stage, &serialized)
-            .map_err(|e| format!("Write rotated staging config failed: {e}"))?;
+            .map_err(|e| format!("Write updated staging config failed: {e}"))?;
         crate::core::updater::replace_file_atomically(
             &stage,
             config_path,
             config_path.exists().then_some(bak.as_path()),
         )?;
         Ok(())
+    }
+
+    pub fn rotate_credentials_on_disk(
+        config_path: &std::path::Path,
+        new_agent_token: Option<&str>,
+        new_key_id: Option<&str>,
+        new_aes_key_base64: Option<&str>,
+    ) -> Result<(), String> {
+        Self::mutate_config_file_atomically(config_path, "json.rot_tmp", |cfg_obj| {
+            // New secrets are stored the way the file already stores them.
+            let sealed = [&cfg_obj.aes_key_base64, &cfg_obj.agent_token, &cfg_obj.enrollment_token]
+                .into_iter()
+                .flatten()
+                .any(|value| value.starts_with(SEALED_PREFIX));
+            let store = |plain: &str| if sealed { seal_secret(plain) } else { Ok(plain.to_string()) };
+            if let Some(tok) = new_agent_token {
+                cfg_obj.agent_token = Some(store(tok)?);
+            }
+            if let Some(kid) = new_key_id {
+                cfg_obj.key_id = Some(kid.to_string());
+            }
+            if let Some(aes) = new_aes_key_base64 {
+                cfg_obj.aes_key_base64 = Some(store(aes)?);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_runtime_overrides_on_disk(
+        config_path: &std::path::Path,
+        autonomous_containment_enabled: Option<bool>,
+        approved_usb_ids: Option<Vec<String>>,
+        keystroke_biometrics_enabled: Option<bool>,
+        redact_command_lines: Option<bool>,
+    ) -> Result<(), String> {
+        Self::mutate_config_file_atomically(config_path, "json.cfg_tmp", |cfg_obj| {
+            if let Some(v) = autonomous_containment_enabled {
+                cfg_obj.autonomous_containment_enabled = Some(v);
+            }
+            if let Some(ids) = approved_usb_ids {
+                cfg_obj.approved_usb_ids = Some(ids);
+            }
+            if let Some(v) = keystroke_biometrics_enabled {
+                cfg_obj.keystroke_biometrics_enabled = Some(v);
+            }
+            if let Some(v) = redact_command_lines {
+                cfg_obj.redact_command_lines = Some(v);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -760,6 +798,15 @@ mod tests {
     fn test_autonomous_containment_default_false() {
         let cfg = AgentConfig::test_default();
         assert!(!cfg.autonomous_containment_enabled, "Autonomous containment must default to false (Audit mode)");
+    }
+
+    #[test]
+    fn test_hdd_tuned_spool_and_flush_defaults() {
+        let cfg = AgentConfig::test_default();
+        assert_eq!(cfg.spool_max_size_mb, 512);
+        assert_eq!(cfg.batch_flush_interval_ms, 5000);
+        assert_eq!(cfg.batch_flush_jitter_ms, 2000);
+        assert_eq!(cfg.critical_lane_min_interval_ms, 5000);
     }
 }
 

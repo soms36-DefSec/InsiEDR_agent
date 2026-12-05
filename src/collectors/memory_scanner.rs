@@ -99,15 +99,15 @@ impl MemoryScannerCollector {
                             let has_mz = bytes_read >= 2 && peek_buf[0] == 0x4D && peek_buf[1] == 0x5A; // "MZ"
                             let is_rwx = (mbi.Protect.0 & PAGE_EXECUTE_READWRITE.0) != 0;
 
-                            // Suppress benign JIT compilation pages (e.g., .NET CLR in PowerShell, V8)
+                            // Suppress benign JIT compilation pages (e.g., .NET CLR in PowerShell, V8, Shell/Explorer)
                             let is_jit_host = [
-                                "powershell", "dotnet", "w3wp", "node", "electron", "teams", "slack", "chrome", "msedge"
+                                "powershell", "dotnet", "w3wp", "node", "electron", "teams", "slack", "chrome", "msedge", "explorer"
                             ].iter().any(|&j| process_name.contains(j));
 
-                            // JIT engines keep generated code in private RX and RWX memory, so for them
-                            // only a program image is a finding. Live test: 15 alerts on an idle PowerShell.
-                            if is_jit_host && !has_mz {
-                                // Benign JIT method page - skip threat generation
+                            // Suppress benign CLR/V8 JIT RX pages and small JIT RWX thunks (<= 128 KB) lacking MZ headers.
+                            // Confirmed Reflective PE injections (has_mz) and large unbacked RWX (> 128 KB) are still flagged.
+                            if is_jit_host && !has_mz && (!is_rwx || mbi.RegionSize <= 131_072) {
+                                // Benign JIT method/thunk page - skip threat generation
                             } else {
                                 let (threat_type, details) = if has_mz {
                                     (
@@ -225,12 +225,12 @@ impl Collector for MemoryScannerCollector {
 
         let high_risk_targets = [
             "powershell", "cmd.exe", "wscript", "cscript", "mshta", "rundll32",
-            "regsvr32", "svchost", "spoolsv", "explorer", "winword", "excel",
+            "regsvr32", "explorer", "winword", "excel", "svchost", "spoolsv",
         ];
 
         let my_pid = std::process::id();
-        let mut targets_to_scan = Vec::new();
-        let mut scan_capped = false;
+        // (tier: 0 = scripting/LOLBin/office, 1 = system daemon, pid, exe_name)
+        let mut candidates: Vec<(u8, u32, String)> = Vec::new();
 
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -246,10 +246,11 @@ impl Collector for MemoryScannerCollector {
                             .unwrap_or(entry.szExeFile.len());
                         let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
 
-                        // Target high-risk candidates, excluding system and self process
-                        let is_priority = high_risk_targets.iter().any(|&t| exe_name.contains(t));
-                        if is_priority && entry.th32ProcessID > 4 && entry.th32ProcessID != my_pid {
-                            targets_to_scan.push((entry.th32ProcessID, exe_name));
+                        if entry.th32ProcessID > 4 && entry.th32ProcessID != my_pid {
+                            if let Some(idx) = high_risk_targets.iter().position(|&t| exe_name.contains(t)) {
+                                let tier = if idx < 10 { 0u8 } else { 1u8 };
+                                candidates.push((tier, entry.th32ProcessID, exe_name));
+                            }
                         }
 
                         if Process32NextW(snapshot, &mut entry).is_err() {
@@ -261,26 +262,31 @@ impl Collector for MemoryScannerCollector {
             }
         }
 
-        // Windows runs dozens of svchost processes. Scripts and Office come first, so those
-        // cannot use up the limit.
-        targets_to_scan.sort_by_key(|(_, name)| name.contains("svchost"));
-        if targets_to_scan.len() > MAX_SCANNED_PROCESSES {
-            scan_capped = true;
-            targets_to_scan.truncate(MAX_SCANNED_PROCESSES);
-        }
+        // Reverse Toolhelp32 order so newly spawned processes come before long-lived boot processes,
+        // while still scanning high-risk scripting/LOLBin interpreters before svchost/spoolsv, so the
+        // dozens of svchost processes cannot use up the limit.
+        candidates.reverse();
+        candidates.sort_by_key(|(tier, _, _)| *tier);
 
         let mut all_threats = Vec::new();
         let mut unbacked_count = 0;
         let mut reflective_pe_count = 0;
         let mut hollowing_count = 0;
+        let mut scanned_processes = 0usize;
         let mut skipped_inaccessible = 0usize;
+        let mut scan_capped = false;
 
-        for (pid, name) in &targets_to_scan {
+        for (idx, (_, pid, name)) in candidates.iter().enumerate() {
+            if scanned_processes >= MAX_SCANNED_PROCESSES {
+                scan_capped = idx < candidates.len();
+                break;
+            }
             match self.scan_process_memory_checked(*pid, name) {
                 ScanProcessOutcome::AccessDenied => {
                     skipped_inaccessible += 1;
                 }
                 ScanProcessOutcome::Scanned(proc_threats) => {
+                    scanned_processes += 1;
                     for t in proc_threats {
                         if t.threat_type.contains("Reflective PE") {
                             reflective_pe_count += 1;
@@ -350,7 +356,7 @@ impl Collector for MemoryScannerCollector {
             self.name(),
             now,
             json!({
-                "target_processes_scanned": targets_to_scan.len().saturating_sub(skipped_inaccessible),
+                "target_processes_scanned": scanned_processes,
                 "skipped_inaccessible_processes": skipped_inaccessible,
                 "scan_capped": scan_capped,
                 "threats_detected": threats_detected,
