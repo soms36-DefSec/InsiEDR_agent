@@ -1,0 +1,166 @@
+# Installs the packaged agent on a CI machine and checks the service from the outside:
+# install, secret encryption, pipe and folder permissions, crash recovery, resource use, uninstall.
+# Needs an administrator shell. Each result is printed as a GitHub annotation.
+param(
+    [Parameter(Mandatory = $true)][string]$PackageDir,
+    [int]$SampleSeconds = 180
+)
+$ErrorActionPreference = 'Stop'
+$script:failures = 0
+function Pass([string]$what) { Write-Host "::notice title=Service lifecycle::PASS $what" }
+function Fail([string]$what) { Write-Host "::error title=Service lifecycle::FAIL $what"; $script:failures++ }
+function Check([bool]$ok, [string]$what) { if ($ok) { Pass $what } else { Fail $what } }
+
+$dataDir = 'C:\ProgramData\InsiEDR'
+$installDir = 'C:\Program Files\InsiEDR'
+$configPath = Join-Path $dataDir 'agent_config.json'
+$serviceExe = Join-Path $installDir 'insiedr-service.exe'
+
+function Wait-ServiceState([string]$state, [int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        $s = Get-Service InsiEDR -ErrorAction SilentlyContinue
+        if ($s -and $s.Status -eq $state) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='InsiEDR'").ProcessId }
+function Read-Config { Get-Content $configPath -Raw | ConvertFrom-Json }
+
+# Test values for this throwaway machine only. No server listens on this address; the agent spools.
+$bytes = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$aesKey = [Convert]::ToBase64String($bytes)
+$enrollToken = 'ci-enroll-' + [guid]::NewGuid().ToString('N')
+
+# 1. Install
+$env:INSIEDR_CI_AES = $aesKey
+$env:INSIEDR_CI_TOKEN = $enrollToken
+& cmd.exe /c "`"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key %INSIEDR_CI_AES% --enrollment-token %INSIEDR_CI_TOKEN%"
+Check ($LASTEXITCODE -eq 0) "install.bat exits 0 (got $LASTEXITCODE)"
+Check (Wait-ServiceState 'Running' 30) 'service is running after install'
+& powershell -NoProfile -File "$PackageDir\detect.ps1" | Out-Null
+Check ($LASTEXITCODE -eq 0) 'detect.ps1 reports installed and running'
+Check ($null -ne (Get-ScheduledTask -TaskName 'InsiEDR-Broker' -ErrorAction SilentlyContinue)) 'broker logon task registered'
+$svc = Get-CimInstance Win32_Service -Filter "Name='InsiEDR'"
+Check ($svc.StartMode -eq 'Auto') "service starts automatically (start mode $($svc.StartMode))"
+$failureCfg = (& sc.exe qfailure InsiEDR) -join "`n"
+Check ($failureCfg -match 'RESTART') 'SCM recovery restarts the service'
+
+# 2. Secrets encrypted with DPAPI, and the service still reads them
+Stop-Service InsiEDR
+& $serviceExe --seal-config
+Check ($LASTEXITCODE -eq 0) '--seal-config exits 0'
+$cfg = Read-Config
+Check ($cfg.aes_key_base64 -like 'dpapi:*' -and $cfg.enrollment_token -like 'dpapi:*') 'key and enrollment token are stored encrypted'
+Check (-not ((Get-Content $configPath -Raw).Contains($aesKey))) 'plain key no longer appears in the file'
+Start-Service InsiEDR
+Start-Sleep -Seconds 20
+Check ((Get-Service InsiEDR).Status -eq 'Running') 'service runs on the encrypted configuration'
+Stop-Service InsiEDR
+& $serviceExe --unseal-config
+$cfg = Read-Config
+Check ($LASTEXITCODE -eq 0 -and $cfg.aes_key_base64 -eq $aesKey -and $cfg.enrollment_token -eq $enrollToken) '--unseal-config restores the original values'
+& $serviceExe --seal-config | Out-Null
+Start-Service InsiEDR
+Check (Wait-ServiceState 'Running' 30) 'service running again after sealing'
+Start-Sleep -Seconds 5
+
+# 3. A normal user may talk to the pipe but not impersonate the service or read the data folder
+$user = 'insiedrci'
+$password = 'Ci!' + [guid]::NewGuid().ToString('N')
+$securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+New-LocalUser -Name $user -Password $securePassword -AccountNeverExpires | Out-Null
+$resultFile = 'C:\Users\Public\insiedr_ci_user.txt'
+Remove-Item $resultFile -ErrorAction SilentlyContinue
+$probe = @'
+$out = @()
+try {
+    $p = New-Object System.IO.Pipes.NamedPipeServerStream('InsiEDR-Telemetry-IPC', 'InOut', 1, 'Message')
+    $p.Dispose(); $out += 'create=allowed'
+} catch { $out += 'create=denied' }
+try {
+    $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'InsiEDR-Telemetry-IPC', 'InOut')
+    $c.Connect(5000); $c.Dispose(); $out += 'connect=allowed'
+} catch { $out += 'connect=denied' }
+try { [IO.File]::ReadAllText('C:\ProgramData\InsiEDR\agent_config.json') | Out-Null; $out += 'config=readable' } catch { $out += 'config=denied' }
+try { [IO.File]::WriteAllText('C:\Program Files\InsiEDR\ci.txt', 'x'); $out += 'bin=writable' } catch { $out += 'bin=denied' }
+Set-Content -Path 'C:\Users\Public\insiedr_ci_user.txt' -Value ($out -join "`n")
+'@
+$probePath = 'C:\Users\Public\insiedr_ci_probe.ps1'
+Set-Content -Path $probePath -Value $probe
+try {
+    $cred = New-Object System.Management.Automation.PSCredential(".\$user", $securePassword)
+    Start-Process powershell.exe -Credential $cred -LoadUserProfile -WindowStyle Hidden -Wait `
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probePath
+    $answers = if (Test-Path $resultFile) { (Get-Content $resultFile) -join ' ' } else { '' }
+    if (-not $answers) {
+        Fail 'normal-user probe produced no result'
+    } else {
+        Check ($answers -match 'create=denied') "normal user cannot create a pipe instance ($answers)"
+        Check ($answers -match 'connect=allowed') 'normal user can connect to the pipe'
+        Check ($answers -match 'config=denied') 'normal user cannot read the configuration'
+        Check ($answers -match 'bin=denied') 'normal user cannot write to the program folder'
+    }
+} catch {
+    Fail "could not run the probe as a normal user: $_"
+} finally {
+    Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
+    Remove-Item $probePath, $resultFile -ErrorAction SilentlyContinue
+}
+
+# 4. A crashed service is restarted by SCM and keeps its spool
+$oldPid = Get-ServicePid
+& taskkill.exe /F /PID $oldPid | Out-Null
+Start-Sleep -Seconds 3
+$restarted = $false
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+    $newPid = Get-ServicePid
+    if ((Get-Service InsiEDR).Status -eq 'Running' -and $newPid -and $newPid -ne $oldPid) { $restarted = $true; break }
+    Start-Sleep -Seconds 1
+}
+Check $restarted "SCM restarts the service after it is killed (old pid $oldPid, new pid $(Get-ServicePid))"
+Start-Sleep -Seconds 15
+Check ((Get-Service InsiEDR).Status -eq 'Running') 'service stays up after the restart'
+Check (Test-Path (Join-Path $dataDir 'spool.db')) 'spool database kept across the crash'
+
+# 5. Resource use while idle and with some activity
+$cores = [Environment]::ProcessorCount
+$procId = Get-ServicePid
+$proc = Get-Process -Id $procId
+$startCpu = $proc.TotalProcessorTime
+$start = Get-Date
+$peakMb = 0
+$activity = Join-Path $env:TEMP 'insiedr_ci_activity'
+New-Item -ItemType Directory -Force $activity | Out-Null
+while (((Get-Date) - $start).TotalSeconds -lt $SampleSeconds) {
+    1..20 | ForEach-Object { Set-Content (Join-Path $activity "f$_.txt") (Get-Random) }
+    & cmd.exe /c "whoami >nul"
+    $proc.Refresh()
+    $peakMb = [Math]::Max($peakMb, [Math]::Round($proc.WorkingSet64 / 1MB, 1))
+    Start-Sleep -Seconds 5
+}
+Remove-Item $activity -Recurse -Force
+$proc.Refresh()
+$cpuPct = [Math]::Round(100 * ($proc.TotalProcessorTime - $startCpu).TotalSeconds / ((Get-Date) - $start).TotalSeconds / $cores, 2)
+Write-Host "::notice title=Service lifecycle::Resource use over $SampleSeconds s: average CPU $cpuPct% of $cores cores, peak working set $peakMb MB, handles $($proc.HandleCount)"
+Check ($proc.Id -eq $procId -and -not $proc.HasExited) 'service process did not restart during sampling'
+Check ($cpuPct -lt 5) "average CPU under 5% ($cpuPct%)"
+Check ($peakMb -lt 300) "peak memory under 300 MB ($peakMb MB)"
+
+# 6. Uninstall removes everything
+& cmd.exe /c "`"$PackageDir\uninstall.bat`" --silent"
+Check ($LASTEXITCODE -eq 0) "uninstall.bat exits 0 (got $LASTEXITCODE)"
+Check ($null -eq (Get-Service InsiEDR -ErrorAction SilentlyContinue)) 'service removed'
+Check (-not (Get-Process insiedr-service -ErrorAction SilentlyContinue)) 'no agent process left'
+Check ($null -eq (Get-ScheduledTask -TaskName 'InsiEDR-Broker' -ErrorAction SilentlyContinue)) 'broker task removed'
+Check (-not (Test-Path $installDir) -and -not (Test-Path $dataDir)) 'program and data folders removed'
+
+if ($script:failures -gt 0) {
+    Write-Host "::error title=Service lifecycle::$($script:failures) check(s) failed"
+    exit 1
+}
+Write-Host '::notice title=Service lifecycle::All checks passed'
+exit 0

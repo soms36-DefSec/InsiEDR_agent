@@ -354,10 +354,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print_version();
         return Ok(());
     }
-    if args.iter().any(|a| a == "--unseal-config") {
-        // Before going back to a version that cannot read encrypted values.
+    let seal = args.iter().any(|a| a == "--seal-config");
+    if seal || args.iter().any(|a| a == "--unseal-config") {
+        // Unseal before going back to a version that cannot read encrypted values. Seal encrypts
+        // at once instead of 10 minutes after the service starts.
         let path = std::path::Path::new(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
-        match AgentConfig::convert_secrets_on_disk(path, false) {
+        match AgentConfig::convert_secrets_on_disk(path, seal) {
+            Ok(changed) if seal => println!("[Config] Encrypted {changed} secret(s) in the configuration file"),
             Ok(changed) => println!("[Config] {changed} secret(s) are stored in plain text again"),
             Err(e) => {
                 eprintln!("[Config] {e}");

@@ -64,6 +64,8 @@ with the option; the service encrypts it again.
   would use the same identity.
 - Before going back to an agent older than this feature, stop the service and run
   `insiedr-service.exe --unseal-config`.
+- To encrypt at once instead of after ten minutes, run `insiedr-service.exe --seal-config` and restart
+  the service.
 
 ## Remove a PC
 
