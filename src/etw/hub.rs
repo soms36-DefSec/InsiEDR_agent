@@ -200,6 +200,7 @@ impl EtwCollectorHub {
         outcome: Result<EtwEvent, broadcast::error::RecvError>,
     ) -> bool {
         match outcome {
+            Ok(EtwEvent::DnsQuery(_)) => true, // already pushed directly by the ETW callback
             Ok(event) => {
                 self.push_event(event);
                 true

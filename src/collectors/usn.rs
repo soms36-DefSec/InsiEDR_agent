@@ -61,7 +61,15 @@ pub struct UsnVolumeDelta {
     pub days: BTreeMap<String, u64>,
     pub records: u64,
     pub file_events: Vec<UsnFileEvent>,
+    /// More journal records were waiting than one cycle may read. The cursor still advances to where
+    /// reading stopped, so the rest is read next cycle instead of the volume failing forever.
+    pub backlog_pending: bool,
 }
+
+/// Marker in the error text for a volume without an active change journal (Win32 1179). Windows only
+/// creates the journal on the system volume by default, so a second NTFS disk is normal, not a failure.
+pub const JOURNAL_NOT_ACTIVE: &str = "journal_not_active";
+const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179;
 
 fn u16le(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
@@ -310,7 +318,13 @@ pub fn read_volume_with_cursor(
                 Some(&mut returned),
                 None,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if e.code() == windows::core::HRESULT::from_win32(ERROR_JOURNAL_NOT_ACTIVE) {
+                    format!("{JOURNAL_NOT_ACTIVE}: {e}")
+                } else {
+                    e.to_string()
+                }
+            })?;
             if returned < 32 {
                 return Err("short USN journal metadata".into());
             }
@@ -357,9 +371,9 @@ pub fn read_volume_with_cursor(
                 )?;
                 cursor = next;
             }
-            if cursor < end {
-                return Err("USN backlog exceeded read budget".into());
-            }
+            // A busy PC can write more than the per-cycle budget. Failing here used to leave the cursor
+            // where it was, so the backlog only grew and the sensor reported nothing ever again.
+            let backlog_pending = cursor < end;
             Ok(UsnVolumeDelta {
                 bookmark: Bookmark {
                     journal_id,
@@ -370,6 +384,7 @@ pub fn read_volume_with_cursor(
                 days,
                 records,
                 file_events,
+                backlog_pending,
             })
         })();
         let _ = CloseHandle(handle);
@@ -403,6 +418,10 @@ impl UsnCollector {
         let mut days = BTreeMap::<String, u64>::new();
         let mut records = 0u64;
         let mut volumes = BTreeMap::new();
+        let mut volumes_read = 0usize;
+        let mut volumes_without_journal = Vec::new();
+        let mut backlog_volumes = Vec::new();
+        let mut gap_days = BTreeMap::<String, u64>::new();
 
         match fixed_ntfs_volumes() {
             Ok(found) => {
@@ -430,9 +449,16 @@ impl UsnCollector {
                         Ok(delta) => {
                             let volume_gap = delta.gap.is_some();
                             gap |= volume_gap;
+                            volumes_read += 1;
+                            if delta.backlog_pending {
+                                backlog_volumes.push(volume.clone());
+                            }
                             records += delta.records;
+                            // Deletes from a volume with a gap are kept apart: they are real, but the
+                            // interval is incomplete, so they must not be mistaken for a full count.
+                            let target = if volume_gap { &mut gap_days } else { &mut days };
                             for (day, count) in &delta.days {
-                                *days.entry(day.clone()).or_default() += *count;
+                                *target.entry(day.clone()).or_default() += *count;
                             }
 
                             if let Some(ref g) = delta.gap {
@@ -504,6 +530,9 @@ impl UsnCollector {
 
                             volumes.insert(volume.clone(), vol_payload);
                         }
+                        Err(e) if e.starts_with(JOURNAL_NOT_ACTIVE) => {
+                            volumes_without_journal.push(volume.clone());
+                        }
                         Err(e) => {
                             gap = true;
                             let reason = format!("{volume}: {e}");
@@ -541,14 +570,15 @@ impl UsnCollector {
             }
         }
 
-        if gap {
-            days.clear();
-        }
-        let file_delete_count = if gap {
+        // Count deletes from every volume read without a gap. Only when no volume could be read at all is
+        // the count unknown (null). Before, one failing or journal-less disk nulled the count for good.
+        let file_delete_count = if volumes_read == 0 {
             serde_json::Value::Null
         } else {
             json!(days.values().copied().sum::<u64>())
         };
+        let partial_file_delete_count = gap_days.values().copied().sum::<u64>();
+        let backlog_pending = !backlog_volumes.is_empty();
         CollectorResult::success(
             self.name(),
             now,
@@ -558,12 +588,16 @@ impl UsnCollector {
                 "file_delete_count": file_delete_count,
                 "volumes": volumes,
                 "journal_gap_detected": gap,
+                "partial_interval_file_deletes": partial_file_delete_count,
+                "volumes_read": volumes_read,
+                "volumes_without_journal": volumes_without_journal,
+                "backlog_pending_volumes": backlog_volumes,
                 "loss_intervals": loss_intervals,
                 "errors": errors,
             }),
             QualityFlags {
-                exact: !gap,
-                partial: gap,
+                exact: !gap && !backlog_pending,
+                partial: gap || backlog_pending,
                 elevated: true,
                 heuristic: false,
             },

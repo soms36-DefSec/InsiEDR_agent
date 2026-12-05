@@ -47,6 +47,12 @@ impl EtwSession {
             (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
             (*p_props).Wnode.ClientContext = 1; // QPC timestamp
             (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
+            // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
+            (*p_props).BufferSize = 64;
+            (*p_props).MinimumBuffers = 32;
+            (*p_props).MaximumBuffers = 256;
+            (*p_props).FlushTimer = 1;
             (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             (*p_props).LogFileNameOffset = 0;
         }
@@ -74,6 +80,12 @@ impl EtwSession {
                 (*p_props).Wnode.BufferSize = buffer_size as u32;
                 (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
                 (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
+                // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
+                (*p_props).BufferSize = 64;
+                (*p_props).MinimumBuffers = 32;
+                (*p_props).MaximumBuffers = 256;
+                (*p_props).FlushTimer = 1;
                 (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             }
             status = unsafe {
@@ -275,6 +287,12 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
     let tx = &*(rec.UserContext as *const broadcast::Sender<EtwEvent>);
 
     if let Some(event) = parse_event_record(record) {
+        // DNS lookups are a few per second among thousands of file events. Through the shared broadcast
+        // channel they were dropped whenever the consumer lagged, so they go straight into the hub buffer.
+        // They are still broadcast for the IOA engine; the hub consumer skips them to avoid duplicates.
+        if let EtwEvent::DnsQuery(_) = &event {
+            crate::etw::hub::EtwCollectorHub::global().push_event(event.clone());
+        }
         let _ = tx.send(event);
     }
 }
