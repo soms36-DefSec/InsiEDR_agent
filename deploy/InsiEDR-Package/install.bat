@@ -179,8 +179,16 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+:: The running service must report the version of the binary just installed (not a fixed number).
+set "PKG_VERSION="
+for /f "usebackq tokens=2" %%V in (`"%INSTALL_DIR%\insiedr-service.exe" --version`) do set "PKG_VERSION=%%V"
+if not defined PKG_VERSION (
+    echo [-] ERROR: Could not read the version of the installed insiedr-service.exe. Installation failed.
+    sc stop InsiEDR >nul 2>&1
+    exit /b 1
+)
 if exist "%INSTALL_DIR%\insiedr-updater.exe" (
-    "%INSTALL_DIR%\insiedr-updater.exe" --check-service --service-name InsiEDR --expected-version 2.0.0 --timeout-secs 30
+    "%INSTALL_DIR%\insiedr-updater.exe" --check-service --service-name InsiEDR --expected-version !PKG_VERSION! --timeout-secs 30
     if !errorlevel! neq 0 (
         echo [-] ERROR: InsiEDR service failed post-start SCM running/version health verification. Installation failed.
         sc stop InsiEDR >nul 2>&1
