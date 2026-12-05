@@ -87,7 +87,7 @@ CI builds the same binaries and publishes them, with the installer scripts, as t
 ### Install
 From an elevated prompt in a folder holding the complete package (`unsigned-windows-agent`):
 ```cmd
-install.bat --server-url https://your-server --aes-key <BASE64_32_BYTE_KEY> --enrollment-token <TOKEN>
+install.bat --server-url https://your-server --aes-key "<BASE64_32_BYTE_KEY>" --enrollment-token "<TOKEN>"
 ```
 Remove it with `uninstall.bat`.
 

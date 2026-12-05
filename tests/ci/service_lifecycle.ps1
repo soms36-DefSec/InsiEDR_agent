@@ -9,6 +9,11 @@ $ErrorActionPreference = 'Stop'
 $script:failures = 0
 function Pass([string]$what) { Write-Host "::notice title=Service lifecycle::PASS $what" }
 function Fail([string]$what) { Write-Host "::error title=Service lifecycle::FAIL $what"; $script:failures++ }
+# Annotations are readable without signing in; job logs are not.
+function Show-Log([string]$title, $lines) {
+    $text = (($lines | Select-Object -Last 40) -join '%0A') -replace "`r", ''
+    Write-Host "::warning title=$title::$text"
+}
 function Check([bool]$ok, [string]$what) { if ($ok) { Pass $what } else { Fail $what } }
 
 $dataDir = 'C:\ProgramData\InsiEDR'
@@ -37,8 +42,15 @@ $enrollToken = 'ci-enroll-' + [guid]::NewGuid().ToString('N')
 # 1. Install
 $env:INSIEDR_CI_AES = $aesKey
 $env:INSIEDR_CI_TOKEN = $enrollToken
-& cmd.exe /c "`"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key %INSIEDR_CI_AES% --enrollment-token %INSIEDR_CI_TOKEN%"
-Check ($LASTEXITCODE -eq 0) "install.bat exits 0 (got $LASTEXITCODE)"
+# Quoted as the instructions say: base64 keys end in '=', which batch files treat as a separator.
+# A wrapper file avoids cmd /c stripping quotes from the command line.
+$wrapper = Join-Path $env:TEMP 'insiedr_ci_install.cmd'
+Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key `"%INSIEDR_CI_AES%`" --enrollment-token `"%INSIEDR_CI_TOKEN%`""
+$installLog = & cmd.exe /c $wrapper 2>&1
+$installCode = $LASTEXITCODE
+$installLog | Write-Host
+if ($installCode -ne 0) { Show-Log 'install.bat output' $installLog }
+Check ($installCode -eq 0) "install.bat exits 0 (got $installCode)"
 Check (Wait-ServiceState 'Running' 30) 'service is running after install'
 & powershell -NoProfile -File "$PackageDir\detect.ps1" | Out-Null
 Check ($LASTEXITCODE -eq 0) 'detect.ps1 reports installed and running'
@@ -151,8 +163,11 @@ Check ($cpuPct -lt 5) "average CPU under 5% ($cpuPct%)"
 Check ($peakMb -lt 300) "peak memory under 300 MB ($peakMb MB)"
 
 # 6. Uninstall removes everything
-& cmd.exe /c "`"$PackageDir\uninstall.bat`" --silent"
-Check ($LASTEXITCODE -eq 0) "uninstall.bat exits 0 (got $LASTEXITCODE)"
+$uninstallLog = & cmd.exe /c "`"$PackageDir\uninstall.bat`" --silent 2>&1"
+$uninstallCode = $LASTEXITCODE
+$uninstallLog | Write-Host
+if ($uninstallCode -ne 0) { Show-Log 'uninstall.bat output' $uninstallLog }
+Check ($uninstallCode -eq 0) "uninstall.bat exits 0 (got $uninstallCode)"
 Check ($null -eq (Get-Service InsiEDR -ErrorAction SilentlyContinue)) 'service removed'
 Check (-not (Get-Process insiedr-service -ErrorAction SilentlyContinue)) 'no agent process left'
 Check ($null -eq (Get-ScheduledTask -TaskName 'InsiEDR-Broker' -ErrorAction SilentlyContinue)) 'broker task removed'
