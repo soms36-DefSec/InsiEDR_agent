@@ -67,9 +67,15 @@ Check ($failureCfg -match 'RESTART') 'SCM recovery restarts the service'
 
 # 2. Secrets encrypted with DPAPI, and the service still reads them
 Stop-Service InsiEDR
-& $serviceExe --seal-config
-Check ($LASTEXITCODE -eq 0) '--seal-config exits 0'
+$sealOut = & cmd.exe /c "`"$serviceExe`" --seal-config 2>&1"
+$sealCode = $LASTEXITCODE
+Check ($sealCode -eq 0) '--seal-config exits 0'
 $cfg = Read-Config
+if (-not ($cfg.aes_key_base64 -like 'dpapi:*')) {
+    # Random test values on a throwaway machine; only the first characters are shown.
+    $head = { param($v) if ($v) { ([string]$v).Substring(0, [Math]::Min(6, ([string]$v).Length)) } else { '<empty>' } }
+    Show-Log 'seal diagnostics' (@("exit $sealCode", "aes starts '$(& $head $cfg.aes_key_base64)'", "token starts '$(& $head $cfg.enrollment_token)'", "file $((Get-Item $configPath).LastWriteTime.ToString('HH:mm:ss.fff')) now $((Get-Date).ToString('HH:mm:ss.fff'))") + @($sealOut))
+}
 Check ($cfg.aes_key_base64 -like 'dpapi:*' -and $cfg.enrollment_token -like 'dpapi:*') 'key and enrollment token are stored encrypted'
 Check (-not ((Get-Content $configPath -Raw).Contains($aesKey))) 'plain key no longer appears in the file'
 Start-Service InsiEDR
