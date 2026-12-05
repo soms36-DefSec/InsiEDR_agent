@@ -81,7 +81,7 @@ jobs:
           foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
             Copy-Item -LiteralPath "target/release/$name" -Destination release -ErrorAction Stop
           }
-          foreach ($name in @('agent_config.json', 'install.bat', 'uninstall.bat', 'start.bat', 'stop.bat', 'status.bat', 'detect.ps1', 'README.txt', 'INSTRUCTIONS.txt')) {
+          foreach ($name in @('agent_config.json', 'install.bat', 'uninstall.bat', 'status.bat', 'detect.ps1', 'INSTRUCTIONS.txt')) {
             Copy-Item -LiteralPath "deploy/InsiEDR-Package/$name" -Destination release -ErrorAction Stop
           }
           Get-ChildItem release -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |

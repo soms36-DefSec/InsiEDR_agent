@@ -4,14 +4,19 @@ INSIEDR AGENT - INSTALLATION
 Use the complete "unsigned-windows-agent" package from CI. Run everything from an
 elevated prompt (Run as administrator).
 
-Install or upgrade:
-  install.bat --server-url https://your-server --aes-key "<BASE64_KEY>" --enrollment-token "<TOKEN>"
-  Optional: --tls-ca <path to the CA certificate of a private server>
+One-time per site: put the site AES key (one line, base64) in a file named site.key
+next to install.bat, only in the copy given to the site. It is never in Git or CI.
+
+Install or upgrade (the server URL defaults to the one in agent_config.json):
+  install.bat --enrollment-token "<TOKEN>"
+  Optional: --server-url http://other-server   --aes-key "<BASE64_KEY>" (instead of site.key)
+            --tls-ca <path to the CA certificate of a private server>
             --ed25519-pubkey <publisher key for signed updates>
   An upgrade keeps the existing configuration and unsent data, so it needs no options.
 
+The service starts automatically and restarts at boot and after a crash.
 Check:      status.bat
-Stop:       stop.bat      (starts again at the next boot or with start.bat)
+Stop/start: sc stop InsiEDR  /  sc start InsiEDR   (elevated)
 Uninstall:  uninstall.bat [--silent] [--keep-data]
 
 Configuration: C:\ProgramData\InsiEDR\agent_config.json (administrators only)

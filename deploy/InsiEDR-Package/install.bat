@@ -70,6 +70,11 @@ shift
 goto parse_args
 
 :args_done
+:: Token-only install: the AES key comes from site.key next to install.bat (never committed),
+:: and the server URL defaults to the value in the packaged agent_config.json.
+if not defined ARG_AES_KEY if exist "%PKG_DIR%site.key" (
+    for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'site.key') -Raw).Trim()"`) do set "ARG_AES_KEY=%%K"
+)
 if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
     echo [!] WARNING: --local-service mode restricts Security EventLog, ETW Kernel Sessions, and NTFS USN Journal access
     echo     unless SeSecurityPrivilege and Event Log Readers / Performance Log Users memberships are provisioned.
@@ -126,7 +131,7 @@ if not exist "%DATA_DIR%\agent_config.json" (
 powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $j=Get-Content $p -Raw | ConvertFrom-Json; $set={ param($n,$v) if ($v) { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
 set "CFG_RESULT=%errorlevel%"
 if "%CFG_RESULT%"=="2" (
-    echo [-] ERROR: server_url and aes_key_base64 are required. Run install.bat again with --server-url and --aes-key.
+    echo [-] ERROR: server_url and aes_key_base64 are required. Put site.key next to install.bat or pass --aes-key; set server_url with --server-url if needed.
     exit /b 1
 )
 if not "%CFG_RESULT%"=="0" (

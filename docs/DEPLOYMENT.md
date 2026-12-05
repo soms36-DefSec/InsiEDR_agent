@@ -7,7 +7,7 @@ Sign the programs with your own certificate before a wide rollout.
 
 | Method | Install command | Detection | Uninstall command |
 |---|---|---|---|
-| Intune (Win32 app) | `install.bat --server-url https://server --aes-key "KEY" --enrollment-token "TOKEN"` (quotes required: keys end in `=`) | `detect.ps1` | `uninstall.bat --silent` |
+| Intune (Win32 app) | `install.bat --enrollment-token "TOKEN"` with `site.key` (the base64 AES key) beside it; `--server-url`/`--aes-key "KEY"` override (quotes required: keys end in `=`) | `detect.ps1` | `uninstall.bat --silent` |
 | GPO startup script | the same command from a share only administrators can write to | `detect.ps1` | the same |
 
 - Exit code 0 means the service is installed, running and answering. Any other code is a failure.

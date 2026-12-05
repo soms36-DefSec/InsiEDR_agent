@@ -1,6 +1,6 @@
 {
   "agent_id": "AUTO",
-  "server_url": "",
+  "server_url": "http://172.16.22.198",
   "crypto_scheme": "aes-256-gcm",
   "key_id": "default",
   "aes_key_base64": "",
