@@ -93,6 +93,9 @@ impl Collector for DnsCollector {
                     "availability_status": "available",
                     "tunneling_detected": suspicious_count > 0,
                     "etw_realtime_active": true,
+                    "etw_dns_events_seen_total": crate::etw::parser::DNS_EVENTS_SEEN.load(std::sync::atomic::Ordering::Relaxed),
+                    "etw_dns_events_unparsed_total": crate::etw::parser::DNS_EVENTS_UNPARSED.load(std::sync::atomic::Ordering::Relaxed),
+                    "unique_domains_count": queries.iter().map(|q| q.query_name.to_lowercase()).collect::<std::collections::HashSet<_>>().len(),
                     "recent_queries": captured,
                 }),
                 QualityFlags {
