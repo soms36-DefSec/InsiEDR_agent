@@ -6,6 +6,11 @@ param(
     [int]$SampleSeconds = 180
 )
 $ErrorActionPreference = 'Stop'
+# An unexpected error would otherwise appear only in the job log, which needs a sign-in to read.
+trap {
+    Write-Host "::error title=Service lifecycle::STOPPED at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) [$($_.InvocationInfo.Line.Trim())]"
+    exit 1
+}
 $script:failures = 0
 function Pass([string]$what) { Write-Host "::notice title=Service lifecycle::PASS $what" }
 function Fail([string]$what) { Write-Host "::error title=Service lifecycle::FAIL $what"; $script:failures++ }
