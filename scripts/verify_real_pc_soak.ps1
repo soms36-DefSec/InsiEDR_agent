@@ -76,6 +76,17 @@ function Add-CheckResult {
     Write-Information -MessageData ("[{0}] [{1}] {2}" -f $Status, $Category, $Message) -InformationAction Continue
 }
 
+function Test-IsEnumerableCollection {
+    param([object]$Value)
+    if ($null -eq $Value) { return $false }
+    if ($Value -is [string] -or $Value -is [System.Collections.IDictionary]) { return $false }
+    return (
+        $Value -is [System.Array] -or
+        $Value -is [System.Collections.IList] -or
+        $Value -is [System.Collections.IEnumerable]
+    )
+}
+
 function Test-HasProperty {
     param(
         [object]$Object,
@@ -85,7 +96,13 @@ function Test-HasProperty {
     if ($Object -is [System.Collections.IDictionary]) {
         return $Object.Contains($PropertyName)
     }
-    return ($Object.PSObject.Properties.Name -contains $PropertyName)
+    if ($Object -is [string] -or $Object -is [ValueType] -or (Test-IsEnumerableCollection $Object)) {
+        return $false
+    }
+    foreach ($p in $Object.PSObject.Properties) {
+        if ($p.Name -eq $PropertyName) { return $true }
+    }
+    return $false
 }
 
 function Get-PropertyValue {
@@ -95,9 +112,10 @@ function Get-PropertyValue {
     )
     if ($null -eq $Object) { return $null }
     if ($Object -is [System.Collections.IDictionary]) {
-        return $Object[$PropertyName]
+        Write-Output -NoEnumerate $Object[$PropertyName]
+    } else {
+        Write-Output -NoEnumerate $Object.$PropertyName
     }
-    return $Object.$PropertyName
 }
 
 function Test-IsWholeNumber {
@@ -250,6 +268,17 @@ function Parse-TelemetryRecords {
         return @($parsed)
     }
 
+    if ($trimmed.StartsWith('{')) {
+        try {
+            $single = $trimmed | ConvertFrom-Json
+            if ($null -ne $single) {
+                return @($single)
+            }
+        } catch {
+            # Fall through to NDJSON line-by-line parsing when multiple JSON objects are newline-delimited.
+        }
+    }
+
     $items = [System.Collections.Generic.List[object]]::new()
     $lines = @($trimmed -split "\r?\n" | Where-Object { $_.Trim().Length -gt 0 })
     if ($lines.Count -eq 1) {
@@ -263,6 +292,132 @@ function Parse-TelemetryRecords {
     return $items.ToArray()
 }
 
+function Get-RecordTimestampText {
+    param([object]$Object)
+    if ($null -eq $Object) { return $null }
+    foreach ($tsKey in @('collected_at', 'event_time', 'received_at', 'timestamp')) {
+        if (Test-HasProperty $Object $tsKey) {
+            $val = Get-PropertyValue $Object $tsKey
+            if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                return [string]$val
+            }
+        }
+    }
+    return $null
+}
+
+function Resolve-CollectorName {
+    param(
+        [object]$Item,
+        [switch]$IncludeEventType
+    )
+    if ($null -eq $Item) { return $null }
+    $keys = if ($IncludeEventType) {
+        @('collector', 'collector_name', 'name', 'event_type')
+    } else {
+        @('collector', 'collector_name', 'name')
+    }
+    foreach ($key in $keys) {
+        if (Test-HasProperty $Item $key) {
+            $val = [string](Get-PropertyValue $Item $key)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+                return $val
+            }
+        }
+    }
+    return $null
+}
+
+function Resolve-CollectorPayload {
+    param([object]$Item)
+    if ($null -eq $Item) { return $null }
+    $payloadObj = $Item
+    $matchedKey = $false
+    foreach ($pKey in @('payload', 'payload_json', 'metrics')) {
+        if (Test-HasProperty $Item $pKey) {
+            $candidate = Get-PropertyValue $Item $pKey
+            if ($null -ne $candidate -or -not $matchedKey) {
+                $payloadObj = $candidate
+                $matchedKey = $true
+            }
+            if ($null -ne $candidate) {
+                break
+            }
+        }
+    }
+    if ($payloadObj -is [string] -and -not [string]::IsNullOrWhiteSpace($payloadObj)) {
+        $payloadObj = $payloadObj | ConvertFrom-Json
+    }
+    return $payloadObj
+}
+
+function Add-CollectorCollectionEntries {
+    param(
+        [object]$Collection,
+        [System.Collections.Generic.List[pscustomobject]]$TargetList,
+        [string]$FallbackTimestamp
+    )
+    if ($null -eq $Collection) { return }
+
+    if (Test-IsEnumerableCollection $Collection) {
+        foreach ($item in @($Collection)) {
+            if ($null -eq $item) { continue }
+            if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
+                $item = $item | ConvertFrom-Json
+            }
+            $cName = Resolve-CollectorName -Item $item -IncludeEventType
+            if (-not $cName) { continue }
+            $payloadObj = Resolve-CollectorPayload -Item $item
+            $ts = Get-RecordTimestampText $item
+            if (-not $ts) { $ts = Get-RecordTimestampText $payloadObj }
+            if (-not $ts) { $ts = $FallbackTimestamp }
+            $TargetList.Add([pscustomobject]@{
+                Collector   = $cName
+                Payload     = $payloadObj
+                CollectedAt = $ts
+            })
+        }
+        return
+    }
+
+    if ($Collection -is [System.Collections.IDictionary]) {
+        foreach ($key in $Collection.Keys) {
+            $pVal = $Collection[$key]
+            if ($pVal -is [string] -and -not [string]::IsNullOrWhiteSpace($pVal)) {
+                $pVal = $pVal | ConvertFrom-Json
+            }
+            $payloadObj = Resolve-CollectorPayload -Item $pVal
+            $ts = Get-RecordTimestampText $pVal
+            if (-not $ts) { $ts = Get-RecordTimestampText $payloadObj }
+            if (-not $ts) { $ts = $FallbackTimestamp }
+            $TargetList.Add([pscustomobject]@{
+                Collector   = [string]$key
+                Payload     = $payloadObj
+                CollectedAt = $ts
+            })
+        }
+        return
+    }
+
+    if ($Collection -is [string] -or $Collection -is [ValueType]) { return }
+
+    foreach ($prop in $Collection.PSObject.Properties) {
+        $pVal = $prop.Value
+        if ($pVal -is [string] -and -not [string]::IsNullOrWhiteSpace($pVal)) {
+            $pVal = $pVal | ConvertFrom-Json
+        }
+        $payloadObj = Resolve-CollectorPayload -Item $pVal
+        $ts = Get-RecordTimestampText $pVal
+        if (-not $ts) { $ts = Get-RecordTimestampText $payloadObj }
+        if (-not $ts) { $ts = $FallbackTimestamp }
+        $TargetList.Add([pscustomobject]@{
+            Collector   = [string]$prop.Name
+            Payload     = $payloadObj
+            CollectedAt = $ts
+        })
+    }
+}
+
 function Extract-CollectorEntries {
     param([object[]]$Records)
 
@@ -270,62 +425,78 @@ function Extract-CollectorEntries {
 
     foreach ($rec in $Records) {
         if ($null -eq $rec) { continue }
+        $recTs = Get-RecordTimestampText $rec
 
-        # Case 1: /api/v1/export/logs.json -> { collector / collector_name, payload / payload_json }
-        $colName = $null
-        if (Test-HasProperty $rec 'collector') { $colName = [string](Get-PropertyValue $rec 'collector') }
-        elseif (Test-HasProperty $rec 'collector_name') { $colName = [string](Get-PropertyValue $rec 'collector_name') }
-
+        # Case 1: /api/v1/export/logs.json -> { collector / collector_name / event_type, payload / payload_json / metrics }
+        $colName = Resolve-CollectorName -Item $rec -IncludeEventType
         if ($colName -and ((Test-HasProperty $rec 'payload') -or (Test-HasProperty $rec 'payload_json') -or (Test-HasProperty $rec 'metrics'))) {
-            $payload = if (Test-HasProperty $rec 'payload') {
-                Get-PropertyValue $rec 'payload'
-            } elseif (Test-HasProperty $rec 'payload_json') {
-                Get-PropertyValue $rec 'payload_json'
-            } else {
-                Get-PropertyValue $rec 'metrics'
-            }
-            if ($payload -is [string]) { $payload = $payload | ConvertFrom-Json }
-            $entries.Add([pscustomobject]@{ Collector = $colName; Payload = $payload })
+            $payload = Resolve-CollectorPayload -Item $rec
+            $entryTs = if ($recTs) { $recTs } else { Get-RecordTimestampText $payload }
+            $entries.Add([pscustomobject]@{
+                Collector   = $colName
+                Payload     = $payload
+                CollectedAt = $entryTs
+            })
             continue
         }
 
-        # Case 2: /api/v1/export/training-dataset.json -> { raw_logs: { collectors: { ... } } } or raw_logs as collector payload
+        # Case 2: /api/v1/export/training-dataset.json -> { raw_logs: { collectors: [...] / {...}, events: [...] } } or single collector
         if (Test-HasProperty $rec 'raw_logs') {
             $rawLogs = Get-PropertyValue $rec 'raw_logs'
-            if ($rawLogs -is [string]) { $rawLogs = $rawLogs | ConvertFrom-Json }
-            if ($rawLogs) {
+            if ($rawLogs -is [string] -and -not [string]::IsNullOrWhiteSpace($rawLogs)) {
+                $rawLogs = $rawLogs | ConvertFrom-Json
+            }
+            if ($null -ne $rawLogs) {
+                $rawTs = Get-RecordTimestampText $rawLogs
+                if (-not $rawTs) { $rawTs = $recTs }
+                $handledRaw = $false
+
                 if (Test-HasProperty $rawLogs 'collectors') {
                     $cols = Get-PropertyValue $rawLogs 'collectors'
-                    foreach ($prop in $cols.PSObject.Properties) {
-                        $pVal = $prop.Value
-                        $payloadObj = if (Test-HasProperty $pVal 'metrics') { Get-PropertyValue $pVal 'metrics' } else { $pVal }
-                        $entries.Add([pscustomobject]@{ Collector = $prop.Name; Payload = $payloadObj })
-                    }
-                    continue
+                    Add-CollectorCollectionEntries -Collection $cols -TargetList $entries -FallbackTimestamp $rawTs
+                    $handledRaw = $true
                 }
-                if (Test-HasProperty $rawLogs 'collector') {
-                    $cName = [string](Get-PropertyValue $rawLogs 'collector')
-                    $pObj = if (Test-HasProperty $rawLogs 'metrics') { Get-PropertyValue $rawLogs 'metrics' } else { $rawLogs }
-                    $entries.Add([pscustomobject]@{ Collector = $cName; Payload = $pObj })
+                if (Test-HasProperty $rawLogs 'events') {
+                    $evs = Get-PropertyValue $rawLogs 'events'
+                    Add-CollectorCollectionEntries -Collection $evs -TargetList $entries -FallbackTimestamp $rawTs
+                    $handledRaw = $true
+                }
+                if ($handledRaw) { continue }
+
+                $rawColName = Resolve-CollectorName -Item $rawLogs -IncludeEventType
+                if ($rawColName) {
+                    $pObj = Resolve-CollectorPayload -Item $rawLogs
+                    $entries.Add([pscustomobject]@{
+                        Collector   = $rawColName
+                        Payload     = $pObj
+                        CollectedAt = $rawTs
+                    })
                     continue
                 }
             }
         }
 
-        # Case 3: Direct TelemetryBatch -> { collectors: { <name>: { metrics: {...} } } }
+        # Case 3: Direct TelemetryPayload ({ collectors: [...] / {...} }) or TelemetryBatch ({ events: [...] })
+        $handledDirect = $false
         if (Test-HasProperty $rec 'collectors') {
             $cols = Get-PropertyValue $rec 'collectors'
-            foreach ($prop in $cols.PSObject.Properties) {
-                $pVal = $prop.Value
-                $payloadObj = if (Test-HasProperty $pVal 'metrics') { Get-PropertyValue $pVal 'metrics' } else { $pVal }
-                $entries.Add([pscustomobject]@{ Collector = $prop.Name; Payload = $payloadObj })
-            }
-            continue
+            Add-CollectorCollectionEntries -Collection $cols -TargetList $entries -FallbackTimestamp $recTs
+            $handledDirect = $true
         }
+        if (Test-HasProperty $rec 'events') {
+            $evs = Get-PropertyValue $rec 'events'
+            Add-CollectorCollectionEntries -Collection $evs -TargetList $entries -FallbackTimestamp $recTs
+            $handledDirect = $true
+        }
+        if ($handledDirect) { continue }
 
         # Case 4: Flat collector record directly containing schema v2 fields
         if ($colName) {
-            $entries.Add([pscustomobject]@{ Collector = $colName; Payload = $rec })
+            $entries.Add([pscustomobject]@{
+                Collector   = $colName
+                Payload     = $rec
+                CollectedAt = $recTs
+            })
         }
     }
 
@@ -393,6 +564,51 @@ function Assert-SchemaV2Envelope {
     return $true
 }
 
+function Get-ChronologicalCollectorSamples {
+    param([System.Collections.Generic.List[object]]$Samples)
+
+    $sortable = [System.Collections.Generic.List[pscustomobject]]::new()
+    foreach ($s in $Samples) {
+        $dto = [System.DateTimeOffset]::MinValue
+        $hasTs = $false
+        if (-not [string]::IsNullOrWhiteSpace([string]$s.CollectedAt)) {
+            $hasTs = [System.DateTimeOffset]::TryParse(
+                [string]$s.CollectedAt,
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::AssumeUniversal,
+                [ref]$dto
+            )
+        }
+
+        $seqVal = [long]0
+        $hasSeq = $false
+        if (Test-HasProperty $s.Payload 'record_seq') {
+            $rawSeq = Get-PropertyValue $s.Payload 'record_seq'
+            if (Test-IsWholeNumber $rawSeq) {
+                $hasSeq = $true
+                $seqVal = [long]$rawSeq
+            }
+        }
+
+        $sortable.Add([pscustomobject]@{
+            Entry      = $s
+            HasTs      = $hasTs
+            TsUtcTicks = if ($hasTs) { $dto.UtcTicks } else { [long]0 }
+            HasSeq     = $hasSeq
+            SeqVal     = $seqVal
+            OrderIndex = [int]$s.OrderIndex
+        })
+    }
+
+    $sortable | Sort-Object -Property @(
+        @{ Expression = 'HasTs'; Descending = $false },
+        @{ Expression = 'TsUtcTicks'; Descending = $false },
+        @{ Expression = 'HasSeq'; Descending = $false },
+        @{ Expression = 'SeqVal'; Descending = $false },
+        @{ Expression = 'OrderIndex'; Descending = $false }
+    ) | ForEach-Object { $_.Entry }
+}
+
 function Test-SchemaV2Telemetry {
     param(
         [string]$RawText,
@@ -417,11 +633,18 @@ function Test-SchemaV2Telemetry {
     $byCollector = @{}
     $envelopePass = 0
     $envelopeFail = 0
+    $entryIdx = 0
     foreach ($entry in $entries) {
         if (-not $byCollector.ContainsKey($entry.Collector)) {
             $byCollector[$entry.Collector] = [System.Collections.Generic.List[object]]::new()
         }
-        $byCollector[$entry.Collector].Add($entry.Payload)
+        $byCollector[$entry.Collector].Add([pscustomobject]@{
+            Collector   = $entry.Collector
+            Payload     = $entry.Payload
+            CollectedAt = $entry.CollectedAt
+            OrderIndex  = $entryIdx
+        })
+        $entryIdx++
 
         if (Assert-SchemaV2Envelope -CollectorName $entry.Collector -Payload $entry.Payload -ExpectedVersion $ExpectedVersion) {
             $envelopePass++
@@ -450,8 +673,9 @@ function Test-SchemaV2Telemetry {
             continue
         }
 
-        $samples = $byCollector[$target]
-        $latest = $samples[-1]
+        $orderedSamples = @(Get-ChronologicalCollectorSamples -Samples $byCollector[$target])
+        $payloadSamples = @($orderedSamples | ForEach-Object { $_.Payload })
+        $latest = $orderedSamples[-1].Payload
 
         switch ($target) {
             'usn-monitor' {
@@ -470,13 +694,20 @@ function Test-SchemaV2Telemetry {
                 $etwActive = (Test-HasProperty $latest 'etw_realtime_active') -and ([bool](Get-PropertyValue $latest 'etw_realtime_active') -eq $true)
                 $hasCore = (Test-HasProperty $latest 'total_queries_captured') -and (Test-HasProperty $latest 'channel') -and $etwActive
                 $hasWindowKeys = (Test-HasProperty $latest 'etw_dns_events_seen_window') -and (Test-HasProperty $latest 'etw_dns_events_unparsed_window')
-                $numericWindowSamples = @($samples | Where-Object {
-                    (Test-HasProperty $_ 'etw_dns_events_seen_window') -and (Test-IsNumeric (Get-PropertyValue $_ 'etw_dns_events_seen_window'))
+                $latestSeen = if (Test-HasProperty $latest 'etw_dns_events_seen_window') { Get-PropertyValue $latest 'etw_dns_events_seen_window' } else { $null }
+                $latestWindowValid = ($null -eq $latestSeen) -or ((Test-IsNumeric $latestSeen) -and ([double]$latestSeen -ge 0))
+                $numericWindowSamples = @($payloadSamples | Where-Object {
+                    if (Test-HasProperty $_ 'etw_dns_events_seen_window') {
+                        $v = Get-PropertyValue $_ 'etw_dns_events_seen_window'
+                        (Test-IsNumeric $v) -and ([double]$v -ge 0)
+                    } else {
+                        $false
+                    }
                 })
-                $nullWindowSamples = @($samples | Where-Object {
+                $nullWindowSamples = @($payloadSamples | Where-Object {
                     (Test-HasProperty $_ 'etw_dns_events_seen_window') -and ($null -eq (Get-PropertyValue $_ 'etw_dns_events_seen_window'))
                 })
-                if ($hasCore -and $hasWindowKeys) {
+                if ($hasCore -and $hasWindowKeys -and $latestWindowValid) {
                     $detail = if ($numericWindowSamples.Count -gt 0) {
                         "steady-state numeric etw_dns_events_seen_window observed ($($numericWindowSamples.Count) sample(s); first-sample null=$($nullWindowSamples.Count))"
                     } else {
@@ -544,7 +775,8 @@ function Test-SchemaV2Telemetry {
     }
 
     if ($byCollector.ContainsKey('print-monitor')) {
-        $pm = $byCollector['print-monitor'][-1]
+        $orderedPm = @(Get-ChronologicalCollectorSamples -Samples $byCollector['print-monitor'])
+        $pm = $orderedPm[-1].Payload
         if ((Test-HasProperty $pm 'printers_installed') -and (Test-HasProperty $pm 'print_jobs_status')) {
             Add-CheckResult -Status 'PASS' -Category 'Collector:print-monitor' -Message "Verified optional print-monitor fields (print_jobs_status=$(Get-PropertyValue $pm 'print_jobs_status'))."
         } else {
