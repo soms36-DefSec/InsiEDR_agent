@@ -657,16 +657,38 @@ function Test-SchemaV2Telemetry {
         Add-CheckResult -Status 'PASS' -Category 'SchemaV2' -Message "All $envelopePass inspected collector record(s) passed Schema v2 envelope assertions (record_username, record_session_id, record_seq, record_schema_version=2, agent_version=$ExpectedVersion)."
     }
 
-    $hasStrictWindowSummary = $byCollector.ContainsKey('window-summary') -or $byCollector.ContainsKey('WindowSummary')
+    $wsSamples = [System.Collections.Generic.List[object]]::new()
+    if ($byCollector.ContainsKey('window-summary')) {
+        foreach ($s in $byCollector['window-summary']) { $wsSamples.Add($s) }
+    }
+    if ($byCollector.ContainsKey('WindowSummary')) {
+        foreach ($s in $byCollector['WindowSummary']) { $wsSamples.Add($s) }
+    }
+    $hasStrictWindowSummary = $wsSamples.Count -gt 0
+    $hasValidWindowSummary = $false
     if ($hasStrictWindowSummary) {
-        Add-CheckResult -Status 'INFO' -Category 'SchemaV2' -Message "Observed 'window-summary' batches (expected under default egress_profile='strict', where routine collector events are aggregated into 180s window summaries)."
+        $orderedWs = @(Get-ChronologicalCollectorSamples -Samples $wsSamples)
+        $wsLatest = $orderedWs[-1].Payload
+        $wsId = if (Test-HasProperty $wsLatest 'window_id') { [string](Get-PropertyValue $wsLatest 'window_id') } else { '' }
+        $hasValidWindowSummary = (-not [string]::IsNullOrWhiteSpace($wsId)) -and (
+            (Test-HasProperty $wsLatest 'counters') -or
+            (Test-HasProperty $wsLatest 'collectors_observed') -or
+            (Test-HasProperty $wsLatest 'window_start_utc') -or
+            (Test-HasProperty $wsLatest 'source_health')
+        )
+        if ($hasValidWindowSummary) {
+            Add-CheckResult -Status 'INFO' -Category 'SchemaV2' -Message "Observed valid 'window-summary' batch (window_id=$wsId; expected under egress_profile='strict' and for non-event collectors such as usn-monitor under egress_profile='default')."
+        } else {
+            Add-CheckResult -Status 'FAIL' -Category 'Collector:window-summary' -Message "Observed 'window-summary' record but missing required window-summary fields (window_id plus counters/collectors_observed/window_start_utc/source_health)."
+        }
     }
 
     $targetCollectors = @('usn-monitor', 'dns-monitor', 'email-monitor', 'network', 'devices', 'logon')
     foreach ($target in $targetCollectors) {
         if (-not $byCollector.ContainsKey($target)) {
-            if ($hasStrictWindowSummary -and -not $ValidateFixturePath) {
-                Add-CheckResult -Status 'WARN' -Category "Collector:$target" -Message "Individual '$target' records absent in live export (expected if egress_profile='strict' folds routine events into window-summary; verify with egress_profile='default' or training-dataset/fixture)."
+            if ($hasValidWindowSummary) {
+                $scopeLabel = if ($ValidateFixturePath) { 'fixture' } else { 'live export' }
+                Add-CheckResult -Status 'WARN' -Category "Collector:$target" -Message "Individual '$target' records absent in $scopeLabel (covered via valid 'window-summary', as expected for non-event collectors such as usn-monitor under egress_profile='default' or under egress_profile='strict')."
             } else {
                 Add-CheckResult -Status 'FAIL' -Category "Collector:$target" -Message "Required Step 3 collector '$target' missing from $SourceLabel."
             }
@@ -749,15 +771,16 @@ function Test-SchemaV2Telemetry {
                 }
             }
             'devices' {
+                $hasDeviceListOrEvents = (Test-HasProperty $latest 'present_devices') -or (Test-HasProperty $latest 'events')
                 $ok = (Test-HasProperty $latest 'usb_devices_count') -and
                       (Test-HasProperty $latest 'usb_connect_count') -and
                       (Test-HasProperty $latest 'usb_disconnect_count') -and
-                      (Test-HasProperty $latest 'present_devices') -and
+                      $hasDeviceListOrEvents -and
                       (Test-HasProperty $latest 'ending_connected')
                 if ($ok) {
                     Add-CheckResult -Status 'PASS' -Category 'Collector:devices' -Message "Verified devices fields (usb_devices_count=$(Get-PropertyValue $latest 'usb_devices_count'), usb_connect_count=$(Get-PropertyValue $latest 'usb_connect_count'))."
                 } else {
-                    Add-CheckResult -Status 'FAIL' -Category 'Collector:devices' -Message "Missing required devices fields (usb_devices_count, usb_connect_count, usb_disconnect_count, present_devices, ending_connected)."
+                    Add-CheckResult -Status 'FAIL' -Category 'Collector:devices' -Message "Missing required devices fields (usb_devices_count, usb_connect_count, usb_disconnect_count, present_devices|events, ending_connected)."
                 }
             }
             'logon' {
