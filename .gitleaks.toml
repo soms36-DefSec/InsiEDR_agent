@@ -1,0 +1,64 @@
+title = "InsiEDR-agent Gitleaks configuration"
+
+[extend]
+# Inherit all default Gitleaks v8 rules and stopwords.
+useDefault = true
+
+# Historical rotated AES key (SHA-256 prefix bb980082) introduced in eff085c and cleared in d1a90de.
+# Key has been rotated across InsiEDR_Server and InsiEDR-agent deployment procedures; Git history is preserved.
+[[allowlists]]
+description = "Rotated historical AES key (bb980082) in eff085c deploy/InsiEDR-Package/agent_config.json"
+condition = "AND"
+commits = [
+    "eff085cfc6a1a8879b3e1057005669289cedcd72",
+]
+paths = [
+    '''^deploy/InsiEDR-Package/agent_config\.json$''',
+]
+regexTarget = "line"
+regexes = [
+    '''"aes_key_base64"\s*:\s*"[A-Za-z0-9+/]{43}="''',
+]
+
+# Historical rotated AES key (SHA-256 prefix b9508ab3) present in pre-Batch-0.5 config/guide commits
+# and eff085c agent_config.json.example before placeholder replacement in 45f1fd0 / d1a90de.
+# Key has been rotated across InsiEDR_Server and InsiEDR-agent deployment procedures; Git history is preserved.
+[[allowlists]]
+description = "Rotated historical AES key (b9508ab3) in pre-rotation commits and eff085c"
+condition = "AND"
+commits = [
+    "517cb009ddb887bc279c4e39140f7bce5cd134fc",
+    "8c4916208e3dd76d91156ef8ee1a6c62501a342e",
+    "dca154bce658200b1b70067c956660ee96bab9da",
+    "d82ce9eb8e5e52be30ad3816420ae64baf98b731",
+    "eff085cfc6a1a8879b3e1057005669289cedcd72",
+]
+paths = [
+    '''^deploy/InsiEDR-Package/agent_config\.json$''',
+    '''^deploy/SASTRA_Lab_Deployment_Guide\.md$''',
+    '''^agent_config\.json\.example$''',
+]
+regexTarget = "line"
+regexes = [
+    '''"aes_key_base64"\s*:\s*"[A-Za-z0-9+/]{43}="''',
+]
+
+# Historical rotated/retired legacy-Python 64-hex AES key (SHA-256 prefix 7cca81d8) from initial prototype
+# commits before the Rust rewrite and key rotation (legacy Python files retired in e472373).
+[[allowlists]]
+description = "Rotated historical legacy-Python AES key (7cca81d8) in 07c71a2 and 517cb00"
+condition = "AND"
+commits = [
+    "07c71a2d21fc6106912d1c7ee7e5fa0d9e97cefe",
+    "517cb009ddb887bc279c4e39140f7bce5cd134fc",
+]
+paths = [
+    '''^\.env\.example$''',
+    '''^agent/agent\.py$''',
+    '''^tests/test_agent_crypto\.py$''',
+    '''^legacy_python/agent/agent\.py$''',
+]
+regexTarget = "line"
+regexes = [
+    '''(?:INSIEDR_AES_KEY=|aes_key(?:_hex)?\s*=\s*")[0-9a-fA-F]{64}''',
+]

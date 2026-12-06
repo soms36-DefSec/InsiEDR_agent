@@ -19,7 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      GITLEAKS_IMAGE: ${{ vars.GITLEAKS_IMAGE }}
+      # Repository variable when set, else this pinned digest (gitleaks v8.30.1).
+      GITLEAKS_IMAGE: ${{ vars.GITLEAKS_IMAGE || 'ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -29,8 +30,24 @@ jobs:
         run: |
           [[ "$GITLEAKS_IMAGE" =~ ^ghcr\.io/gitleaks/gitleaks@sha256:[0-9a-f]{64}$ ]]
           docker pull "$GITLEAKS_IMAGE"
-          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$GITLEAKS_IMAGE" git --redact=100 --log-opts=--all /repo
-          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$GITLEAKS_IMAGE" dir --redact=100 /repo
+          out="$RUNNER_TEMP/gitleaks"; mkdir -p "$out"; chmod 777 "$out"
+          status=0
+          for mode in git dir; do
+            extra=(); [[ "$mode" == git ]] && extra=(--log-opts=--all)
+            # The checkout belongs to the runner user, not the container's: let git read it (safe.directory).
+            docker run --rm --network none -v "$PWD:/repo:ro" -v "$out:/out" -w /repo \
+              -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' "$GITLEAKS_IMAGE" "$mode" \
+              --redact=100 --no-banner --config /repo/.gitleaks.toml "${extra[@]}" \
+              --report-format json --report-path "/out/$mode.json" /repo || status=1
+          done
+          # Findings as annotations (public): rule, file, line, commit. Secret values are redacted.
+          for mode in git dir; do
+            [[ -s "$out/$mode.json" ]] || continue
+            jq -r --arg m "$mode" 'length as $n | "::warning::gitleaks \($m): \($n) finding(s)",
+              (.[:25][] | "::error file=\(.File),line=\(.StartLine)::\($m) \(.RuleID) commit \((.Commit // "-")[:8]) \((.Date // "")[:10]) fingerprint \(.Fingerprint)")' \
+              "$out/$mode.json"
+          done
+          exit "$status"
 
   windows:
     runs-on: windows-2022
