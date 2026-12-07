@@ -53,5 +53,7 @@ spool.db-wal
 *.db-shm
 *.db-wal
 
-# Site AES key shipped beside install.bat, never committed
+# Site AES key and tokens shipped beside install.bat, never committed
 site.key
+agent.token
+enrollment.token

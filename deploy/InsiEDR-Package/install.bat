@@ -26,6 +26,7 @@ set "SERVICE_ACCOUNT=LocalSystem"
 set "ARG_SERVER_URL="
 set "ARG_AES_KEY="
 set "ARG_ENROLL_TOKEN="
+set "ARG_AGENT_TOKEN="
 set "ARG_ED25519_PUBKEY="
 set "ARG_TLS_CA="
 
@@ -54,6 +55,12 @@ if /I "%~1"=="--enrollment-token" (
     shift
     goto parse_args
 )
+if /I "%~1"=="--agent-token" (
+    set "ARG_AGENT_TOKEN=%~2"
+    shift
+    shift
+    goto parse_args
+)
 if /I "%~1"=="--tls-ca" (
     set "ARG_TLS_CA=%~2"
     shift
@@ -74,6 +81,12 @@ goto parse_args
 :: and the server URL defaults to the value in the packaged agent_config.json.
 if not defined ARG_AES_KEY if exist "%PKG_DIR%site.key" (
     for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'site.key') -Raw).Trim()"`) do set "ARG_AES_KEY=%%K"
+)
+if not defined ARG_AGENT_TOKEN if exist "%PKG_DIR%agent.token" (
+    for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'agent.token') -Raw).Trim()"`) do set "ARG_AGENT_TOKEN=%%T"
+)
+if not defined ARG_ENROLL_TOKEN if exist "%PKG_DIR%enrollment.token" (
+    for /f "usebackq delims=" %%E in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'enrollment.token') -Raw).Trim()"`) do set "ARG_ENROLL_TOKEN=%%E"
 )
 if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
     echo [!] WARNING: --local-service mode restricts Security EventLog, ETW Kernel Sessions, and NTFS USN Journal access
@@ -97,6 +110,8 @@ if %errorlevel% neq 0 (
 )
 ping -n 3 127.0.0.1 >nul
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR Agent" /f >nul 2>&1
+schtasks /delete /tn "InsiEDR_Agent" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Watchdog" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR-Broker" /f >nul 2>&1
 reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /f >nul 2>&1
@@ -128,7 +143,7 @@ if %errorlevel% neq 0 (
 if not exist "%DATA_DIR%\agent_config.json" (
     copy /Y "%PKG_DIR%agent_config.json" "%DATA_DIR%\agent_config.json" >nul
 )
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $j=Get-Content $p -Raw | ConvertFrom-Json; $set={ param($n,$v) if ($v) { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $pkgCfg=(Get-Content (Join-Path $env:PKG_DIR 'agent_config.json') -Raw | ConvertFrom-Json); $j=$null; try { $raw=Get-Content $p -Raw; if ($raw) { $j=$raw | ConvertFrom-Json } } catch {}; if (-not $j) { $j=$pkgCfg }; $set={ param($n,$v) if ($v) { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; if (-not $j.server_url -and $pkgCfg.server_url) { & $set 'server_url' $pkgCfg.server_url }; if (-not $j.crypto_scheme -and $pkgCfg.crypto_scheme) { & $set 'crypto_scheme' $pkgCfg.crypto_scheme }; if ($pkgCfg.egress_profile) { & $set 'egress_profile' $pkgCfg.egress_profile }; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'agent_token' $env:ARG_AGENT_TOKEN; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
 set "CFG_RESULT=%errorlevel%"
 if "%CFG_RESULT%"=="2" (
     echo [-] ERROR: server_url and aes_key_base64 are required. Put site.key next to install.bat or pass --aes-key; set server_url with --server-url if needed.
@@ -172,6 +187,16 @@ sc failure InsiEDR reset= 86400 actions= restart/5000/restart/10000/restart/3000
 :: Also apply recovery actions when the service stops itself with an error, not only on a crash.
 sc failureflag InsiEDR 1 >nul 2>&1
 if %errorlevel% neq 0 echo [!] WARNING: Could not enable recovery for non-crash failures.
+
+echo [*] Running fast configuration self-check from System32 context...
+pushd "%SystemRoot%\System32"
+"%INSTALL_DIR%\insiedr-service.exe" --self-check
+set "SC_SELFCHECK=%errorlevel%"
+popd
+if not "%SC_SELFCHECK%"=="0" (
+    echo [-] ERROR: insiedr-service.exe --self-check failed. Fix configuration before starting service.
+    exit /b 1
+)
 
 sc start InsiEDR
 if %errorlevel% neq 0 (

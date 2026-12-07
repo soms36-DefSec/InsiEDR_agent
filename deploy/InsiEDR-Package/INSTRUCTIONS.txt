@@ -11,7 +11,8 @@ server's 64-hex INSIEDR_AES_KEY) in a file named site.key next to install.bat, o
 in the copy given to the site. It is never in Git, CI, or SHA256SUMS.txt.
 
 Install or upgrade (the server URL defaults to the one in agent_config.json):
-  install.bat --enrollment-token "<TOKEN>"
+  install.bat                               (when site.key and agent.token are next to install.bat)
+  install.bat --agent-token "<TOKEN>"       (or --enrollment-token "<TOKEN>" when enrollment is enabled)
   Optional: --server-url http://other-server   --aes-key "<BASE64_KEY>" (instead of site.key)
             --tls-ca <path to the CA certificate of a private server>
             --ed25519-pubkey <publisher key for signed updates>
@@ -19,7 +20,7 @@ Install or upgrade (the server URL defaults to the one in agent_config.json):
 
 The service starts automatically and restarts at boot and after a crash.
 Check:      status.bat  (or detect.ps1 for Intune / GPO detection)
-Stop/start: sc stop InsiEDR  /  sc start InsiEDR   (elevated)
+Stop/start: stop.bat  /  start.bat   (elevated)
 Uninstall:  uninstall.bat [--silent] [--keep-data]
 
 Configuration: C:\ProgramData\InsiEDR\agent_config.json (administrators only)

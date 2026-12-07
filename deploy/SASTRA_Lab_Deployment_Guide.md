@@ -84,11 +84,11 @@ try {
 
 1. If the lab PC uses **Deep Freeze** or disk-restore protection, **thaw** the PC before installation.
 2. Open an **elevated Command Prompt** (`Run as administrator`) in `C:\InsiEDR-Package`.
-3. Run the installer (reads `site.key` automatically and uses default `server_url` from `agent_config.json`):
+3. Run the installer (reads `site.key` and `agent.token` automatically, and uses default `server_url` from `agent_config.json`):
    ```cmd
-   install.bat --enrollment-token "<ENROLLMENT_TOKEN>"
+   install.bat
    ```
-   *(If overriding the server URL or using HTTPS with an internal CA, pass `--server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem`.)*
+   *(Or pass `--agent-token "<AGENT_BEARER_TOKEN>"` explicitly, or `--enrollment-token "<ENROLLMENT_TOKEN>"` if server-side enrollment is enabled. If overriding the server URL or using HTTPS with an internal CA, pass `--server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem`.)*
 4. `install.bat` automatically:
    - Stops any previous instance, cleans up legacy watchdog artifacts, and copies binaries to `C:\Program Files\InsiEDR`.
    - Applies least-privilege NTFS ACLs to `C:\Program Files\InsiEDR` and `C:\ProgramData\InsiEDR`.
