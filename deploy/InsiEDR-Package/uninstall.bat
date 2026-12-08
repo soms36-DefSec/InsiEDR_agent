@@ -9,6 +9,8 @@ echo.
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [-] ERROR: Administrator privileges required!
+    echo     Right-click uninstall.bat and select "Run as administrator",
+    echo     or run it from an Administrator Command Prompt.
     exit /b 1
 )
 
@@ -22,9 +24,19 @@ shift
 goto parse_args
 :args_done
 
-echo [*] Stopping running sensor processes and service...
-powershell -NoProfile -Command "$s=Get-Service InsiEDR -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq 'Stopped') { exit 0 }; try { if ($s.Status -ne 'StopPending') { $s.Stop() }; $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(45)); exit 0 } catch { Write-Host $_; exit 1 }"
-if %errorlevel% neq 0 echo [!] WARNING: The service did not stop in time. Its process is ended after the service is removed.
+echo [*] Disabling SCM recovery and stopping sensor service...
+sc query InsiEDR >nul 2>&1
+if %errorlevel% equ 0 (
+    sc failure InsiEDR reset= 0 actions= "" >nul 2>&1
+    sc failureflag InsiEDR 0 >nul 2>&1
+)
+powershell -NoProfile -Command "$s=Get-Service InsiEDR -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq 'Stopped') { exit 0 }; try { if ($s.Status -ne 'StopPending') { $s.Stop() }; $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(25)); exit 0 } catch { Write-Host $_; exit 1 }"
+if %errorlevel% neq 0 echo [!] WARNING: The service did not stop within 25s; forcing process termination.
+
+taskkill /F /IM insiedr-service.exe >nul 2>&1
+taskkill /F /IM insiedr-broker.exe >nul 2>&1
+taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
+taskkill /F /IM insiedr-updater.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 
 if exist "C:\Program Files\InsiEDR\insiedr_amsi.dll" (
@@ -34,18 +46,12 @@ if exist "C:\Program Files\InsiEDR\insiedr_amsi.dll" (
 echo [*] Removing service and auto-start tasks...
 sc query InsiEDR >nul 2>&1
 if %errorlevel% equ 0 (
-    sc delete InsiEDR
-    if !errorlevel! neq 0 (
-        echo [-] ERROR: Windows refused to delete the InsiEDR service. Files were kept.
-        exit /b 1
+    sc delete InsiEDR >nul 2>&1
+    set "SC_DEL_ERR=!errorlevel!"
+    if !SC_DEL_ERR! neq 0 if !SC_DEL_ERR! neq 1072 if !SC_DEL_ERR! neq 1060 (
+        echo [!] WARNING: sc delete InsiEDR returned code !SC_DEL_ERR! ^(service may be marked for deletion on reboot^).
     )
 )
-:: Processes end only after the service is deleted, so SCM recovery cannot restart it.
-taskkill /F /IM insiedr-service.exe >nul 2>&1
-taskkill /F /IM insiedr-broker.exe >nul 2>&1
-taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
-taskkill /F /IM insiedr-updater.exe >nul 2>&1
-ping -n 3 127.0.0.1 >nul
 schtasks /delete /tn "InsiEDR" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR Agent" /f >nul 2>&1
 schtasks /delete /tn "InsiEDR_Agent" /f >nul 2>&1
@@ -65,12 +71,12 @@ if %errorlevel% equ 0 (
 
 echo [*] Cleaning installation binaries...
 if exist "C:\Program Files\InsiEDR" (
-    rmdir /S /Q "C:\Program Files\InsiEDR"
+    rmdir /S /Q "C:\Program Files\InsiEDR" >nul 2>&1
 )
 if exist "C:\Program Files\InsiEDR" (
     rem Files still loaded, such as insiedr_amsi.dll held by running PowerShell processes, are deleted at the next restart.
     powershell -NoProfile -Command "$sig='[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool MoveFileEx(string a,string b,int f);'; $k=Add-Type -MemberDefinition $sig -Name Mfx -Namespace InsiEDR -PassThru; $d='C:\Program Files\InsiEDR'; Get-ChildItem -LiteralPath $d -Recurse -Force -File | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; Get-ChildItem -LiteralPath $d -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; [void]$k::MoveFileEx($d,[NullString]::Value,4)" >nul 2>&1
-    echo [!] Some files are in use. They are removed automatically at the next restart.
+    echo [!] Some files in C:\Program Files\InsiEDR are in use. They will be removed at the next restart.
 )
 
 if "%KEEP_DATA%"=="1" (
@@ -78,14 +84,20 @@ if "%KEEP_DATA%"=="1" (
     exit /b 0
 )
 if "%SILENT_MODE%"=="1" (
-    if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR"
+    if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR" >nul 2>&1
+    if exist "C:\ProgramData\InsiEDR" (
+        powershell -NoProfile -Command "$sig='[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool MoveFileEx(string a,string b,int f);'; $k=Add-Type -MemberDefinition $sig -Name Mfx -Namespace InsiEDR -PassThru; $d='C:\ProgramData\InsiEDR'; Get-ChildItem -LiteralPath $d -Recurse -Force -File | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; Get-ChildItem -LiteralPath $d -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; [void]$k::MoveFileEx($d,[NullString]::Value,4)" >nul 2>&1
+    )
     echo [+] Silent uninstall completed cleanly.
     exit /b 0
 )
 
 set /p REMOVE_DATA="Remove local offline spooled data (C:\ProgramData\InsiEDR)? (Y/N, default Y): "
 if /i "%REMOVE_DATA%" neq "N" (
-    if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR"
+    if exist "C:\ProgramData\InsiEDR" rmdir /S /Q "C:\ProgramData\InsiEDR" >nul 2>&1
+    if exist "C:\ProgramData\InsiEDR" (
+        powershell -NoProfile -Command "$sig='[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool MoveFileEx(string a,string b,int f);'; $k=Add-Type -MemberDefinition $sig -Name Mfx -Namespace InsiEDR -PassThru; $d='C:\ProgramData\InsiEDR'; Get-ChildItem -LiteralPath $d -Recurse -Force -File | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; Get-ChildItem -LiteralPath $d -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { [void]$k::MoveFileEx($_.FullName,[NullString]::Value,4) }; [void]$k::MoveFileEx($d,[NullString]::Value,4)" >nul 2>&1
+    )
     echo [*] Removed local spool data directory.
 )
 
