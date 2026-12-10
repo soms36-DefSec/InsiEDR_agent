@@ -1,15 +1,99 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use chrono::Utc;
-use windows::core::GUID;
+use windows::core::{GUID, PWSTR};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::Etw::{
     EVENT_RECORD, TRACE_EVENT_INFO, PROPERTY_DATA_DESCRIPTOR,
     TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize,
 };
-use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwProcessStart, EtwProcessStop};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use crate::etw::types::{
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
+    EtwProcessStart, EtwProcessStop,
+};
 
 pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+pub const KERNEL_AUDIT_API_CALLS_GUID: GUID = GUID::from_u128(0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
+pub const KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID: u16 = 5;
+
+static LSASS_PID_CACHE: OnceLock<Mutex<(u32, Instant)>> = OnceLock::new();
+
+fn find_lsass_pid() -> u32 {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return 0;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut pid = 0u32;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("lsass.exe") {
+                    pid = entry.th32ProcessID;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        pid
+    }
+}
+
+pub fn get_lsass_pid_cached() -> u32 {
+    let cache = LSASS_PID_CACHE.get_or_init(|| Mutex::new((0, Instant::now() - Duration::from_secs(60))));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.0 != 0 && guard.1.elapsed() < Duration::from_secs(30) {
+            return guard.0;
+        }
+        let pid = find_lsass_pid();
+        *guard = (pid, Instant::now());
+        pid
+    } else {
+        find_lsass_pid()
+    }
+}
+
+fn query_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    if pid == 4 {
+        return Some("system".to_string());
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_ok() && size > 0 {
+            Some(String::from_utf16_lossy(&buf[..size as usize]).to_lowercase())
+        } else {
+            None
+        }
+    }
+}
 
 /// Microsoft-Windows-DNS-Client event 3008, "DNS query is completed": one per lookup, carrying the final
 /// status and answers. The provider also writes 3006/3009/3010/3011/3020 for the same lookup, so taking
@@ -112,8 +196,24 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
     if provider_id != KERNEL_PROCESS_GUID
         && provider_id != DNS_CLIENT_GUID
         && provider_id != KERNEL_FILE_GUID
+        && provider_id != KERNEL_AUDIT_API_CALLS_GUID
     {
         return None;
+    }
+    if provider_id == KERNEL_AUDIT_API_CALLS_GUID {
+        if event_id != KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID {
+            return None;
+        }
+        // Fast-path filter before TDH decode: Event 5 starts with TargetProcessId (u32).
+        if rec.UserDataLength < 4 || rec.UserData.is_null() {
+            return None;
+        }
+        let raw_target = std::slice::from_raw_parts(rec.UserData as *const u8, 4);
+        let target_pid_hint = u32::from_ne_bytes([raw_target[0], raw_target[1], raw_target[2], raw_target[3]]);
+        let lsass_pid = get_lsass_pid_cached();
+        if lsass_pid == 0 || target_pid_hint != lsass_pid {
+            return None;
+        }
     }
     if provider_id == DNS_CLIENT_GUID {
         if event_id != DNS_QUERY_COMPLETED_EVENT_ID {
@@ -399,6 +499,50 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             io_size,
             timestamp,
         }))
+    } else if provider_id == KERNEL_AUDIT_API_CALLS_GUID && event_id == KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID {
+        let target_pid = map
+            .get("TargetProcessId")
+            .map(|v| v.as_u32())
+            .unwrap_or(0);
+        let lsass_pid = get_lsass_pid_cached();
+        if lsass_pid == 0 || target_pid != lsass_pid {
+            return None;
+        }
+        let source_pid = rec.EventHeader.ProcessId;
+        if source_pid == target_pid {
+            return None;
+        }
+        let desired_access = map
+            .get("DesiredAccess")
+            .map(|v| v.as_u32())
+            .unwrap_or(0);
+        let return_code = map
+            .get("ReturnCode")
+            .map(|v| v.as_u32())
+            .unwrap_or(0);
+
+        let (reg_proc, reg_sid) = if let Ok(reg) = crate::core::session::ProcessRegistry::global().lock() {
+            if let Some(inst) = reg.resolve_at(source_pid, timestamp.timestamp_millis()) {
+                (Some(inst.image_path.to_lowercase()), inst.user_sid.clone())
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let source_process = reg_proc
+            .or_else(|| query_process_image_path(source_pid))
+            .unwrap_or_else(|| format!("pid:{source_pid}"));
+
+        Some(EtwEvent::LsassOpenProcess(EtwLsassOpenProcess {
+            source_pid,
+            target_pid,
+            desired_access,
+            return_code,
+            source_process,
+            user_sid: reg_sid,
+            timestamp,
+        }))
     } else {
         None
     }
@@ -417,6 +561,7 @@ mod tests {
             ("microsoft-windows-kernel-process", KERNEL_PROCESS_GUID),
             ("microsoft-windows-dns-client", DNS_CLIENT_GUID),
             ("microsoft-windows-kernel-file", KERNEL_FILE_GUID),
+            ("microsoft-windows-kernel-audit-api-calls", KERNEL_AUDIT_API_CALLS_GUID),
         ] {
             let id = format!("{id:?}").to_lowercase();
             assert!(listed.lines().any(|l| l.starts_with(name) && l.contains(&id)), "{name} is not {id}");
@@ -453,6 +598,7 @@ mod tests {
         assert_eq!(KERNEL_PROCESS_GUID.to_u128(), 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
         assert_eq!(DNS_CLIENT_GUID.to_u128(), 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
         assert_eq!(KERNEL_FILE_GUID.to_u128(), 0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+        assert_eq!(KERNEL_AUDIT_API_CALLS_GUID.to_u128(), 0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
     }
 }
 

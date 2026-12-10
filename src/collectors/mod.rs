@@ -367,12 +367,12 @@ impl CollectorId {
             ),
             Self::LsassMonitor => (
                 InputMode::Replay,
-                CapabilityState::Partial,
-                "Bookmarked Security 4656/4663 LSASS handle-access detection (reports unavailable unless Object Access SACL auditing is active)",
+                CapabilityState::Supported,
+                "ETW Kernel-Audit-API-Calls OpenProcess + bookmarked Security 4656/4663 LSASS handle-access detection",
                 &["SeSecurityPrivilege"],
-                "Unavailable until Object Access SACL auditing on lsass.exe is enabled",
+                "Unavailable when both ETW Kernel-Audit-API-Calls and Security 4656/4663 auditing are inaccessible",
                 "security_alert",
-                "Incremental Security 4656/4663 cursor",
+                "ETW OpenProcess + Security 4656/4663 cursor",
             ),
             Self::WmiActivity => (
                 InputMode::Replay,

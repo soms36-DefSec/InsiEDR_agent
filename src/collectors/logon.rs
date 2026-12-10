@@ -6,9 +6,12 @@ use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
+use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::EventLog::{
     CloseEventLog, GetNumberOfEventLogRecords, GetOldestEventLogRecord, OpenEventLogW,
     ReadEventLogW, EVENTLOGRECORD, EVENTLOG_SEEK_READ, EVENTLOG_SEQUENTIAL_READ,
@@ -231,22 +234,81 @@ pub fn read_security_events_incremental_with_spool(
     unsafe {
         let h_log = match OpenEventLogW(PCWSTR::null(), PCWSTR::from_raw(log_name.as_ptr())) {
             Ok(h) => h,
-            Err(e) => {
-                return SecurityLogReadResult {
-                    available: false,
-                    error: Some(format!("OpenEventLogW(Security) denied/failed: {e}")),
-                    gap_detected: false,
-                    gap_reason: None,
-                    events: Vec::new(),
-                    new_cursor: None,
+            Err(first_err) => {
+                let first_code = GetLastError().0;
+                // Attempt lazy SeSecurityPrivilege enablement in case the collector was invoked
+                // before service startup privilege initialization or on a fresh token.
+                let priv_res = crate::core::privileges::enable_privilege("SeSecurityPrivilege");
+                let retry_res = if priv_res.is_ok() {
+                    OpenEventLogW(PCWSTR::null(), PCWSTR::from_raw(log_name.as_ptr()))
+                } else {
+                    Err(first_err.clone())
                 };
+                match retry_res {
+                    Ok(h) => h,
+                    Err(retry_err) => {
+                        let retry_code = GetLastError().0;
+                        // Fallback to wevtapi.dll (EvtQuery on "Security"), which allows
+                        // Event Log Readers group members to read Security logs without SeSecurityPrivilege.
+                        match read_security_events_via_wevtapi(
+                            partition_key,
+                            target_event_ids,
+                            initial_lookback_records,
+                            min_unix_cutoff,
+                            spooler,
+                        ) {
+                            Ok(res) => return res,
+                            Err(wevt_err) => {
+                                let priv_note = match priv_res {
+                                    Ok(()) => "SeSecurityPrivilege=enabled".to_string(),
+                                    Err(pe) => format!("SeSecurityPrivilege=unavailable({pe})"),
+                                };
+                                return SecurityLogReadResult {
+                                    available: false,
+                                    error: Some(format!(
+                                        "OpenEventLogW(Security) failed (win32={first_code}/{retry_code}): {retry_err}; {priv_note}; {wevt_err}"
+                                    )),
+                                    gap_detected: false,
+                                    gap_reason: None,
+                                    events: Vec::new(),
+                                    new_cursor: None,
+                                };
+                            }
+                        }
+                    }
+                }
             }
         };
 
         let mut oldest = 0u32;
         let mut total_records = 0u32;
-        let _ = GetOldestEventLogRecord(h_log, &mut oldest);
-        let _ = GetNumberOfEventLogRecords(h_log, &mut total_records);
+        if let Err(e) = GetOldestEventLogRecord(h_log, &mut oldest)
+            .and_then(|()| GetNumberOfEventLogRecords(h_log, &mut total_records))
+        {
+            let code = GetLastError().0;
+            let _ = CloseEventLog(h_log);
+            match read_security_events_via_wevtapi(
+                partition_key,
+                target_event_ids,
+                initial_lookback_records,
+                min_unix_cutoff,
+                spooler,
+            ) {
+                Ok(res) => return res,
+                Err(wevt_err) => {
+                    return SecurityLogReadResult {
+                        available: false,
+                        error: Some(format!(
+                            "Security EventLog metadata query failed (win32={code}): {e}; {wevt_err}"
+                        )),
+                        gap_detected: false,
+                        gap_reason: None,
+                        events: Vec::new(),
+                        new_cursor: None,
+                    };
+                }
+            }
+        }
         let newest = oldest.saturating_add(total_records).saturating_sub(1);
 
         let saved_cursor = load_sec_cursor(partition_key, spooler);
@@ -382,6 +444,429 @@ pub fn read_security_events_incremental_with_spool(
                 saved_cursor
             },
         }
+    }
+}
+
+const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
+const EVT_QUERY_FORWARD_DIRECTION: u32 = 0x100;
+const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
+const EVT_RENDER_EVENT_XML: u32 = 1;
+
+type EvtQueryFn =
+    unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> *mut c_void;
+type EvtNextFn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *mut *mut c_void,
+    u32,
+    u32,
+    *mut u32,
+) -> i32;
+type EvtRenderFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    *mut u16,
+    *mut u32,
+    *mut u32,
+) -> i32;
+type EvtCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+#[derive(Clone, Copy)]
+struct WevtSecApi {
+    query: EvtQueryFn,
+    next: EvtNextFn,
+    render: EvtRenderFn,
+    close: EvtCloseFn,
+}
+
+static WEVT_SEC_API: OnceLock<Result<WevtSecApi, String>> = OnceLock::new();
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+}
+
+struct EvtHandleGuard(*mut c_void, EvtCloseFn);
+impl Drop for EvtHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                (self.1)(self.0);
+            }
+        }
+    }
+}
+
+fn wevt_sec_api() -> Result<WevtSecApi, String> {
+    WEVT_SEC_API
+        .get_or_init(|| unsafe {
+            let dll_w: Vec<u16> = "wevtapi.dll\0".encode_utf16().collect();
+            let h_mod = LoadLibraryW(dll_w.as_ptr());
+            if h_mod == 0 {
+                return Err("wevtapi.dll unavailable".to_string());
+            }
+            let p_query = GetProcAddress(h_mod, b"EvtQuery\0".as_ptr());
+            let p_next = GetProcAddress(h_mod, b"EvtNext\0".as_ptr());
+            let p_render = GetProcAddress(h_mod, b"EvtRender\0".as_ptr());
+            let p_close = GetProcAddress(h_mod, b"EvtClose\0".as_ptr());
+            if p_query.is_null() || p_next.is_null() || p_render.is_null() || p_close.is_null() {
+                return Err("wevtapi.dll exports missing".to_string());
+            }
+            Ok(WevtSecApi {
+                query: std::mem::transmute(p_query),
+                next: std::mem::transmute(p_next),
+                render: std::mem::transmute(p_render),
+                close: std::mem::transmute(p_close),
+            })
+        })
+        .clone()
+}
+
+unsafe fn render_event_xml(api: &WevtSecApi, h_event: *mut c_void) -> Option<String> {
+    let mut buf_used: u32 = 0;
+    let mut prop_count: u32 = 0;
+    let _ = (api.render)(
+        ptr::null_mut(),
+        h_event,
+        EVT_RENDER_EVENT_XML,
+        0,
+        ptr::null_mut(),
+        &mut buf_used,
+        &mut prop_count,
+    );
+    if buf_used == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (buf_used as usize / 2) + 2];
+    if (api.render)(
+        ptr::null_mut(),
+        h_event,
+        EVT_RENDER_EVENT_XML,
+        (buf.len() * 2) as u32,
+        buf.as_mut_ptr(),
+        &mut buf_used,
+        &mut prop_count,
+    ) == 0
+    {
+        return None;
+    }
+    let wchar_len = (buf_used as usize / 2).min(buf.len());
+    let end = buf[..wchar_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(wchar_len);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(stripped) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_exact = format!("<{tag}>");
+    let open_attr = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let start = if let Some(i) = xml.find(&open_exact) {
+        i + open_exact.len()
+    } else if let Some(i) = xml.find(&open_attr) {
+        let gt = xml[i..].find('>')?;
+        i + gt + 1
+    } else {
+        return None;
+    };
+    let end = xml[start..].find(&close)?;
+    Some(xml[start..start + end].trim())
+}
+
+fn extract_xml_attr<'a>(xml: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
+    let needle = format!("<{tag} ");
+    let i = xml.find(&needle)?;
+    let gt = xml[i..].find('>')?;
+    let slice = &xml[i..i + gt];
+    let ak = format!("{attr}=");
+    let ai = slice.find(&ak)?;
+    let rest = &slice[ai + ak.len()..];
+    let q = rest.chars().next()?;
+    if q != '\'' && q != '"' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(q)?;
+    Some(&inner[..end])
+}
+
+pub(crate) fn parse_security_event_xml(xml: &str) -> Option<SecurityEventRecord> {
+    let event_id: u32 = extract_xml_tag_text(xml, "EventID")?.parse().ok()?;
+    let record_id_u64: u64 = extract_xml_tag_text(xml, "EventRecordID")?.parse().ok()?;
+    let time_str = extract_xml_attr(xml, "TimeCreated", "SystemTime")?;
+    let time_generated = chrono::DateTime::parse_from_rfc3339(time_str)
+        .ok()?
+        .timestamp();
+
+    let mut strings = Vec::new();
+    if let Some(ed_start) = xml.find("<EventData>") {
+        let ed_body = &xml[ed_start + "<EventData>".len()..];
+        let ed_end = ed_body.find("</EventData>").unwrap_or(ed_body.len());
+        let mut rest = &ed_body[..ed_end];
+        while let Some(d_pos) = rest.find("<Data") {
+            let after_tag = &rest[d_pos + 5..];
+            // Ensure "<Data" is followed by '>' or whitespace, not another tag name.
+            if !after_tag.starts_with('>') && !after_tag.starts_with(char::is_whitespace) {
+                rest = after_tag;
+                continue;
+            }
+            let Some(gt) = after_tag.find('>') else {
+                break;
+            };
+            if gt > 0 && after_tag.as_bytes()[gt - 1] == b'/' {
+                strings.push(String::new());
+                rest = &after_tag[gt + 1..];
+            } else {
+                let content_start = &after_tag[gt + 1..];
+                let Some(close_pos) = content_start.find("</Data>") else {
+                    break;
+                };
+                let val = unescape_xml(&content_start[..close_pos])
+                    .trim()
+                    .to_lowercase();
+                strings.push(val);
+                rest = &content_start[close_pos + "</Data>".len()..];
+            }
+        }
+    }
+
+    Some(SecurityEventRecord {
+        record_number: (record_id_u64 & 0xFFFF_FFFF) as u32,
+        time_generated,
+        event_id,
+        strings,
+    })
+}
+
+unsafe fn query_single_boundary_record(
+    api: &WevtSecApi,
+    channel_w: &[u16],
+    wildcard_w: &[u16],
+    direction: u32,
+) -> Result<Option<u32>, String> {
+    let h_q = (api.query)(
+        ptr::null_mut(),
+        channel_w.as_ptr(),
+        wildcard_w.as_ptr(),
+        EVT_QUERY_CHANNEL_PATH | direction,
+    );
+    if h_q.is_null() {
+        return Err(format!(
+            "EvtQuery(Security) failed (win32={})",
+            GetLastError().0
+        ));
+    }
+    let _q_guard = EvtHandleGuard(h_q, api.close);
+    let mut h_ev: *mut c_void = ptr::null_mut();
+    let mut returned: u32 = 0;
+    let ok = (api.next)(h_q, 1, &mut h_ev, 2000, 0, &mut returned);
+    if ok == 0 {
+        let err = GetLastError().0;
+        if err != 259 && err != 0 {
+            return Err(format!("EvtNext(Security) failed (win32={err})"));
+        }
+        return Ok(None);
+    }
+    if returned == 0 || h_ev.is_null() {
+        return Ok(None);
+    }
+    let _ev_guard = EvtHandleGuard(h_ev, api.close);
+    let Some(xml) = render_event_xml(api, h_ev) else {
+        return Ok(None);
+    };
+    Ok(extract_xml_tag_text(&xml, "EventRecordID")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| (v & 0xFFFF_FFFF) as u32))
+}
+
+fn read_security_events_via_wevtapi(
+    partition_key: &str,
+    target_event_ids: &[u32],
+    initial_lookback_records: u32,
+    min_unix_cutoff: Option<i64>,
+    spooler: Option<&crate::spool::sqlite_spool::SqliteSpooler>,
+) -> Result<SecurityLogReadResult, String> {
+    let api = wevt_sec_api()?;
+    let channel_w: Vec<u16> = "Security\0".encode_utf16().collect();
+    let wildcard_w: Vec<u16> = "*\0".encode_utf16().collect();
+
+    unsafe {
+        let newest_opt =
+            query_single_boundary_record(&api, &channel_w, &wildcard_w, EVT_QUERY_REVERSE_DIRECTION)?;
+        let (oldest, total_records, newest) = match newest_opt {
+            None => (0u32, 0u32, 0u32),
+            Some(newest_rec) => {
+                let oldest_rec = query_single_boundary_record(
+                    &api,
+                    &channel_w,
+                    &wildcard_w,
+                    EVT_QUERY_FORWARD_DIRECTION,
+                )?
+                .unwrap_or(newest_rec);
+                let total = newest_rec.saturating_sub(oldest_rec).saturating_add(1);
+                (oldest_rec, total, newest_rec)
+            }
+        };
+
+        let saved_cursor = load_sec_cursor(partition_key, spooler);
+        let (start_record, gap_detected, gap_reason, log_reset) = evaluate_security_log_range(
+            saved_cursor,
+            oldest,
+            total_records,
+            initial_lookback_records,
+        );
+
+        if total_records == 0 || (!log_reset && saved_cursor.is_some() && start_record > newest) {
+            let next_cur = if log_reset {
+                save_sec_cursor(partition_key, 0, spooler);
+                Some(0)
+            } else {
+                saved_cursor
+            };
+            return Ok(SecurityLogReadResult {
+                available: true,
+                error: None,
+                gap_detected,
+                gap_reason,
+                events: Vec::new(),
+                new_cursor: next_cur,
+            });
+        }
+
+        let xpath = if target_event_ids.is_empty() {
+            format!("*[System[EventRecordID >= {start_record}]]")
+        } else {
+            let id_filter = target_event_ids
+                .iter()
+                .map(|id| format!("EventID={id}"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            format!("*[System[EventRecordID >= {start_record} and ({id_filter})]]")
+        };
+        let xpath_w: Vec<u16> = xpath.encode_utf16().chain(Some(0)).collect();
+
+        let h_res = (api.query)(
+            ptr::null_mut(),
+            channel_w.as_ptr(),
+            xpath_w.as_ptr(),
+            EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION,
+        );
+        if h_res.is_null() {
+            return Err(format!(
+                "EvtQuery(Security, xpath) failed (win32={})",
+                GetLastError().0
+            ));
+        }
+        let _res_guard = EvtHandleGuard(h_res, api.close);
+
+        let mut events = Vec::new();
+        let mut max_record_seen = if log_reset {
+            0
+        } else {
+            saved_cursor.unwrap_or(0)
+        };
+        let mut scanned = 0usize;
+        let mut reached_eof = false;
+        let mut batch: [*mut c_void; 64] = [ptr::null_mut(); 64];
+
+        while scanned < MAX_RECORDS_PER_READ {
+            let remaining = (MAX_RECORDS_PER_READ - scanned).min(batch.len()) as u32;
+            let mut returned: u32 = 0;
+            let ok = (api.next)(
+                h_res,
+                remaining,
+                batch.as_mut_ptr(),
+                2000,
+                0,
+                &mut returned,
+            );
+            if ok == 0 {
+                let err = GetLastError().0;
+                if err == 259 {
+                    reached_eof = true;
+                } else if err != 0 && scanned == 0 {
+                    return Err(format!("EvtNext(Security, xpath) failed (win32={err})"));
+                }
+                break;
+            }
+            if returned == 0 {
+                reached_eof = true;
+                break;
+            }
+            for &h_ev in &batch[..returned as usize] {
+                if h_ev.is_null() {
+                    continue;
+                }
+                let _ev_guard = EvtHandleGuard(h_ev, api.close);
+                if let Some(xml) = render_event_xml(&api, h_ev) {
+                    if let Some(rec) = parse_security_event_xml(&xml) {
+                        max_record_seen = max_record_seen.max(rec.record_number);
+                        if min_unix_cutoff.is_none_or(|c| rec.time_generated >= c) {
+                            events.push(rec);
+                        }
+                    }
+                }
+                scanned += 1;
+            }
+        }
+
+        if reached_eof {
+            max_record_seen = max_record_seen.max(newest);
+        }
+
+        if log_reset || max_record_seen > saved_cursor.unwrap_or(0) {
+            save_sec_cursor(partition_key, max_record_seen, spooler);
+        }
+
+        Ok(SecurityLogReadResult {
+            available: true,
+            error: None,
+            gap_detected,
+            gap_reason,
+            events,
+            new_cursor: if max_record_seen > 0 {
+                Some(max_record_seen)
+            } else {
+                saved_cursor
+            },
+        })
     }
 }
 
@@ -934,5 +1419,63 @@ mod tests {
         assert!(gap_w);
         assert!(!reset_w);
         assert!(reason_w.unwrap().contains("below_oldest"));
+    }
+
+    #[test]
+    fn parse_security_event_xml_extracts_ordered_event_data_strings() {
+        let xml = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-A5BA-3E3B0328C30D}'/>
+    <EventID>4624</EventID>
+    <TimeCreated SystemTime='2026-12-08T07:00:00.123456700Z'/>
+    <EventRecordID>98765</EventRecordID>
+  </System>
+  <EventData>
+    <Data Name='SubjectUserSid'>S-1-5-18</Data>
+    <Data Name='SubjectUserName'>SYSTEM</Data>
+    <Data Name='SubjectDomainName'>NT AUTHORITY</Data>
+    <Data Name='SubjectLogonId'>0x3e7</Data>
+    <Data Name='TargetUserSid'>S-1-5-21-1</Data>
+    <Data Name='TargetUserName'>Alice</Data>
+    <Data Name='TargetDomainName'>CORP</Data>
+    <Data Name='TargetLogonId'>0x12345</Data>
+    <Data Name='LogonType'>10</Data>
+    <Data Name='LogonProcessName'>User32</Data>
+    <Data Name='AuthenticationPackageName'>Negotiate</Data>
+    <Data Name='WorkstationName'>WS-01 &amp; CO</Data>
+    <Data Name='LogonGuid'/>
+    <Data Name='TransmittedServices'>-</Data>
+    <Data Name='LmPackageName'>-</Data>
+    <Data Name='KeyLength'>0</Data>
+    <Data Name='ProcessId'>0x400</Data>
+    <Data Name='ProcessName'>C:\Windows\System32\winlogon.exe</Data>
+    <Data Name='IpAddress'>10.0.0.5</Data>
+  </EventData>
+</Event>"#;
+        let rec = parse_security_event_xml(xml).expect("should parse 4624 XML");
+        assert_eq!(rec.event_id, 4624);
+        assert_eq!(rec.record_number, 98765);
+        assert_eq!(rec.strings.get(5).map(String::as_str), Some("alice"));
+        assert_eq!(rec.strings.get(8).map(String::as_str), Some("10"));
+        assert_eq!(rec.strings.get(11).map(String::as_str), Some("ws-01 & co"));
+        assert_eq!(rec.strings.get(12).map(String::as_str), Some(""));
+        assert_eq!(rec.strings.get(18).map(String::as_str), Some("10.0.0.5"));
+    }
+
+    #[test]
+    fn unescape_xml_is_single_pass_and_handles_qualified_event_id() {
+        assert_eq!(unescape_xml("a &amp;lt; b &amp; c"), "a &lt; b & c");
+        let xml = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <EventID Qualifiers='0'>4625</EventID>
+    <TimeCreated SystemTime='2026-12-08T07:00:00.0000000Z'/>
+    <EventRecordID>42</EventRecordID>
+  </System>
+  <UserData><LogFileCleared/></UserData>
+</Event>"#;
+        let rec = parse_security_event_xml(xml).expect("should parse qualified EventID");
+        assert_eq!(rec.event_id, 4625);
+        assert_eq!(rec.record_number, 42);
+        assert!(rec.strings.is_empty());
     }
 }

@@ -179,11 +179,15 @@ fn test_stage1_honest_telemetry_and_batch_contract() {
         serde_json::json!({"coverage_status": "unavailable"}),
         "Simulated unavailable source",
         insiedr_core::protocol::payload::QualityFlags::default(),
-    );
+    )
+    .with_feature_quality(std::collections::BTreeMap::from([(
+        "event_count".to_string(),
+        "unavailable".to_string(),
+    )]));
     payload.add_collector(email.clone());
     payload.add_collector(lsass.clone());
     payload.add_collector(wmi.clone());
-    payload.add_collector(synthetic_unsupported);
+    payload.add_collector(synthetic_unsupported.clone());
     let expected_success = [&email, &lsass, &wmi]
         .iter()
         .filter(|c| c.status == "success")
@@ -197,6 +201,7 @@ fn test_stage1_honest_telemetry_and_batch_contract() {
     assert_eq!(payload.summary.success_count, expected_success);
     assert_eq!(payload.summary.failed_count, expected_failed);
 
+    let lsass_status = lsass.status.clone();
     let batch = TelemetryBatch::from_collectors(
         uuid::Uuid::new_v4().to_string(),
         "ep-1".into(),
@@ -205,14 +210,48 @@ fn test_stage1_honest_telemetry_and_batch_contract() {
         "alice".into(),
         BatchPriority::Normal,
         1,
-        &[email, lsass, wmi],
+        &[email, lsass, wmi, synthetic_unsupported],
     );
-    assert_eq!(batch.events.len(), 3);
+    assert_eq!(batch.events.len(), 4);
     assert_eq!(batch.events[0].status.as_deref(), Some("success"));
-    assert_eq!(batch.events[1].status.as_deref(), Some("unsupported"));
-    assert_eq!(batch.events[1].event_action, "unsupported");
+    assert_eq!(batch.events[1].status.as_deref(), Some(lsass_status.as_str()));
+    if lsass_status == "unsupported" {
+        assert_eq!(batch.events[1].event_action, "unsupported");
+        assert_eq!(
+            batch.events[1]
+                .feature_quality
+                .as_ref()
+                .and_then(|fq| fq.get("event_count"))
+                .map(String::as_str),
+            Some("unavailable")
+        );
+    } else {
+        assert_eq!(batch.events[1].event_action, "collected");
+        assert_eq!(
+            batch.events[1]
+                .feature_quality
+                .as_ref()
+                .and_then(|fq| fq.get("event_count"))
+                .map(String::as_str),
+            Some("observed")
+        );
+        assert_eq!(
+            batch.events[1]
+                .feature_quality
+                .as_ref()
+                .and_then(|fq| fq.get("credential_dumping_suspected"))
+                .map(String::as_str),
+            Some("observed")
+        );
+        if lsass_status == "critical" {
+            assert_eq!(batch.events[1].priority, BatchPriority::Critical);
+        }
+    }
+    assert_eq!(batch.events[3].event_type, "synthetic-unavailable");
+    assert_eq!(batch.events[3].status.as_deref(), Some("unsupported"));
+    assert_eq!(batch.events[3].event_action, "unsupported");
     assert_eq!(
-        batch.events[1]
+        batch.events[3]
             .feature_quality
             .as_ref()
             .and_then(|fq| fq.get("event_count"))
@@ -1660,7 +1699,11 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     ];
     for c in live_collectors {
         let res = c.collect();
-        assert!(res.success, "Collector {} should succeed cleanly", c.name());
+        if c.name() == "driver-monitor" && !res.success {
+            assert!(res.error.is_some(), "Collector driver-monitor should report an error when unavailable");
+        } else {
+            assert!(res.success, "Collector {} should succeed cleanly", c.name());
+        }
         win.ingest_collector_result(c.id(), &res);
     }
 

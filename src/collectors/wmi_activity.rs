@@ -7,6 +7,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -15,10 +16,15 @@ const EVT_QUERY_FORWARD_DIRECTION: u32 = 0x100;
 const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
 const EVT_RENDER_EVENT_XML: u32 = 1;
 const EVT_CHANNEL_CONFIG_ENABLED: u32 = 0;
+const EVT_VAR_TYPE_BOOLEAN: u32 = 13;
+const ERROR_ACCESS_DENIED: u32 = 5;
 
 type EvtOpenChannelConfigFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
 type EvtGetChannelConfigPropertyFn =
     unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut EvtVariant, *mut u32) -> i32;
+type EvtSetChannelConfigPropertyFn =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *const EvtVariant) -> i32;
+type EvtSaveChannelConfigFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type EvtQueryFn =
     unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> *mut c_void;
 type EvtNextFn = unsafe extern "system" fn(
@@ -44,6 +50,8 @@ type EvtCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
 struct WevtApi {
     open_cfg: EvtOpenChannelConfigFn,
     get_cfg: EvtGetChannelConfigPropertyFn,
+    set_cfg: Option<EvtSetChannelConfigPropertyFn>,
+    save_cfg: Option<EvtSaveChannelConfigFn>,
     query: EvtQueryFn,
     next: EvtNextFn,
     render: EvtRenderFn,
@@ -62,6 +70,8 @@ fn wevt_api() -> Result<WevtApi, String> {
             }
             let p_open = GetProcAddress(h_mod, b"EvtOpenChannelConfig\0".as_ptr());
             let p_get = GetProcAddress(h_mod, b"EvtGetChannelConfigProperty\0".as_ptr());
+            let p_set = GetProcAddress(h_mod, b"EvtSetChannelConfigProperty\0".as_ptr());
+            let p_save = GetProcAddress(h_mod, b"EvtSaveChannelConfig\0".as_ptr());
             let p_query = GetProcAddress(h_mod, b"EvtQuery\0".as_ptr());
             let p_next = GetProcAddress(h_mod, b"EvtNext\0".as_ptr());
             let p_render = GetProcAddress(h_mod, b"EvtRender\0".as_ptr());
@@ -78,6 +88,8 @@ fn wevt_api() -> Result<WevtApi, String> {
             Ok(WevtApi {
                 open_cfg: std::mem::transmute(p_open),
                 get_cfg: std::mem::transmute(p_get),
+                set_cfg: (!p_set.is_null()).then(|| std::mem::transmute(p_set)),
+                save_cfg: (!p_save.is_null()).then(|| std::mem::transmute(p_save)),
                 query: std::mem::transmute(p_query),
                 next: std::mem::transmute(p_next),
                 render: std::mem::transmute(p_render),
@@ -124,9 +136,30 @@ struct WmiState {
 }
 
 static WMI_STATE: OnceLock<Mutex<WmiState>> = OnceLock::new();
+static WMI_ENABLE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 fn wmi_state() -> &'static Mutex<WmiState> {
     WMI_STATE.get_or_init(|| Mutex::new(WmiState::default()))
+}
+
+/// Attempts once per process to enable the WMI-Activity/Operational channel config.
+unsafe fn try_enable_wmi_channel(
+    set_cfg: EvtSetChannelConfigPropertyFn,
+    save_cfg: EvtSaveChannelConfigFn,
+    h_cfg: *mut c_void,
+) -> Result<(), (u32, &'static str)> {
+    let enable_prop = EvtVariant {
+        u_val: 1,
+        count: 0,
+        type_id: EVT_VAR_TYPE_BOOLEAN,
+    };
+    if set_cfg(h_cfg, EVT_CHANNEL_CONFIG_ENABLED, 0, &enable_prop) == 0 {
+        return Err((GetLastError(), "EvtSetChannelConfigProperty"));
+    }
+    if save_cfg(h_cfg, 0) == 0 {
+        return Err((GetLastError(), "EvtSaveChannelConfig"));
+    }
+    Ok(())
 }
 
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
@@ -380,8 +413,31 @@ fn read_wmi_operational_events_with_spool(
             &mut prop,
             &mut used,
         );
+        let mut enabled = ok != 0 && (prop.u_val & 0xFFFF_FFFF) != 0;
+        if !enabled {
+            if let (Some(set_cfg), Some(save_cfg)) = (api.set_cfg, api.save_cfg) {
+                if !WMI_ENABLE_ATTEMPTED.swap(true, Ordering::SeqCst) {
+                    match try_enable_wmi_channel(set_cfg, save_cfg, h_cfg) {
+                        Ok(()) => {
+                            enabled = true;
+                        }
+                        Err((win_err, step)) => {
+                            if win_err == ERROR_ACCESS_DENIED {
+                                eprintln!(
+                                    "[wmi-activity] Insufficient privileges to enable Microsoft-Windows-WMI-Activity/Operational (Win32 {win_err} at {step}); continuing in unsupported mode"
+                                );
+                            } else {
+                                eprintln!(
+                                    "[wmi-activity] Failed to enable Microsoft-Windows-WMI-Activity/Operational (Win32 {win_err} at {step})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _ = (api.close)(h_cfg);
-        if ok == 0 || (prop.u_val & 0xFFFF_FFFF) == 0 {
+        if !enabled {
             return Err("Microsoft-Windows-WMI-Activity/Operational log is disabled".to_string());
         }
 
@@ -536,7 +592,25 @@ mod tests {
             assert!(!res.success);
             assert!(res.metrics.get("total_queries_captured").is_none());
             assert_eq!(res.metrics["coverage_status"], "unavailable");
+        } else {
+            assert!(res.success);
+            assert_eq!(res.metrics["coverage_status"], "available");
         }
+
+        // Second call must remain idempotent and never panic.
+        let res2 = collector.collect();
+        assert_eq!(res2.name, "wmi-activity");
+        if res2.status == "unsupported" {
+            assert!(!res2.success);
+            assert_eq!(res2.metrics["coverage_status"], "unavailable");
+        }
+    }
+
+    #[test]
+    fn wevt_api_loads_channel_config_mutators() {
+        let api = wevt_api().expect("wevtapi.dll should load on Windows");
+        assert!(api.set_cfg.is_some());
+        assert!(api.save_cfg.is_some());
     }
 
     #[test]
@@ -552,5 +626,24 @@ mod tests {
         assert!(ev.suspicious_lateral);
         assert_eq!(ev.win_event_id, 5861);
         assert!(ev.incident_id.is_some());
+    }
+
+    #[test]
+    fn parses_wmi_5858_remote_client_lateral_event() {
+        let xml = r#"
+        <Event><System><EventID>5858</EventID><EventRecordID>205</EventRecordID>
+        <TimeCreated SystemTime="2026-11-26T10:05:00Z"/></System>
+        <UserData><Operation_ClientFailure>
+          <NamespaceName>root\cimv2</NamespaceName>
+          <User>CORP\attacker</User>
+          <ClientMachine>REMOTE-WS01</ClientMachine>
+          <Operation>Start IWbemServices::ExecMethod - Win32_Process::Create</Operation>
+        </Operation_ClientFailure></UserData></Event>"#;
+        let ev = parse_wmi_operational_event_xml(xml).expect("parses 5858");
+        assert!(ev.suspicious_lateral);
+        assert_eq!(ev.win_event_id, 5858);
+        assert_eq!(ev.record_id, 205);
+        assert_eq!(ev.client_machine.as_deref(), Some("REMOTE-WS01"));
+        assert_eq!(ev.incident_id.as_deref(), Some("wmi-5858-205"));
     }
 }

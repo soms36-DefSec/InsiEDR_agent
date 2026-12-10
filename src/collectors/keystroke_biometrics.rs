@@ -2,13 +2,13 @@ use super::Collector;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW,
+    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
@@ -130,7 +130,14 @@ impl KeystrokeState {
 }
 
 static KEYSTROKE_STATE: OnceLock<Arc<Mutex<KeystrokeState>>> = OnceLock::new();
-static HOOK_INITIALIZED: OnceLock<bool> = OnceLock::new();
+static HOOK_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static HOOK_START_LOCK: Mutex<()> = Mutex::new(());
+static HOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+static BROKER_TELEMETRY_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+const HOOK_HANDOFF_PENDING: u8 = 0;
+const HOOK_HANDOFF_READY: u8 = 1;
+const HOOK_HANDOFF_ABANDONED: u8 = 2;
 
 /// Provides access to the shared KeystrokeState buffer.
 /// Safe to call from any process or thread; does NOT install hooks.
@@ -140,6 +147,123 @@ pub fn get_or_init_state() -> &'static Arc<Mutex<KeystrokeState>> {
     })
 }
 
+pub(crate) fn start_keystroke_hook_with<H, E, FInstall, FPump, FUnhook>(
+    hook_initialized: &'static AtomicBool,
+    start_lock: &'static Mutex<()>,
+    hook_generation: &'static AtomicU64,
+    is_session_zero: bool,
+    readiness_timeout: Duration,
+    install: FInstall,
+    pump: FPump,
+    unhook: FUnhook,
+) -> bool
+where
+    E: std::fmt::Display,
+    FInstall: FnOnce() -> Result<H, E> + Send + 'static,
+    FPump: FnOnce() + Send + 'static,
+    FUnhook: FnOnce(H) + Send + 'static,
+{
+    if is_session_zero {
+        eprintln!("[KeystrokeHook] Session 0 detected (Windows Service). Keyboard hook disabled; running in passive broker-ingestion mode.");
+        return false;
+    }
+
+    if hook_initialized.load(Ordering::SeqCst) {
+        return true;
+    }
+
+    let _start_guard = match start_lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if hook_initialized.load(Ordering::SeqCst) {
+        return true;
+    }
+
+    let _ = get_or_init_state();
+    let generation = hook_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let handoff = Arc::new(AtomicU8::new(HOOK_HANDOFF_PENDING));
+    let handoff_thread = Arc::clone(&handoff);
+
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+    let builder = thread::Builder::new().name("insiedr-keystroke-hook".into());
+    let res = builder.spawn(move || match install() {
+        Ok(hook) => {
+            if handoff_thread
+                .compare_exchange(
+                    HOOK_HANDOFF_PENDING,
+                    HOOK_HANDOFF_READY,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                // Caller timed out and abandoned; unhook immediately without touching hook_initialized or entering pump.
+                unhook(hook);
+                return;
+            }
+            let _ = tx.send(true);
+            pump();
+            unhook(hook);
+            let _exit_guard = match start_lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if hook_generation.load(Ordering::SeqCst) == generation {
+                hook_initialized.store(false, Ordering::SeqCst);
+            }
+        }
+        Err(e) => {
+            eprintln!("[KeystrokeHook] SetWindowsHookExW failed ({e}) — running without keyboard telemetry");
+            let _ = handoff_thread.compare_exchange(
+                HOOK_HANDOFF_PENDING,
+                HOOK_HANDOFF_ABANDONED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            let _ = tx.send(false);
+        }
+    });
+
+    if let Err(e) = res {
+        eprintln!("[KeystrokeHook] Failed to spawn hook thread: {}", e);
+        return false;
+    }
+
+    match rx.recv_timeout(readiness_timeout) {
+        Ok(true) => {
+            hook_initialized.store(true, Ordering::SeqCst);
+            set_runtime_keystroke_policy_enabled(true);
+            println!("[KeystrokeHook] Low-level keyboard hook installed successfully in interactive session.");
+            true
+        }
+        Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => false,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if handoff
+                .compare_exchange(
+                    HOOK_HANDOFF_PENDING,
+                    HOOK_HANDOFF_ABANDONED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                false
+            } else {
+                match rx.recv() {
+                    Ok(true) => {
+                        hook_initialized.store(true, Ordering::SeqCst);
+                        set_runtime_keystroke_policy_enabled(true);
+                        println!("[KeystrokeHook] Low-level keyboard hook installed successfully in interactive session.");
+                        true
+                    }
+                    Ok(false) | Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
 /// Explicitly starts the low-level keyboard hook thread with a Windows message pump.
 /// CRITICAL ARCHITECTURAL BOUNDARY:
 /// Windows Services execute in Session 0 (non-interactive). SetWindowsHookExW(WH_KEYBOARD_LL)
@@ -147,42 +271,29 @@ pub fn get_or_init_state() -> &'static Arc<Mutex<KeystrokeState>> {
 /// This function verifies that the calling process is NOT in Session 0 before installing the hook.
 /// Session 0 services must leave the hook uninstalled and consume bridged timings via IPC from `insiedr-broker`.
 pub fn start_keystroke_hook() -> bool {
-    if crate::core::session::is_session_zero() {
-        eprintln!("[KeystrokeHook] Session 0 detected (Windows Service). Keyboard hook disabled; running in passive broker-ingestion mode.");
-        return false;
-    }
-
-    *HOOK_INITIALIZED.get_or_init(|| {
-        let _ = get_or_init_state();
-
-        let builder = thread::Builder::new().name("insiedr-keystroke-hook".into());
-        let res = builder.spawn(move || {
-            unsafe {
-                let _hook: HHOOK = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(keyboard_hook_proc),
-                    None,  // hmod = NULL works for low-level (global) hooks
-                    0,     // dwThreadId = 0 → system-wide
-                )
-                .expect("[KeystrokeHook] SetWindowsHookExW failed — running without keyboard telemetry");
-
-                // Message pump — the hook only fires when this thread pumps messages
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            }
-        });
-
-        match res {
-            Ok(_) => {
-                println!("[KeystrokeHook] Low-level keyboard hook installed successfully in interactive session.");
-                true
-            }
-            Err(e) => {
-                eprintln!("[KeystrokeHook] Failed to spawn hook thread: {}", e);
-                false
-            }
-        }
-    })
+    start_keystroke_hook_with(
+        &HOOK_INITIALIZED,
+        &HOOK_START_LOCK,
+        &HOOK_GENERATION,
+        crate::core::session::is_session_zero(),
+        Duration::from_secs(2),
+        || unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(keyboard_hook_proc),
+                None, // hmod = NULL works for low-level (global) hooks
+                0,    // dwThreadId = 0 → system-wide
+            )
+        },
+        || unsafe {
+            // Message pump — the hook only fires when this thread pumps messages
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        },
+        |hook| unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        },
+    )
 }
 
 /// Global ingestion entry point called by the Session 0 IPC Named Pipe handler in insiedr-service.
@@ -194,6 +305,7 @@ pub fn ingest_broker_keystroke_telemetry(
     backspace_count: u32,
     total_keys: u32,
 ) {
+    BROKER_TELEMETRY_RECEIVED.store(true, Ordering::Relaxed);
     let arc = get_or_init_state();
     if let Ok(mut s) = arc.lock() {
         s.ingest_broker_batch(session_id, username, pairs, backspace_count, total_keys);
@@ -209,7 +321,7 @@ unsafe extern "system" fn keyboard_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 {
+    if code >= 0 && runtime_keystroke_policy_flag().load(Ordering::Relaxed) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode;
 
@@ -420,7 +532,18 @@ impl Collector for KeystrokeBiometricsCollector {
             })
         });
 
+        let broker_seen = BROKER_TELEMETRY_RECEIVED.load(Ordering::Relaxed);
+        let coverage_status = if !session_metrics_list.is_empty() || broker_seen {
+            "active"
+        } else if crate::core::session::is_session_zero() {
+            "awaiting_broker"
+        } else {
+            "active"
+        };
+
         if let Some(obj) = top_level.as_object_mut() {
+            obj.insert("policy_enabled".to_string(), json!(true));
+            obj.insert("coverage_status".to_string(), json!(coverage_status));
             obj.insert("sessions".to_string(), json!(session_metrics_list));
         }
 
@@ -437,6 +560,8 @@ impl Collector for KeystrokeBiometricsCollector {
 mod tests {
     use super::*;
 
+    static GLOBAL_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_mean_and_stddev() {
         let v = vec![10.0, 20.0, 30.0];
@@ -446,6 +571,7 @@ mod tests {
 
     #[test]
     fn test_keystroke_collector_runs() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let disabled = KeystrokeBiometricsCollector::new();
         let disabled_res = disabled.collect();
         assert_eq!(disabled_res.name, "keystroke-collector");
@@ -456,8 +582,31 @@ mod tests {
         let res = collector.collect();
         assert_eq!(res.name, "keystroke-collector");
         assert!(res.success);
+        assert_eq!(res.metrics["policy_enabled"], true);
+        assert_ne!(res.metrics["coverage_status"], "policy_disabled");
         assert!(res.metrics.get("mean_dwell_time_ms").is_some());
         assert_eq!(res.metrics.get("dwell_sample_count"), res.metrics.get("flight_sample_count"));
+    }
+
+    #[test]
+    fn test_shared_policy_flag_and_broker_ingestion_coverage_status() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = Arc::new(AtomicBool::new(true));
+        let collector = KeystrokeBiometricsCollector::with_shared_policy_flag(flag.clone());
+
+        ingest_broker_keystroke_telemetry(1, "alice".to_string(), vec![[80.0, 110.0], [90.0, 120.0]], 1, 10);
+        let active_res = collector.collect();
+        assert!(active_res.success);
+        assert_eq!(active_res.status, "success");
+        assert_eq!(active_res.metrics["policy_enabled"], true);
+        assert_eq!(active_res.metrics["coverage_status"], "active");
+        assert_eq!(active_res.metrics["dwell_sample_count"], 2);
+
+        flag.store(false, Ordering::SeqCst);
+        let disabled_res = collector.collect();
+        assert_eq!(disabled_res.status, "unsupported");
+        assert_eq!(disabled_res.metrics["coverage_status"], "policy_disabled");
+        assert_eq!(disabled_res.metrics["policy_enabled"], false);
     }
 
     #[test]
@@ -552,5 +701,435 @@ mod tests {
         assert_eq!(bob_part.backspace_count, 0);
         assert_eq!(bob_part.total_keys, 15);
         assert!((bob_part.completed_pairs[0][0] - 70.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_session_zero_skips_install() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+        let installed = Arc::new(AtomicBool::new(false));
+        let installed_clone = installed.clone();
+
+        let started = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            true,
+            Duration::from_millis(200),
+            move || -> Result<usize, &'static str> {
+                installed_clone.store(true, Ordering::SeqCst);
+                Ok(1)
+            },
+            || {},
+            |_| {},
+        );
+
+        assert!(!started);
+        assert!(!installed.load(Ordering::SeqCst));
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_install_failure_resets_guard_and_permits_retry() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+
+        let first = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(500),
+            || -> Result<usize, &'static str> { Err("access denied") },
+            || panic!("pump must not run when install fails"),
+            |_| panic!("unhook must not run when install fails"),
+        );
+
+        assert!(!first);
+        assert!(!GUARD.load(Ordering::SeqCst));
+
+        // Retry after transient failure should succeed cleanly
+        let (pump_tx, pump_rx) = mpsc::channel::<()>();
+        let (unhook_tx, unhook_rx) = mpsc::channel::<usize>();
+        let second = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(500),
+            || -> Result<usize, &'static str> { Ok(42) },
+            move || {
+                let _ = pump_rx.recv_timeout(Duration::from_secs(2));
+            },
+            move |h| {
+                let _ = unhook_tx.send(h);
+            },
+        );
+
+        assert!(second);
+        assert!(GUARD.load(Ordering::SeqCst));
+        let _ = pump_tx.send(());
+        assert_eq!(unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 42);
+        for _ in 0..50 {
+            if !GUARD.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_duplicate_guard_and_unhook_on_exit() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+        let install_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let install_count_clone = install_count.clone();
+        let (pump_tx, pump_rx) = mpsc::channel::<()>();
+        let (unhook_tx, unhook_rx) = mpsc::channel::<usize>();
+
+        let started = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(500),
+            move || -> Result<usize, &'static str> {
+                install_count_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(77)
+            },
+            move || {
+                let _ = pump_rx.recv_timeout(Duration::from_secs(2));
+            },
+            move |h| {
+                let _ = unhook_tx.send(h);
+            },
+        );
+
+        assert!(started);
+        assert!(GUARD.load(Ordering::SeqCst));
+
+        // Duplicate call while active returns true without installing another hook
+        let dup_install_count = install_count.clone();
+        let dup = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(500),
+            move || -> Result<usize, &'static str> {
+                dup_install_count.fetch_add(1, Ordering::SeqCst);
+                Ok(88)
+            },
+            || {},
+            |_| {},
+        );
+        assert!(dup);
+        assert_eq!(install_count.load(Ordering::SeqCst), 1);
+
+        // Allow message loop to exit and verify UnhookWindowsHookEx + guard reset
+        let _ = pump_tx.send(());
+        assert_eq!(unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 77);
+        for _ in 0..50 {
+            if !GUARD.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_readiness_timeout_resets_guard_and_cleans_up_late_hook() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (unhook_tx, unhook_rx) = mpsc::channel::<usize>();
+        let pump_ran = Arc::new(AtomicBool::new(false));
+        let pump_ran_clone = pump_ran.clone();
+
+        let started = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(30),
+            move || -> Result<usize, &'static str> {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(99)
+            },
+            move || {
+                pump_ran_clone.store(true, Ordering::SeqCst);
+            },
+            move |h| {
+                let _ = unhook_tx.send(h);
+            },
+        );
+
+        assert!(!started);
+        assert!(!GUARD.load(Ordering::SeqCst));
+
+        // Unblock late install; thread must immediately unhook without entering pump
+        let _ = release_tx.send(());
+        assert_eq!(unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
+        assert!(!pump_ran.load(Ordering::SeqCst));
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_concurrent_caller_waits_for_in_flight_success() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+
+        let install_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (pump_tx, pump_rx) = mpsc::channel::<()>();
+        let (unhook_tx, unhook_rx) = mpsc::channel::<usize>();
+
+        let c1_count = install_count.clone();
+        let t1 = thread::spawn(move || {
+            start_keystroke_hook_with(
+                &GUARD,
+                &LOCK,
+                &GEN,
+                false,
+                Duration::from_secs(2),
+                move || -> Result<usize, &'static str> {
+                    c1_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    Ok(101)
+                },
+                move || {
+                    let _ = pump_rx.recv_timeout(Duration::from_secs(2));
+                },
+                move |h| {
+                    let _ = unhook_tx.send(h);
+                },
+            )
+        });
+
+        // Wait until t1 is actively inside install(), holding LOCK.
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let c2_count = install_count.clone();
+        let (t2_done_tx, t2_done_rx) = mpsc::channel::<bool>();
+        let t2 = thread::spawn(move || {
+            let res = start_keystroke_hook_with(
+                &GUARD,
+                &LOCK,
+                &GEN,
+                false,
+                Duration::from_secs(2),
+                move || -> Result<usize, &'static str> {
+                    c2_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(102)
+                },
+                || {},
+                |_| {},
+            );
+            let _ = t2_done_tx.send(res);
+            res
+        });
+
+        // t2 must block waiting for t1 rather than returning true prematurely.
+        thread::sleep(Duration::from_millis(50));
+        assert!(t2_done_rx.try_recv().is_err());
+
+        // Let t1's install succeed; both callers must return true with install called only once.
+        let _ = release_tx.send(());
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+        assert_eq!(install_count.load(Ordering::SeqCst), 1);
+        assert!(GUARD.load(Ordering::SeqCst));
+
+        let _ = pump_tx.send(());
+        assert_eq!(unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 101);
+        for _ in 0..50 {
+            if !GUARD.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_concurrent_caller_waits_for_in_flight_failure() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let t1 = thread::spawn(move || {
+            start_keystroke_hook_with(
+                &GUARD,
+                &LOCK,
+                &GEN,
+                false,
+                Duration::from_secs(2),
+                move || -> Result<usize, &'static str> {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    Err("desktop unavailable")
+                },
+                || panic!("pump must not run on failure"),
+                |_| panic!("unhook must not run on failure"),
+            )
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (t2_done_tx, t2_done_rx) = mpsc::channel::<bool>();
+        let t2 = thread::spawn(move || {
+            let res = start_keystroke_hook_with(
+                &GUARD,
+                &LOCK,
+                &GEN,
+                false,
+                Duration::from_secs(2),
+                || -> Result<usize, &'static str> { Err("still unavailable") },
+                || panic!("pump must not run on failure"),
+                |_| panic!("unhook must not run on failure"),
+            );
+            let _ = t2_done_tx.send(res);
+            res
+        });
+
+        // t2 must wait for t1's in-flight install rather than returning true prematurely.
+        thread::sleep(Duration::from_millis(50));
+        assert!(t2_done_rx.try_recv().is_err());
+
+        let _ = release_tx.send(());
+        assert!(!t1.join().unwrap());
+        assert!(!t2.join().unwrap());
+        assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_start_keystroke_hook_timeout_ready_boundary_and_generation_isolation() {
+        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        static LOCK: Mutex<()> = Mutex::new(());
+        static GEN: AtomicU64 = AtomicU64::new(0);
+
+        // 1. Exercise tight timeout/ready boundary multiple times: every installed hook must be unhooked.
+        let installed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unhooked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for i in 0..8 {
+            let ic = installed_count.clone();
+            let uc = unhooked_count.clone();
+            let (pump_tx, pump_rx) = mpsc::channel::<()>();
+            let started = start_keystroke_hook_with(
+                &GUARD,
+                &LOCK,
+                &GEN,
+                false,
+                Duration::from_millis(12),
+                move || -> Result<usize, &'static str> {
+                    thread::sleep(Duration::from_millis(8 + (i % 9) as u64));
+                    ic.fetch_add(1, Ordering::SeqCst);
+                    Ok(i + 1)
+                },
+                move || {
+                    let _ = pump_rx.recv_timeout(Duration::from_millis(50));
+                },
+                move |_| {
+                    uc.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            if started {
+                let _ = pump_tx.send(());
+            }
+            for _ in 0..50 {
+                if !GUARD.load(Ordering::SeqCst)
+                    && unhooked_count.load(Ordering::SeqCst) == installed_count.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!GUARD.load(Ordering::SeqCst));
+        }
+        assert_eq!(
+            unhooked_count.load(Ordering::SeqCst),
+            installed_count.load(Ordering::SeqCst)
+        );
+
+        // 2. Late abandoned gen-1 install must unhook itself and never clobber active gen-2 GUARD.
+        let (g1_release_tx, g1_release_rx) = mpsc::channel::<()>();
+        let (g1_unhook_tx, g1_unhook_rx) = mpsc::channel::<usize>();
+        let g1_pump_ran = Arc::new(AtomicBool::new(false));
+        let g1_pump_ran_clone = g1_pump_ran.clone();
+
+        let g1_started = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_millis(20),
+            move || -> Result<usize, &'static str> {
+                let _ = g1_release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(501)
+            },
+            move || {
+                g1_pump_ran_clone.store(true, Ordering::SeqCst);
+            },
+            move |h| {
+                let _ = g1_unhook_tx.send(h);
+            },
+        );
+        assert!(!g1_started);
+        assert!(!GUARD.load(Ordering::SeqCst));
+
+        // Start generation 2 while generation 1 is still finishing install().
+        let (g2_pump_tx, g2_pump_rx) = mpsc::channel::<()>();
+        let (g2_unhook_tx, g2_unhook_rx) = mpsc::channel::<usize>();
+        let g2_started = start_keystroke_hook_with(
+            &GUARD,
+            &LOCK,
+            &GEN,
+            false,
+            Duration::from_secs(2),
+            || -> Result<usize, &'static str> { Ok(502) },
+            move || {
+                let _ = g2_pump_rx.recv_timeout(Duration::from_secs(2));
+            },
+            move |h| {
+                let _ = g2_unhook_tx.send(h);
+            },
+        );
+        assert!(g2_started);
+        assert!(GUARD.load(Ordering::SeqCst));
+
+        // Now unblock gen-1's late install; it must unhook 501 and leave gen-2 GUARD intact.
+        let _ = g1_release_tx.send(());
+        assert_eq!(g1_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 501);
+        assert!(!g1_pump_ran.load(Ordering::SeqCst));
+        assert!(GUARD.load(Ordering::SeqCst));
+
+        // Finally exit gen-2 pump and verify clean unhook + GUARD reset.
+        let _ = g2_pump_tx.send(());
+        assert_eq!(g2_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 502);
+        for _ in 0..50 {
+            if !GUARD.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!GUARD.load(Ordering::SeqCst));
     }
 }

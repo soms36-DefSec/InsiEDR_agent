@@ -7,7 +7,10 @@ use tokio::sync::broadcast;
 
 use crate::core::session::ProcessRegistry;
 use crate::etw::session::EtwSession;
-use crate::etw::types::{EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwProcessStart, EtwProcessStop};
+use crate::etw::types::{
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwLsassOpenProcess, EtwProcessStart,
+    EtwProcessStop,
+};
 
 pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
 
@@ -18,6 +21,7 @@ pub struct EtwBuffers {
     pub image_loads: Vec<EtwImageLoad>,
     pub dns_queries: Vec<EtwDnsQuery>,
     pub file_ios: Vec<EtwFileIo>,
+    pub lsass_open_processes: Vec<EtwLsassOpenProcess>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +49,7 @@ pub struct EtwCollectorHub {
     kernel_process_active: Arc<AtomicBool>,
     dns_client_active: Arc<AtomicBool>,
     kernel_file_active: Arc<AtomicBool>,
+    kernel_audit_api_active: Arc<AtomicBool>,
     hub_lagged_events: Arc<AtomicU64>,
     ioa_lagged_events: Arc<AtomicU64>,
     dropped_process_starts: Arc<AtomicU64>,
@@ -64,6 +69,7 @@ impl Clone for EtwCollectorHub {
             kernel_process_active: self.kernel_process_active.clone(),
             dns_client_active: self.dns_client_active.clone(),
             kernel_file_active: self.kernel_file_active.clone(),
+            kernel_audit_api_active: self.kernel_audit_api_active.clone(),
             hub_lagged_events: self.hub_lagged_events.clone(),
             ioa_lagged_events: self.ioa_lagged_events.clone(),
             dropped_process_starts: self.dropped_process_starts.clone(),
@@ -87,6 +93,7 @@ impl EtwCollectorHub {
             kernel_process_active: Arc::new(AtomicBool::new(false)),
             dns_client_active: Arc::new(AtomicBool::new(false)),
             kernel_file_active: Arc::new(AtomicBool::new(false)),
+            kernel_audit_api_active: Arc::new(AtomicBool::new(false)),
             hub_lagged_events: Arc::new(AtomicU64::new(0)),
             ioa_lagged_events: Arc::new(AtomicU64::new(0)),
             dropped_process_starts: Arc::new(AtomicU64::new(0)),
@@ -119,10 +126,18 @@ impl EtwCollectorHub {
         self.is_active() && self.kernel_file_active.load(Ordering::SeqCst)
     }
 
+    pub fn is_kernel_audit_api_active(&self) -> bool {
+        self.is_active() && self.kernel_audit_api_active.load(Ordering::SeqCst)
+    }
+
     pub fn set_provider_status(&self, kernel_process: bool, dns_client: bool, kernel_file: bool) {
         self.kernel_process_active.store(kernel_process, Ordering::SeqCst);
         self.dns_client_active.store(dns_client, Ordering::SeqCst);
         self.kernel_file_active.store(kernel_file, Ordering::SeqCst);
+    }
+
+    pub fn set_kernel_audit_api_active(&self, active: bool) {
+        self.kernel_audit_api_active.store(active, Ordering::SeqCst);
     }
 
     fn set_gap_reason(&self, reason: String) {
@@ -189,6 +204,13 @@ impl EtwCollectorHub {
                         self.set_gap_reason("file_ios buffer capacity exceeded".to_string());
                     }
                 }
+                EtwEvent::LsassOpenProcess(lsass_ev) => {
+                    if buf.lsass_open_processes.len() < MAX_ETW_BUFFER_LEN {
+                        buf.lsass_open_processes.push(lsass_ev);
+                    } else {
+                        self.set_gap_reason("lsass_open_processes buffer capacity exceeded".to_string());
+                    }
+                }
             }
         }
     }
@@ -200,7 +222,7 @@ impl EtwCollectorHub {
         outcome: Result<EtwEvent, broadcast::error::RecvError>,
     ) -> bool {
         match outcome {
-            Ok(EtwEvent::DnsQuery(_)) => true, // already pushed directly by the ETW callback
+            Ok(EtwEvent::DnsQuery(_) | EtwEvent::LsassOpenProcess(_)) => true, // already pushed directly by the ETW callback
             Ok(event) => {
                 self.push_event(event);
                 true
@@ -359,6 +381,14 @@ impl EtwCollectorHub {
             Vec::new()
         }
     }
+
+    pub fn drain_lsass_events(&self) -> Vec<EtwLsassOpenProcess> {
+        if let Ok(mut buf) = self.buffers.lock() {
+            std::mem::take(&mut buf.lsass_open_processes)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub fn initialize_etw() -> Option<EtwSession> {
@@ -366,12 +396,14 @@ pub fn initialize_etw() -> Option<EtwSession> {
         Ok(session) => {
             let rx = session.subscribe();
             let (k_proc, dns, k_file) = session.provider_flags();
+            let k_audit = session.is_kernel_audit_api_active();
             let hub = EtwCollectorHub::global();
             hub.start_consumer(rx);
             hub.set_provider_status(k_proc, dns, k_file);
+            hub.set_kernel_audit_api_active(k_audit);
             info!(
-                "ETW real-time streaming attached to Collector Hub (kernel_process={}, dns_client={}, kernel_file={})",
-                k_proc, dns, k_file
+                "ETW real-time streaming attached to Collector Hub (kernel_process={}, dns_client={}, kernel_file={}, kernel_audit_api={})",
+                k_proc, dns, k_file, k_audit
             );
             Some(session)
         }

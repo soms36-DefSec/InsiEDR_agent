@@ -13,7 +13,10 @@ use windows::Win32::System::Diagnostics::Etw::{
     WNODE_FLAG_TRACED_GUID,
 };
 
-use crate::etw::parser::{parse_event_record, DNS_CLIENT_GUID, KERNEL_FILE_GUID, KERNEL_PROCESS_GUID};
+use crate::etw::parser::{
+    parse_event_record, DNS_CLIENT_GUID, KERNEL_AUDIT_API_CALLS_GUID, KERNEL_FILE_GUID,
+    KERNEL_PROCESS_GUID,
+};
 use crate::etw::types::EtwEvent;
 
 const SESSION_NAME_W: PCWSTR = windows::core::w!("InsiEDR-Kernel-Trace");
@@ -25,6 +28,7 @@ pub struct EtwSession {
     kernel_process_active: Arc<AtomicBool>,
     dns_client_active: Arc<AtomicBool>,
     kernel_file_active: Arc<AtomicBool>,
+    kernel_audit_api_active: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
     event_tx: broadcast::Sender<EtwEvent>,
 }
@@ -103,8 +107,8 @@ impl EtwSession {
 
         info!("ETW Kernel Session started successfully (Handle: {:?})", session_handle);
 
-        // 2. Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-File
-        let (k_proc_ok, dns_ok, k_file_ok) = unsafe {
+        // 2. Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-File, Kernel-Audit-API-Calls
+        let (k_proc_ok, dns_ok, k_file_ok, k_audit_ok) = unsafe {
             // Kernel-Process Provider (WINEVENT_KEYWORD_PROCESS=0x10 | WINEVENT_KEYWORD_IMAGE=0x40)
             let k_res = EnableTraceEx2(
                 session_handle,
@@ -155,10 +159,27 @@ impl EtwSession {
             } else {
                 info!("Enabled Microsoft-Windows-Kernel-File ETW provider");
             }
-            (k_res.0 == 0, d_res.0 == 0, f_res.0 == 0)
+
+            // Kernel-Audit-API-Calls Provider: zero-SACL OpenProcess monitoring for LSASS protection
+            let a_res = EnableTraceEx2(
+                session_handle,
+                &KERNEL_AUDIT_API_CALLS_GUID,
+                1,
+                4,
+                u64::MAX,
+                0,
+                0,
+                None,
+            );
+            if a_res.0 != 0 {
+                warn!("EnableTraceEx2 for Kernel-Audit-API-Calls returned: {:?}", a_res);
+            } else {
+                info!("Enabled Microsoft-Windows-Kernel-Audit-API-Calls ETW provider");
+            }
+            (k_res.0 == 0, d_res.0 == 0, f_res.0 == 0, a_res.0 == 0)
         };
 
-        if !k_proc_ok && !dns_ok && !k_file_ok {
+        if !k_proc_ok && !dns_ok && !k_file_ok && !k_audit_ok {
             unsafe {
                 let _ = ControlTraceW(
                     session_handle,
@@ -223,6 +244,7 @@ impl EtwSession {
             kernel_process_active: Arc::new(AtomicBool::new(k_proc_ok)),
             dns_client_active: Arc::new(AtomicBool::new(dns_ok)),
             kernel_file_active: Arc::new(AtomicBool::new(k_file_ok)),
+            kernel_audit_api_active: Arc::new(AtomicBool::new(k_audit_ok)),
             worker_handle: Some(worker_handle),
             event_tx: tx,
         })
@@ -234,6 +256,10 @@ impl EtwSession {
             self.dns_client_active.load(Ordering::SeqCst),
             self.kernel_file_active.load(Ordering::SeqCst),
         )
+    }
+
+    pub fn is_kernel_audit_api_active(&self) -> bool {
+        self.kernel_audit_api_active.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EtwEvent> {
@@ -297,10 +323,10 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
                 start.command_line = crate::core::session::query_process_command_line(start.pid).unwrap_or_default();
             }
         }
-        // DNS lookups are a few per second among thousands of file events. Through the shared broadcast
-        // channel they were dropped whenever the consumer lagged, so they go straight into the hub buffer.
-        // They are still broadcast for the IOA engine; the hub consumer skips them to avoid duplicates.
-        if let EtwEvent::DnsQuery(_) = &event {
+        // DNS lookups and LSASS OpenProcess events are rare among thousands of file events. Through the
+        // shared broadcast channel they could be dropped whenever the consumer lagged, so they go straight
+        // into the hub buffer. They are still broadcast for the IOA engine; the hub consumer skips them.
+        if matches!(event, EtwEvent::DnsQuery(_) | EtwEvent::LsassOpenProcess(_)) {
             crate::etw::hub::EtwCollectorHub::global().push_event(event.clone());
         }
         let _ = tx.send(event);

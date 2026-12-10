@@ -1,0 +1,17 @@
+{
+  "policy_version": "v1-audit-default",
+  "audit_only_mode": true,
+  "warn_timeout_secs": 30,
+  "offline_warn_fallback": "audit",
+  "rules": [
+    {
+      "id": "POL-USB-RESTRICTED",
+      "sensitivity": "restricted",
+      "channel": "usb",
+      "destination_trust": "untrusted_external",
+      "user_scope": "*",
+      "action": "warn_justify",
+      "reason": "Audit/Warn before writing restricted material to untrusted removable USB"
+    }
+  ]
+}

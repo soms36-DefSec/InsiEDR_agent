@@ -696,7 +696,10 @@ fn query_process_command_line(pid: u32) -> Option<String> {
             return None;
         }
         let words = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
-        let cmd = String::from_utf16_lossy(words).trim().to_string();
+        let cmd = String::from_utf16_lossy(words)
+            .replace('\0', "")
+            .trim()
+            .to_string();
         (!cmd.is_empty()).then_some(cmd)
     }
 }

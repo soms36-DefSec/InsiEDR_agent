@@ -1,17 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use insiedr_core::collectors::clipboard::sequence_delta;
-use insiedr_core::collectors::keystroke_biometrics::{get_or_init_state, start_keystroke_hook};
+use insiedr_core::collectors::keystroke_biometrics::{
+    get_or_init_state, set_runtime_keystroke_policy_enabled, start_keystroke_hook,
+};
 use insiedr_core::core::ipc::{NamedPipeClient, IPC_PIPE_NAME};
 use insiedr_core::core::session::{get_current_process_session_id, get_session_username};
 use std::mem;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::CloseHandle;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::ProcessStatus::K32GetProcessImageFileNameW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -39,28 +44,130 @@ fn foreground_process_name() -> Option<String> {
 }
 
 /// Asks the service, because the configuration file is readable by administrators only.
-/// Without an answer the feature stays off.
-fn keystroke_policy_from_service() -> bool {
-    for _ in 0..30 {
-        if let Ok(status) = insiedr_core::core::updater::query_service_ipc_status(IPC_PIPE_NAME) {
-            if status["ready"] == true {
-                return status["keystroke_biometrics_enabled"] == true;
+/// Returns `None` if the service is not ready yet so the broker can retry in the main loop.
+fn query_keystroke_policy_once() -> Option<bool> {
+    if let Ok(status) = insiedr_core::core::updater::query_service_ipc_status(IPC_PIPE_NAME) {
+        if status["ready"] == true {
+            return Some(status["keystroke_biometrics_enabled"] == true);
+        }
+    }
+    None
+}
+
+fn keystroke_policy_from_service() -> Option<bool> {
+    for _ in 0..5 {
+        if let Some(enabled) = query_keystroke_policy_once() {
+            return Some(enabled);
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+fn refresh_keystroke_policy_and_hook(
+    keystrokes_enabled: &mut bool,
+    hook_started: &mut bool,
+    state_arc: &std::sync::Arc<
+        std::sync::Mutex<insiedr_core::collectors::keystroke_biometrics::KeystrokeState>,
+    >,
+) {
+    if let Some(pol) = query_keystroke_policy_once() {
+        if pol != *keystrokes_enabled {
+            println!(
+                "[Broker] Keystroke biometrics policy updated: {} -> {}",
+                *keystrokes_enabled, pol
+            );
+            *keystrokes_enabled = pol;
+            set_runtime_keystroke_policy_enabled(*keystrokes_enabled);
+            if !*keystrokes_enabled {
+                if let Ok(mut s) = state_arc.lock() {
+                    s.completed_pairs.clear();
+                    s.key_down_at.clear();
+                    s.last_key_up_at = None;
+                    s.backspace_count = 0;
+                    s.total_keys = 0;
+                }
             }
         }
-        thread::sleep(Duration::from_secs(2));
     }
-    false
+    if *keystrokes_enabled && !*hook_started {
+        *hook_started = start_keystroke_hook();
+        println!(
+            "[Broker] Low-level keyboard hook installation status: {}",
+            *hook_started
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutexAcquireOutcome {
+    Acquired,
+    AlreadyExists,
+    Failed,
+}
+
+fn classify_mutex_result(create_ok: bool, last_err: u32) -> MutexAcquireOutcome {
+    if create_ok {
+        if last_err == ERROR_ALREADY_EXISTS.0 {
+            MutexAcquireOutcome::AlreadyExists
+        } else {
+            MutexAcquireOutcome::Acquired
+        }
+    } else {
+        MutexAcquireOutcome::Failed
+    }
+}
+
+fn should_reject_session(session_id: u32) -> bool {
+    session_id == 0
+}
+
+fn acquire_session_broker_mutex(session_id: u32) -> Option<HANDLE> {
+    let name = format!("Local\\InsiEDR-Broker-Session-{session_id}");
+    let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) {
+            Ok(h) => match classify_mutex_result(true, GetLastError().0) {
+                MutexAcquireOutcome::Acquired => Some(h),
+                MutexAcquireOutcome::AlreadyExists | MutexAcquireOutcome::Failed => {
+                    let _ = CloseHandle(h);
+                    None
+                }
+            },
+            Err(e) => {
+                let _ = classify_mutex_result(false, e.code().0 as u32);
+                eprintln!(
+                    "[Broker] CreateMutexW failed for session {session_id}: {e}; refusing duplicate instance."
+                );
+                None
+            }
+        }
+    }
 }
 
 fn main() {
     println!("=== InsiEDR Multi-Session User Broker (Interactive Desktop Context) ===");
 
     let session_id = get_current_process_session_id();
+    if should_reject_session(session_id) {
+        eprintln!(
+            "[Broker] Refusing to execute in Session 0 (non-interactive). insiedr-broker must run in an interactive user session (Session 1+)."
+        );
+        std::process::exit(1);
+    }
+
+    let Some(_instance_mutex) = acquire_session_broker_mutex(session_id) else {
+        println!("[Broker] Another insiedr-broker instance is already running or mutex check failed in session {session_id}; exiting.");
+        return;
+    };
+
     let username = get_session_username(session_id)
         .or_else(|| std::env::var("USERNAME").ok())
         .or_else(|| std::env::var("USER").ok())
         .unwrap_or_else(|| "DesktopUser".to_string());
-    let keystrokes_enabled = keystroke_policy_from_service();
+    let mut keystrokes_enabled = keystroke_policy_from_service().unwrap_or(false);
+    let mut hook_started = false;
+    set_runtime_keystroke_policy_enabled(keystrokes_enabled);
 
     println!(
         "[Broker] Running in interactive session {} for user: {} (keystroke_biometrics={})",
@@ -68,22 +175,33 @@ fn main() {
     );
 
     if keystrokes_enabled {
-        let hook_ok = start_keystroke_hook();
-        println!("[Broker] Low-level keyboard hook installation status: {hook_ok}");
+        hook_started = start_keystroke_hook();
+        println!("[Broker] Low-level keyboard hook installation status: {hook_started}");
     } else {
-        println!("[Broker] Keystroke biometrics disabled by default policy");
+        println!("[Broker] Keystroke biometrics awaiting service policy or disabled");
     }
 
     let state_arc = get_or_init_state();
     let mut prev_clip_seq = unsafe { GetClipboardSequenceNumber() };
     let mut last_tick = Instant::now();
+    let mut policy_check_ticks: u32 = 0;
 
     loop {
+        refresh_keystroke_policy_and_hook(&mut keystrokes_enabled, &mut hook_started, state_arc);
+
         match NamedPipeClient::connect(IPC_PIPE_NAME) {
             Ok(client) => {
                 println!("[Broker] Connected to InsiEDR Service IPC Pipe: {IPC_PIPE_NAME}");
 
                 loop {
+                    policy_check_ticks = policy_check_ticks.wrapping_add(1);
+                    if policy_check_ticks % 15 == 0 {
+                        refresh_keystroke_policy_and_hook(
+                            &mut keystrokes_enabled,
+                            &mut hook_started,
+                            state_arc,
+                        );
+                    }
                     let now = Instant::now();
                     let interval_ms = now.duration_since(last_tick).as_millis() as u64;
                     last_tick = now;
@@ -182,5 +300,31 @@ fn main() {
                 thread::sleep(Duration::from_secs(5));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn classify_mutex_result_handles_success_already_exists_and_access_denied() {
+        assert_eq!(classify_mutex_result(true, 0), MutexAcquireOutcome::Acquired);
+        assert_eq!(
+            classify_mutex_result(true, ERROR_ALREADY_EXISTS.0),
+            MutexAcquireOutcome::AlreadyExists
+        );
+        assert_eq!(
+            classify_mutex_result(false, ERROR_ACCESS_DENIED.0),
+            MutexAcquireOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn session_zero_is_rejected_by_broker_guard() {
+        assert!(should_reject_session(0));
+        assert!(!should_reject_session(1));
+        assert!(!should_reject_session(2));
     }
 }

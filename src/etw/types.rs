@@ -60,6 +60,17 @@ pub struct EtwFileIo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtwLsassOpenProcess {
+    pub source_pid: u32,
+    pub target_pid: u32,
+    pub desired_access: u32,
+    pub return_code: u32,
+    pub source_process: String,
+    pub user_sid: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum EtwEvent {
     ProcessStart(EtwProcessStart),
@@ -67,4 +78,5 @@ pub enum EtwEvent {
     ImageLoad(EtwImageLoad),
     DnsQuery(EtwDnsQuery),
     FileIo(EtwFileIo),
+    LsassOpenProcess(EtwLsassOpenProcess),
 }

@@ -55,7 +55,19 @@ extern "system" {
         p_bytes_returned: *mut u32,
     ) -> i32;
 
+    fn WTSQueryUserToken(session_id: u32, ph_token: *mut isize) -> i32;
+
     fn WTSFreeMemory(p_memory: *mut c_void);
+}
+
+#[link(name = "userenv")]
+extern "system" {
+    fn CreateEnvironmentBlock(
+        lp_environment: *mut *mut c_void,
+        h_token: isize,
+        b_inherit: i32,
+    ) -> i32;
+    fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> i32;
 }
 
 unsafe fn query_wts_string(session_id: u32, info_class: u32) -> Option<String> {
@@ -932,6 +944,18 @@ impl BrokerSessionStore {
             .filter(|p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms)
             .count()
     }
+
+    pub fn connected_session_ids(&self, now_ms: i64, stale_after_ms: i64) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .sessions
+            .values()
+            .filter(|p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms)
+            .map(|p| p.session_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
 }
 
 #[link(name = "ntdll")]
@@ -1086,4 +1110,554 @@ mod tests {
         assert_eq!(reg.resolve_at(8100, 270_000).unwrap().process_guid, svc_reuse.process_guid);
         assert_ne!(robocopy_rdp.process_guid, svc_reuse.process_guid);
     }
+
+    #[test]
+    fn broker_session_store_connected_session_ids_filters_stale_and_sorts() {
+        let mut store = BrokerSessionStore::new();
+        let now = 100_000i64;
+        store.record_activity(3, "charlie", 1.0, true, 1000, 0, now - 5_000);
+        store.record_clipboard(1, "alice", 2, Some("notepad.exe".into()), now - 25_000);
+        store.record_activity(2, "bob", 10.0, true, 1000, 0, now - 35_000);
+
+        let connected = store.connected_session_ids(now, 30_000);
+        assert_eq!(connected, vec![1, 3]);
+    }
+
+    #[test]
+    fn compute_missing_sessions_returns_uncovered_sorted() {
+        let active = vec![
+            ActiveWtsSession {
+                session_id: 2,
+                username: "bob".to_string(),
+                session_type: SessionType::Rdp,
+            },
+            ActiveWtsSession {
+                session_id: 1,
+                username: "alice".to_string(),
+                session_type: SessionType::Console,
+            },
+            ActiveWtsSession {
+                session_id: 4,
+                username: "dave".to_string(),
+                session_type: SessionType::Rdp,
+            },
+        ];
+        let mut running = std::collections::HashSet::new();
+        running.insert(2);
+
+        let missing = compute_missing_sessions(&active, &running);
+        let missing_ids: Vec<u32> = missing.iter().map(|s| s.session_id).collect();
+        assert_eq!(missing_ids, vec![1, 4]);
+    }
+
+    #[test]
+    fn broker_coverage_report_round_trips_json() {
+        let report = BrokerCoverageReport {
+            active_sessions: vec![ActiveWtsSession {
+                session_id: 1,
+                username: "alice".to_string(),
+                session_type: SessionType::Console,
+            }],
+            running_broker_sessions: vec![1],
+            running_brokers: vec![(4321, 1)],
+            missing_sessions: Vec::new(),
+            session_zero_pids: Vec::new(),
+            supervisor_privilege_unavailable: false,
+            last_supervisor_error: None,
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let parsed: BrokerCoverageReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn cooldown_for_attempt_tiered_backoff() {
+        assert_eq!(cooldown_for_attempt(0, false), std::time::Duration::from_secs(5));
+        assert_eq!(cooldown_for_attempt(1, false), std::time::Duration::from_secs(5));
+        assert_eq!(cooldown_for_attempt(2, false), std::time::Duration::from_secs(30));
+        assert_eq!(cooldown_for_attempt(5, false), std::time::Duration::from_secs(30));
+        assert_eq!(cooldown_for_attempt(1, true), std::time::Duration::from_secs(60));
+        assert_eq!(cooldown_for_attempt(4, true), std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn format_session_errors_summary_avoids_multi_session_clobbering() {
+        let mut errs = HashMap::new();
+        errs.insert(
+            2,
+            SessionSupervisorError {
+                privilege_unavailable: false,
+                message: "session 2: WTSQueryUserToken failed (Win32 error 1008)".to_string(),
+            },
+        );
+        errs.insert(
+            1,
+            SessionSupervisorError {
+                privilege_unavailable: true,
+                message: "session 1: WTSQueryUserToken failed (Win32 error 1314)".to_string(),
+            },
+        );
+        let (priv_unavail, summary) = format_session_errors_summary(&errs);
+        assert!(priv_unavail);
+        let msg = summary.unwrap();
+        assert!(msg.contains("session 1"), "{msg}");
+        assert!(msg.contains("session 2"), "{msg}");
+
+        errs.remove(&2);
+        let (priv_unavail_after, summary_after) = format_session_errors_summary(&errs);
+        assert!(priv_unavail_after);
+        assert!(summary_after.unwrap().contains("session 1"));
+
+        errs.remove(&1);
+        let (priv_unavail_clear, summary_clear) = format_session_errors_summary(&errs);
+        assert!(!priv_unavail_clear);
+        assert!(summary_clear.is_none());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokerCoverageReport {
+    pub active_sessions: Vec<ActiveWtsSession>,
+    pub running_broker_sessions: Vec<u32>,
+    pub running_brokers: Vec<(u32, u32)>,
+    pub missing_sessions: Vec<ActiveWtsSession>,
+    pub session_zero_pids: Vec<u32>,
+    pub supervisor_privilege_unavailable: bool,
+    pub last_supervisor_error: Option<String>,
+}
+
+const ERROR_PRIVILEGE_NOT_HELD_CODE: u32 = 1314;
+
+#[derive(Debug, Clone, Copy)]
+struct AttemptState {
+    last_attempt: std::time::Instant,
+    consecutive_failures: u32,
+    privilege_not_held: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SessionSupervisorError {
+    privilege_unavailable: bool,
+    message: String,
+}
+
+static SUPERVISOR_LOCK: Mutex<()> = Mutex::new(());
+static SUPERVISOR_PRIVILEGE_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_SUPERVISOR_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static SESSION_ERRORS: Mutex<Option<HashMap<u32, SessionSupervisorError>>> = Mutex::new(None);
+static LAST_ATTEMPT: Mutex<Option<HashMap<u32, AttemptState>>> = Mutex::new(None);
+
+fn cooldown_for_attempt(consecutive_failures: u32, privilege_not_held: bool) -> std::time::Duration {
+    if privilege_not_held {
+        std::time::Duration::from_secs(60)
+    } else if consecutive_failures >= 2 {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_secs(5)
+    }
+}
+
+fn format_session_errors_summary(errs: &HashMap<u32, SessionSupervisorError>) -> (bool, Option<String>) {
+    if errs.is_empty() {
+        return (false, None);
+    }
+    let any_priv = errs.values().any(|e| e.privilege_unavailable);
+    let mut keys: Vec<u32> = errs.keys().copied().collect();
+    keys.sort_unstable();
+    let joined = keys
+        .into_iter()
+        .filter_map(|k| errs.get(&k).map(|e| e.message.as_str()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    (any_priv, Some(joined))
+}
+
+fn scan_broker_processes() -> Vec<(u32, u32)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if exe.eq_ignore_ascii_case("insiedr-broker.exe") {
+                    let mut sid = 0u32;
+                    if get_process_session_id(entry.th32ProcessID, &mut sid) {
+                        found.push((entry.th32ProcessID, sid));
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
+/// Returns `(pid, session_id)` for all running `insiedr-broker.exe` processes in interactive sessions (`session_id > 0`).
+pub fn running_broker_processes() -> Vec<(u32, u32)> {
+    let mut brokers: Vec<(u32, u32)> = scan_broker_processes()
+        .into_iter()
+        .filter(|&(_, sid)| sid > 0)
+        .collect();
+    brokers.sort_by_key(|&(pid, sid)| (sid, pid));
+    brokers
+}
+
+/// Returns PIDs of any rogue `insiedr-broker.exe` processes running in Session 0.
+pub fn session_zero_broker_pids() -> Vec<u32> {
+    let mut pids: Vec<u32> = scan_broker_processes()
+        .into_iter()
+        .filter_map(|(pid, sid)| (sid == 0).then_some(pid))
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+fn sessions_with_running_broker() -> std::collections::HashSet<u32> {
+    running_broker_processes()
+        .into_iter()
+        .map(|(_, sid)| sid)
+        .collect()
+}
+
+pub fn compute_missing_sessions(
+    active: &[ActiveWtsSession],
+    running_sessions: &std::collections::HashSet<u32>,
+) -> Vec<ActiveWtsSession> {
+    let mut missing: Vec<ActiveWtsSession> = active
+        .iter()
+        .filter(|s| !running_sessions.contains(&s.session_id))
+        .cloned()
+        .collect();
+    missing.sort_by_key(|s| s.session_id);
+    missing
+}
+
+pub fn inspect_broker_coverage() -> BrokerCoverageReport {
+    let active_sessions = enumerate_active_wts_sessions();
+    let running_brokers = running_broker_processes();
+    let running_set: std::collections::HashSet<u32> =
+        running_brokers.iter().map(|&(_, sid)| sid).collect();
+    let mut running_broker_sessions: Vec<u32> = running_set.iter().copied().collect();
+    running_broker_sessions.sort_unstable();
+    let missing_sessions = compute_missing_sessions(&active_sessions, &running_set);
+    let session_zero_pids = session_zero_broker_pids();
+    let supervisor_privilege_unavailable =
+        SUPERVISOR_PRIVILEGE_UNAVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
+    let last_supervisor_error = LAST_SUPERVISOR_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    BrokerCoverageReport {
+        active_sessions,
+        running_broker_sessions,
+        running_brokers,
+        missing_sessions,
+        session_zero_pids,
+        supervisor_privilege_unavailable,
+        last_supervisor_error,
+    }
+}
+
+/// Ensures `insiedr-broker.exe` is running in every active interactive user session when the
+/// service executes in Session 0. Safe to call repeatedly; serialized against reentrancy and
+/// rate-limited per session with tiered backoff.
+pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+
+    if !is_session_zero() {
+        return;
+    }
+
+    let _reentrancy_guard = SUPERVISOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    if !broker_exe.is_file() {
+        static MISSING_BROKER_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let msg = format!(
+            "insiedr-broker.exe not found at {}",
+            broker_exe.display()
+        );
+        if !MISSING_BROKER_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[Broker-Supervisor] {msg}; interactive session broker supervision disabled."
+            );
+        }
+        *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        return;
+    }
+
+    let active = enumerate_active_wts_sessions();
+    let active_ids: HashSet<u32> = active.iter().map(|s| s.session_id).collect();
+    {
+        let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            map.retain(|sid, _| active_ids.contains(sid));
+        }
+    }
+    {
+        let mut guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(errs) = guard.as_mut() {
+            errs.retain(|sid, _| active_ids.contains(sid));
+        }
+    }
+
+    if active.is_empty() {
+        SUPERVISOR_PRIVILEGE_UNAVAILABLE.store(false, Ordering::SeqCst);
+        *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+
+    let running: HashSet<u32> = sessions_with_running_broker();
+    static PRIVILEGE_WARNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    let now = Instant::now();
+    for sess in active {
+        if running.contains(&sess.session_id) {
+            {
+                let mut guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(errs) = guard.as_mut() {
+                    errs.remove(&sess.session_id);
+                }
+            }
+            {
+                let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = guard.as_mut() {
+                    map.remove(&sess.session_id);
+                }
+            }
+            continue;
+        }
+
+        {
+            let guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.as_ref().and_then(|m| m.get(&sess.session_id)) {
+                let cooldown = cooldown_for_attempt(prev.consecutive_failures, prev.privilege_not_held);
+                if now.duration_since(prev.last_attempt) < cooldown {
+                    continue;
+                }
+            }
+        }
+
+        unsafe {
+            let mut raw_token: isize = 0;
+            if WTSQueryUserToken(sess.session_id, &mut raw_token) == 0 || raw_token == 0 {
+                let err = GetLastError().0;
+                let priv_unavail = err == ERROR_PRIVILEGE_NOT_HELD_CODE;
+                let failures = {
+                    let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    let prev_failures = map.get(&sess.session_id).map(|s| s.consecutive_failures).unwrap_or(0);
+                    let next_failures = prev_failures.saturating_add(1);
+                    map.insert(
+                        sess.session_id,
+                        AttemptState {
+                            last_attempt: now,
+                            consecutive_failures: next_failures,
+                            privilege_not_held: priv_unavail,
+                        },
+                    );
+                    next_failures
+                };
+
+                let err_msg = if priv_unavail {
+                    if !PRIVILEGE_WARNED.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "[Broker-Supervisor] WTSQueryUserToken failed for session {} (Win32 error 1314: SeTcbPrivilege missing; relying on InsiEDR-Broker scheduled task).",
+                            sess.session_id
+                        );
+                    }
+                    format!(
+                        "session {}: WTSQueryUserToken failed with Win32 error 1314 (SeTcbPrivilege missing; relying on InsiEDR-Broker scheduled task)",
+                        sess.session_id
+                    )
+                } else {
+                    if failures == 1 || failures % 10 == 0 {
+                        eprintln!(
+                            "[Broker-Supervisor] WTSQueryUserToken failed for session {} (Win32 error {}); retrying with backoff.",
+                            sess.session_id, err
+                        );
+                    }
+                    format!(
+                        "session {}: WTSQueryUserToken failed with Win32 error {}",
+                        sess.session_id, err
+                    )
+                };
+
+                let mut guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+                let errs = guard.get_or_insert_with(HashMap::new);
+                errs.insert(
+                    sess.session_id,
+                    SessionSupervisorError {
+                        privilege_unavailable: priv_unavail,
+                        message: err_msg,
+                    },
+                );
+                continue;
+            }
+            let user_token = HANDLE(raw_token as *mut c_void);
+
+            let mut env_block: *mut c_void = std::ptr::null_mut();
+            let has_env = CreateEnvironmentBlock(&mut env_block, raw_token, 0) != 0 && !env_block.is_null();
+            if !has_env {
+                let env_err = GetLastError().0;
+                eprintln!(
+                    "[Broker-Supervisor] Warning: CreateEnvironmentBlock failed for session {} (Win32 error {}); falling back to inherited environment",
+                    sess.session_id, env_err
+                );
+            }
+
+            let mut desktop_w: Vec<u16> = "winsta0\\default".encode_utf16().chain(Some(0)).collect();
+            let si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+
+            let app_w: Vec<u16> = broker_exe
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut cmd_w: Vec<u16> = format!("\"{}\"", broker_exe.display())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let work_dir_w: Option<Vec<u16>> = broker_exe.parent().map(|p| {
+                p.as_os_str()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect()
+            });
+
+            let mut flags = CREATE_NO_WINDOW;
+            if has_env {
+                flags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+
+            let created = CreateProcessAsUserW(
+                user_token,
+                PCWSTR(app_w.as_ptr()),
+                PWSTR(cmd_w.as_mut_ptr()),
+                None,
+                None,
+                false,
+                flags,
+                if has_env { Some(env_block as *const c_void) } else { None },
+                work_dir_w.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
+                &si,
+                &mut pi,
+            );
+
+            if has_env {
+                let _ = DestroyEnvironmentBlock(env_block);
+            }
+            let _ = CloseHandle(user_token);
+
+            match created {
+                Ok(()) => {
+                    let _ = CloseHandle(pi.hThread);
+                    let _ = CloseHandle(pi.hProcess);
+                    {
+                        let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(HashMap::new);
+                        map.insert(
+                            sess.session_id,
+                            AttemptState {
+                                last_attempt: now,
+                                consecutive_failures: 0,
+                                privilege_not_held: false,
+                            },
+                        );
+                    }
+                    {
+                        let mut guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(errs) = guard.as_mut() {
+                            errs.remove(&sess.session_id);
+                        }
+                    }
+                    println!(
+                        "[Broker-Supervisor] Launched insiedr-broker.exe in interactive session {} (user '{}', PID {})",
+                        sess.session_id, sess.username, pi.dwProcessId
+                    );
+                }
+                Err(e) => {
+                    {
+                        let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(HashMap::new);
+                        let prev_failures = map.get(&sess.session_id).map(|s| s.consecutive_failures).unwrap_or(0);
+                        map.insert(
+                            sess.session_id,
+                            AttemptState {
+                                last_attempt: now,
+                                consecutive_failures: prev_failures.saturating_add(1),
+                                privilege_not_held: false,
+                            },
+                        );
+                    }
+                    {
+                        let mut guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+                        let errs = guard.get_or_insert_with(HashMap::new);
+                        errs.insert(
+                            sess.session_id,
+                            SessionSupervisorError {
+                                privilege_unavailable: false,
+                                message: format!(
+                                    "session {}: CreateProcessAsUserW failed: {e}",
+                                    sess.session_id
+                                ),
+                            },
+                        );
+                    }
+                    eprintln!(
+                        "[Broker-Supervisor] Failed launching insiedr-broker.exe in session {}: {e}",
+                        sess.session_id
+                    );
+                }
+            }
+        }
+    }
+
+    let (any_priv_unavail, summary_err) = {
+        let guard = SESSION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(format_session_errors_summary)
+            .unwrap_or((false, None))
+    };
+    SUPERVISOR_PRIVILEGE_UNAVAILABLE.store(any_priv_unavail, Ordering::SeqCst);
+    *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = summary_err;
 }

@@ -7,6 +7,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -19,6 +20,8 @@ const EVT_QUERY_FORWARD_DIRECTION: u32 = 0x100;
 const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
 const EVT_RENDER_EVENT_XML: u32 = 1;
 const EVT_CHANNEL_CONFIG_ENABLED: u32 = 0;
+const EVT_VAR_TYPE_BOOLEAN: u32 = 13;
+const ERROR_ACCESS_DENIED: u32 = 5;
 
 type EnumPrintersFn = unsafe extern "system" fn(
     flags: u32,
@@ -32,6 +35,9 @@ type EnumPrintersFn = unsafe extern "system" fn(
 type EvtOpenChannelConfigFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
 type EvtGetChannelConfigPropertyFn =
     unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut EvtVariant, *mut u32) -> i32;
+type EvtSetChannelConfigPropertyFn =
+    unsafe extern "system" fn(*mut c_void, u32, u32, *const EvtVariant) -> i32;
+type EvtSaveChannelConfigFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type EvtQueryFn =
     unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> *mut c_void;
 type EvtNextFn = unsafe extern "system" fn(
@@ -57,6 +63,8 @@ type EvtCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
 struct PrintWevtApi {
     open_cfg: EvtOpenChannelConfigFn,
     get_cfg: EvtGetChannelConfigPropertyFn,
+    set_cfg: Option<EvtSetChannelConfigPropertyFn>,
+    save_cfg: Option<EvtSaveChannelConfigFn>,
     query: EvtQueryFn,
     next: EvtNextFn,
     render: EvtRenderFn,
@@ -93,6 +101,8 @@ fn print_wevt_api() -> Result<PrintWevtApi, String> {
             }
             let p_open_cfg = GetProcAddress(h_mod, b"EvtOpenChannelConfig\0".as_ptr());
             let p_get_cfg = GetProcAddress(h_mod, b"EvtGetChannelConfigProperty\0".as_ptr());
+            let p_set_cfg = GetProcAddress(h_mod, b"EvtSetChannelConfigProperty\0".as_ptr());
+            let p_save_cfg = GetProcAddress(h_mod, b"EvtSaveChannelConfig\0".as_ptr());
             let p_query = GetProcAddress(h_mod, b"EvtQuery\0".as_ptr());
             let p_next = GetProcAddress(h_mod, b"EvtNext\0".as_ptr());
             let p_render = GetProcAddress(h_mod, b"EvtRender\0".as_ptr());
@@ -109,6 +119,8 @@ fn print_wevt_api() -> Result<PrintWevtApi, String> {
             Ok(PrintWevtApi {
                 open_cfg: std::mem::transmute(p_open_cfg),
                 get_cfg: std::mem::transmute(p_get_cfg),
+                set_cfg: (!p_set_cfg.is_null()).then(|| std::mem::transmute(p_set_cfg)),
+                save_cfg: (!p_save_cfg.is_null()).then(|| std::mem::transmute(p_save_cfg)),
                 query: std::mem::transmute(p_query),
                 next: std::mem::transmute(p_next),
                 render: std::mem::transmute(p_render),
@@ -191,9 +203,30 @@ struct PrintMonitorState {
 }
 
 static GLOBAL_PRINT_STATE: OnceLock<Mutex<PrintMonitorState>> = OnceLock::new();
+static PRINT_ENABLE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 fn print_state() -> &'static Mutex<PrintMonitorState> {
     GLOBAL_PRINT_STATE.get_or_init(|| Mutex::new(PrintMonitorState::default()))
+}
+
+/// Attempts once per process to enable `Microsoft-Windows-PrintService/Operational`.
+unsafe fn try_enable_print_operational_channel(
+    set_cfg: EvtSetChannelConfigPropertyFn,
+    save_cfg: EvtSaveChannelConfigFn,
+    h_cfg: *mut c_void,
+) -> Result<(), (u32, &'static str)> {
+    let enable_prop = EvtVariant {
+        u_val: 1,
+        count: 0,
+        type_id: EVT_VAR_TYPE_BOOLEAN,
+    };
+    if set_cfg(h_cfg, EVT_CHANNEL_CONFIG_ENABLED, 0, &enable_prop) == 0 {
+        return Err((GetLastError(), "EvtSetChannelConfigProperty"));
+    }
+    if save_cfg(h_cfg, 0) == 0 {
+        return Err((GetLastError(), "EvtSaveChannelConfig"));
+    }
+    Ok(())
 }
 
 pub fn classify_printer_kind(name: &str, port: &str, driver: &str, attributes: u32) -> &'static str {
@@ -531,8 +564,31 @@ fn read_print_operational_log_with_spool(
             &mut prop,
             &mut prop_used,
         );
+        let mut enabled = ok_prop != 0 && (prop.u_val & 0xFFFF_FFFF) != 0;
+        if !enabled {
+            if let (Some(set_cfg), Some(save_cfg)) = (api.set_cfg, api.save_cfg) {
+                if !PRINT_ENABLE_ATTEMPTED.swap(true, Ordering::SeqCst) {
+                    match try_enable_print_operational_channel(set_cfg, save_cfg, h_cfg) {
+                        Ok(()) => {
+                            enabled = true;
+                        }
+                        Err((win_err, step)) => {
+                            if win_err == ERROR_ACCESS_DENIED {
+                                eprintln!(
+                                    "[print-monitor] Insufficient privileges to enable Microsoft-Windows-PrintService/Operational (Win32 {win_err} at {step}); continuing with unprivileged fallback"
+                                );
+                            } else {
+                                eprintln!(
+                                    "[print-monitor] Failed to enable Microsoft-Windows-PrintService/Operational (Win32 {win_err} at {step})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _ = (api.close)(h_cfg);
-        if ok_prop == 0 || (prop.u_val & 0xFFFF_FFFF) == 0 {
+        if !enabled {
             return Err("Microsoft-Windows-PrintService/Operational log is disabled".to_string());
         }
 
@@ -765,7 +821,8 @@ mod tests {
 
     #[test]
     fn print_collector_reports_honest_availability_or_events() {
-        let res = PrintMonitorCollector::new().collect();
+        let collector = PrintMonitorCollector::new();
+        let res = collector.collect();
         assert_eq!(res.name, "print-monitor");
         assert!(res.success);
         assert!(res.metrics.get("printers_installed").is_some());
@@ -775,6 +832,30 @@ mod tests {
                 Some("unavailable")
             );
             assert!(res.metrics.get("print_jobs_submitted").is_some_and(|v| v.is_null()));
+            assert!(res.metrics.get("print_jobs_completed").is_some_and(|v| v.is_null()));
+            assert!(res.metrics.get("print_jobs_canceled").is_some_and(|v| v.is_null()));
+        } else {
+            assert_eq!(
+                res.metrics.get("print_operational_log_enabled").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+            assert_eq!(
+                res.metrics.get("print_jobs_status").and_then(|v| v.as_str()),
+                Some("available")
+            );
+            assert!(res.metrics.get("print_jobs_submitted").and_then(|v| v.as_u64()).is_some());
         }
+
+        // Second call must remain idempotent and never panic.
+        let res2 = collector.collect();
+        assert_eq!(res2.name, "print-monitor");
+        assert!(res2.success);
+    }
+
+    #[test]
+    fn print_wevt_api_loads_channel_config_mutators() {
+        let api = print_wevt_api().expect("wevtapi.dll should load on Windows");
+        assert!(api.set_cfg.is_some());
+        assert!(api.save_cfg.is_some());
     }
 }

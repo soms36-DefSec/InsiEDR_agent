@@ -80,12 +80,83 @@ const STOP_SENDER_WAIT: Duration = Duration::from_secs(5);
 const STOP_RUNTIME_WAIT: Duration = Duration::from_secs(2);
 const START_WAIT_HINT_MS: u32 = 60_000;
 const STOP_WAIT_HINT_MS: u32 = 30_000;
+const BROKER_STALE_AFTER_MS: i64 = 30_000;
 
 static SCM_MANAGED: AtomicBool = AtomicBool::new(false);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 static SCM_STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
 const CONFIG_SEAL_DELAY: Duration = Duration::from_secs(600);
 static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
+static BROKER_CHECK_IN_FLIGHT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn broker_check_in_flight() -> &'static Arc<AtomicBool> {
+    BROKER_CHECK_IN_FLIGHT.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+
+struct BrokerCheckGuard(Arc<AtomicBool>);
+
+impl Drop for BrokerCheckGuard {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+fn spawn_broker_supervision_check(
+    broker_exe: &std::path::Path,
+    in_flight: &Arc<AtomicBool>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    if in_flight
+        .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = BrokerCheckGuard(in_flight.clone());
+    let exe = broker_exe.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        insiedr_core::core::session::ensure_interactive_brokers_running(&exe);
+    });
+}
+
+fn build_status_query_response(keystroke_biometrics_enabled: bool) -> serde_json::Value {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let coverage = insiedr_core::core::session::inspect_broker_coverage();
+    let active_interactive_sessions: Vec<u32> = coverage
+        .active_sessions
+        .iter()
+        .map(|s| s.session_id)
+        .collect();
+    let connected_broker_sessions = insiedr_core::core::session::BrokerSessionStore::global()
+        .lock()
+        .map(|store| store.connected_session_ids(now_ms, BROKER_STALE_AFTER_MS))
+        .unwrap_or_default();
+
+    serde_json::json!({
+        "ok": true,
+        "ready": SERVICE_READY.load(AtomicOrdering::SeqCst),
+        "service": SERVICE_NAME,
+        "version": AGENT_VERSION,
+        "pid": std::process::id(),
+        "scm_managed": SCM_MANAGED.load(AtomicOrdering::SeqCst),
+        "health": health::signals()
+            .evaluate(now_ms, false, false, false)
+            .as_str(),
+        "etw_active": insiedr_core::etw::EtwCollectorHub::global().is_active(),
+        "keystroke_biometrics_enabled": keystroke_biometrics_enabled,
+        "service_session_id": insiedr_core::core::session::get_current_process_session_id(),
+        "active_interactive_sessions": active_interactive_sessions,
+        "running_broker_sessions": coverage.running_broker_sessions,
+        "connected_broker_sessions": connected_broker_sessions,
+        "session_zero_broker_pids": coverage.session_zero_pids,
+        "supervisor_privilege_unavailable": coverage.supervisor_privilege_unavailable,
+        "broker_supervisor_error": coverage.last_supervisor_error,
+    })
+}
 
 fn get_process_memory_mb() -> Option<f32> {
     unsafe {
@@ -339,11 +410,18 @@ fn init_spooler_and_window(
 }
 
 fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
+    let (enabled_privs, failed_privs) = insiedr_core::core::privileges::enable_core_edr_privileges();
+    if !enabled_privs.is_empty() {
+        println!("[Privileges] Enabled: {}", enabled_privs.join(", "));
+    }
+    for (priv_name, err) in &failed_privs {
+        eprintln!("[Privileges] Note: {priv_name} unavailable ({err})");
+    }
     let config = AgentConfig::load()?;
     let (_spooler, epoch, boot_gen, _, _) = init_spooler_and_window(&config)?;
     println!(
-        "insiedr-service {AGENT_VERSION} ready (spool={}, epoch={epoch}, boot_gen={boot_gen})",
-        config.spool_db_path
+        "insiedr-service {AGENT_VERSION} ready (spool={}, epoch={epoch}, boot_gen={boot_gen}, keystroke_biometrics_enabled={})",
+        config.spool_db_path, config.keystroke_biometrics_enabled
     );
     Ok(())
 }
@@ -478,6 +556,91 @@ fn lock_window(window: &Mutex<ServiceWindow>) -> MutexGuard<'_, ServiceWindow> {
     window.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn format_once_collector_summary(result: &CollectorResult) -> String {
+    let is_logon = result.name == "logon" || result.name == "logon-monitor";
+    let coverage = result
+        .metrics
+        .get("coverage_status")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            if is_logon {
+                result
+                    .metrics
+                    .get("security_log_status")
+                    .and_then(|v| v.as_str())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            result
+                .metrics
+                .get("print_jobs_status")
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("-");
+
+    let sanitize = |s: &str| s.replace(['\r', '\n'], " ");
+
+    let mut details = Vec::new();
+    if result.name == "usn-monitor" {
+        if let Some(volumes_read) = result.metrics.get("volumes_read").filter(|v| !v.is_null()) {
+            details.push(format!("volumes_read={}", sanitize(&volumes_read.to_string())));
+        }
+        if let Some(errors) = result.metrics.get("errors").filter(|v| !v.is_null()) {
+            details.push(format!("errors={}", sanitize(&errors.to_string())));
+        }
+    }
+    if is_logon {
+        if let Some(err) = result.metrics.get("security_log_error").filter(|v| !v.is_null()) {
+            let text = err
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            details.push(format!("security_log_error={}", sanitize(&text)));
+        }
+    }
+    if let Some(reason) = result.metrics.get("availability_reason").filter(|v| !v.is_null()) {
+        let text = reason
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| reason.to_string());
+        details.push(format!("availability_reason={}", sanitize(&text)));
+    }
+    if let Some(reason) = result.metrics.get("reason").filter(|v| !v.is_null()) {
+        let text = reason
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| reason.to_string());
+        details.push(format!("reason={}", sanitize(&text)));
+    }
+    if let Some(err) = result.error.as_ref() {
+        details.push(format!(
+            "error={}:{}",
+            sanitize(&err.error_type),
+            sanitize(&err.message)
+        ));
+    }
+
+    let detail = if details.is_empty() {
+        "-".to_string()
+    } else {
+        details.join(" ")
+    };
+
+    format!(
+        "{}: status={} success={} exact={} partial={} elevated={} coverage={} detail={}",
+        result.name,
+        result.status,
+        result.success,
+        result.quality.exact,
+        result.quality.partial,
+        result.quality.elevated,
+        coverage,
+        detail
+    )
+}
+
 fn ingest_collector_outcome(
     ctx: &CycleContext,
     id: CollectorId,
@@ -489,6 +652,78 @@ fn ingest_collector_outcome(
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         CollectorResult::failed(id.as_str(), now, "CollectorPanic", message, QualityFlags::default())
     });
+    if ctx.once_mode {
+        if id == CollectorId::LsassMonitor {
+            if let Ok(json) = serde_json::to_string(&result) {
+                println!("[Once] lsass-monitor: {json}");
+            }
+        } else {
+            println!("[Once] {}", format_once_collector_summary(&result));
+        }
+    }
+    if id == CollectorId::LsassMonitor {
+        if result.status == "critical" {
+            let severity = result
+                .metrics
+                .get("severity")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let events = result.metrics.get("events").and_then(|v| v.as_array());
+            let suspicious_events: Vec<&serde_json::Value> = events
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|ev| ev.get("suspicious").and_then(|v| v.as_bool()).unwrap_or(false))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let log_finding = |ev: Option<&serde_json::Value>| {
+                let suspicious = ev
+                    .and_then(|e| e.get("suspicious").and_then(|v| v.as_bool()))
+                    .or_else(|| {
+                        result
+                            .metrics
+                            .get("credential_dumping_suspected")
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(true);
+                let win_event_id = ev
+                    .and_then(|e| e.get("win_event_id").and_then(|v| v.as_u64()))
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let incident_id = ev
+                    .and_then(|e| e.get("incident_id").and_then(|v| v.as_str()))
+                    .unwrap_or("unknown");
+                let source_process = ev
+                    .and_then(|e| e.get("source_process").and_then(|v| v.as_str()))
+                    .unwrap_or("unknown");
+                let target_object = ev
+                    .and_then(|e| e.get("target_object").and_then(|v| v.as_str()))
+                    .unwrap_or("lsass.exe");
+                let access_mask = ev
+                    .and_then(|e| e.get("access_mask").and_then(|v| v.as_str()))
+                    .unwrap_or("unknown");
+                println!(
+                    "[LSASS-Alert] status={} severity={} suspicious={} win_event_id={} incident_id={} source_process={} target_object={} access_mask={}",
+                    result.status,
+                    severity,
+                    suspicious,
+                    win_event_id,
+                    incident_id,
+                    source_process,
+                    target_object,
+                    access_mask
+                );
+            };
+            if suspicious_events.is_empty() {
+                log_finding(events.and_then(|arr| arr.first()));
+            } else {
+                for ev in suspicious_events {
+                    log_finding(Some(ev));
+                }
+            }
+        }
+    }
     ingest_result(ctx, id, &result);
 }
 
@@ -580,6 +815,7 @@ struct CycleContext {
     stop: watch::Receiver<bool>,
     config: AgentConfig,
     sender: mpsc::Sender<SenderCommand>,
+    once_mode: bool,
     /// Events of the running cycle, not yet in the spool.
     outbox: Mutex<Vec<CollectorResult>>,
 }
@@ -746,6 +982,144 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
     flush_events(ctx);
 }
 
+/// Idempotently enables the specified Windows Event Log channel via `wevtapi.dll`.
+/// Returns `Ok(true)` if newly enabled, `Ok(false)` if already enabled,
+/// or `Err` if unavailable or unprivileged (e.g., `ERROR_ACCESS_DENIED`).
+fn ensure_event_log_channel_enabled(channel_name: &str) -> Result<bool, String> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const EVT_CHANNEL_CONFIG_ENABLED: u32 = 0;
+    const EVT_VAR_TYPE_BOOLEAN: u32 = 13;
+
+    #[repr(C)]
+    struct EvtVariant {
+        u_val: u64,
+        count: u32,
+        type_id: u32,
+    }
+
+    type EvtOpenChannelConfigFn =
+        unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
+    type EvtGetChannelConfigPropertyFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut EvtVariant, *mut u32) -> i32;
+    type EvtSetChannelConfigPropertyFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *const EvtVariant) -> i32;
+    type EvtSaveChannelConfigFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type EvtCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn FreeLibrary(h_lib_module: isize) -> i32;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+        fn GetLastError() -> u32;
+    }
+
+    struct LibGuard(isize);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    struct EvtHandleGuard(*mut c_void, EvtCloseFn);
+    impl Drop for EvtHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    (self.1)(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let dll_w: Vec<u16> = "wevtapi.dll\0".encode_utf16().collect();
+        let h_mod = LoadLibraryW(dll_w.as_ptr());
+        if h_mod == 0 {
+            return Err("wevtapi.dll unavailable".to_string());
+        }
+        let _lib = LibGuard(h_mod);
+
+        let p_open = GetProcAddress(h_mod, b"EvtOpenChannelConfig\0".as_ptr());
+        let p_get = GetProcAddress(h_mod, b"EvtGetChannelConfigProperty\0".as_ptr());
+        let p_set = GetProcAddress(h_mod, b"EvtSetChannelConfigProperty\0".as_ptr());
+        let p_save = GetProcAddress(h_mod, b"EvtSaveChannelConfig\0".as_ptr());
+        let p_close = GetProcAddress(h_mod, b"EvtClose\0".as_ptr());
+        if p_open.is_null()
+            || p_get.is_null()
+            || p_set.is_null()
+            || p_save.is_null()
+            || p_close.is_null()
+        {
+            return Err("wevtapi.dll channel config exports missing".to_string());
+        }
+
+        let evt_open: EvtOpenChannelConfigFn = std::mem::transmute(p_open);
+        let evt_get: EvtGetChannelConfigPropertyFn = std::mem::transmute(p_get);
+        let evt_set: EvtSetChannelConfigPropertyFn = std::mem::transmute(p_set);
+        let evt_save: EvtSaveChannelConfigFn = std::mem::transmute(p_save);
+        let evt_close: EvtCloseFn = std::mem::transmute(p_close);
+
+        let channel_w: Vec<u16> = channel_name
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let h_cfg = evt_open(ptr::null_mut(), channel_w.as_ptr(), 0);
+        if h_cfg.is_null() {
+            return Err(format!("EvtOpenChannelConfig failed (err={})", GetLastError()));
+        }
+        let _cfg = EvtHandleGuard(h_cfg, evt_close);
+
+        let mut prop = EvtVariant {
+            u_val: 0,
+            count: 0,
+            type_id: 0,
+        };
+        let mut used: u32 = 0;
+        if evt_get(
+            h_cfg,
+            EVT_CHANNEL_CONFIG_ENABLED,
+            0,
+            std::mem::size_of::<EvtVariant>() as u32,
+            &mut prop,
+            &mut used,
+        ) == 0
+        {
+            return Err(format!(
+                "EvtGetChannelConfigProperty failed (err={})",
+                GetLastError()
+            ));
+        }
+
+        if prop.u_val != 0 {
+            return Ok(false);
+        }
+
+        let enable_val = EvtVariant {
+            u_val: 1,
+            count: 0,
+            type_id: EVT_VAR_TYPE_BOOLEAN,
+        };
+        if evt_set(h_cfg, EVT_CHANNEL_CONFIG_ENABLED, 0, &enable_val) == 0 {
+            return Err(format!(
+                "EvtSetChannelConfigProperty failed (err={})",
+                GetLastError()
+            ));
+        }
+        if evt_save(h_cfg, 0) == 0 {
+            return Err(format!("EvtSaveChannelConfig failed (err={})", GetLastError()));
+        }
+
+        Ok(true)
+    }
+}
+
 async fn run_sensor_runtime(
     scm_managed: bool,
     once_mode: bool,
@@ -754,9 +1128,38 @@ async fn run_sensor_runtime(
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
     println!("=== InsiEDR Enterprise Agent v{} ({}) ===", AGENT_VERSION, if scm_managed { "SCM Service" } else { "Console" });
 
-    // 0. Enable Windows Enterprise EDR Privileges (SeDebugPrivilege, SeSecurityPrivilege, SeBackupPrivilege)
-    insiedr_core::core::privileges::enable_core_edr_privileges();
-    println!("[Privileges] Windows SeDebugPrivilege, SeSecurityPrivilege & SeBackupPrivilege enabled");
+    // 0. Enable Windows Enterprise EDR Privileges (SeDebugPrivilege, SeSecurityPrivilege, SeBackupPrivilege, etc.)
+    let (enabled_privs, failed_privs) = insiedr_core::core::privileges::enable_core_edr_privileges();
+    if !enabled_privs.is_empty() {
+        println!("[Privileges] Enabled: {}", enabled_privs.join(", "));
+    }
+    for (priv_name, err) in &failed_privs {
+        eprintln!("[Privileges] Note: {priv_name} unavailable ({err})");
+    }
+
+    // 0b. Ensure Object Access auditing (Kernel Object / Handle Manipulation) is active for LSASS Security 4656/4663
+    if let Err(e) = insiedr_core::core::privileges::ensure_object_access_auditing_enabled() {
+        eprintln!("[AuditPolicy] Note: Object Access auditing not configured ({e}); ETW Kernel-Audit-API-Calls will provide LSASS coverage if active");
+    } else {
+        println!("[AuditPolicy] Windows Object Access auditing (Kernel Object / Handle Manipulation) active");
+    }
+    if let Err(e) = insiedr_core::core::privileges::ensure_security_log_auditing_enabled() {
+        eprintln!("[AuditPolicy] Note: Logon/Process Creation auditing not configured ({e})");
+    } else {
+        println!("[AuditPolicy] Windows Security auditing (Logon, Credential Validation, Process Creation) active");
+    }
+
+    // 0c. Ensure Microsoft-Windows-WMI-Activity/Operational and Microsoft-Windows-PrintService/Operational channels are enabled
+    match ensure_event_log_channel_enabled("Microsoft-Windows-WMI-Activity/Operational") {
+        Ok(true) => println!("[WmiActivity] Enabled Microsoft-Windows-WMI-Activity/Operational event log channel"),
+        Ok(false) => println!("[WmiActivity] Microsoft-Windows-WMI-Activity/Operational event log channel active"),
+        Err(e) => eprintln!("[WmiActivity] Note: Microsoft-Windows-WMI-Activity/Operational channel not enabled ({e}); wmi-activity collector may report unsupported"),
+    }
+    match ensure_event_log_channel_enabled("Microsoft-Windows-PrintService/Operational") {
+        Ok(true) => println!("[Print] Enabled Microsoft-Windows-PrintService/Operational event log channel"),
+        Ok(false) => println!("[Print] Microsoft-Windows-PrintService/Operational event log channel active"),
+        Err(e) => eprintln!("[Print] Note: Microsoft-Windows-PrintService/Operational channel not enabled ({e}); print-monitor collector may report unsupported"),
+    }
 
     // 1. Enforce Resource Governor (Max 3.00% CPU via Windows Job Object hard cap)
     if let Err(e) = set_cpu_rate_cap(300) {
@@ -767,6 +1170,9 @@ async fn run_sensor_runtime(
 
     let config = AgentConfig::load()?;
     AgentConfig::set_shared(&config);
+    insiedr_core::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(
+        config.keystroke_biometrics_enabled,
+    );
     let production_config = std::path::PathBuf::from(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
     if !once_mode && config.active_config_path().as_ref() == Some(&production_config) {
         tokio::spawn(async move {
@@ -788,11 +1194,13 @@ async fn run_sensor_runtime(
     println!("[Config] Collection: {}s", config.collection_interval_secs);
     println!("[Config] Autonomous: {}", if config.autonomous_containment_enabled { "ACTIVE (Containment Enabled)" } else { "AUDIT ONLY (Dry-Run Mode)" });
 
-    // Enforce Service DACL anti-tamper protection if running as a Windows Service
-    if let Err(e) = insiedr_core::core::defense::harden_service_dacl("InsiEDR") {
-        eprintln!("[Defense] Note: DACL hardening skipped (not running as InsiEDR service or insufficient access): {e}");
-    } else {
-        println!("[Defense] Anti-tamper DACL enforced for InsiEDR Service");
+    // Enforce Service DACL anti-tamper protection only when running as an SCM-managed Windows Service
+    if scm_managed {
+        if let Err(e) = insiedr_core::core::defense::harden_service_dacl("InsiEDR") {
+            eprintln!("[Defense] Note: DACL hardening skipped (not running as InsiEDR service or insufficient access): {e}");
+        } else {
+            println!("[Defense] Anti-tamper DACL enforced for InsiEDR Service");
+        }
     }
 
     // Resolve real LAN IP for fleet-management heartbeat (server-side agent table)
@@ -807,7 +1215,24 @@ async fn run_sensor_runtime(
     ));
     let _etw_session = insiedr_core::etw::initialize_etw();
     if let Some(ref session) = _etw_session {
-        println!("[ETW] Real-time Kernel ETW Session active with Autonomous IOA Engine");
+        let (k_proc, dns, k_file) = session.provider_flags();
+        let k_audit = session.is_kernel_audit_api_active();
+        if k_proc && dns && k_file && k_audit {
+            println!(
+                "[ETW] Real-time Kernel ETW Session active with Autonomous IOA Engine (kernel_process={}, dns_client={}, kernel_file={}, kernel_audit_api={})",
+                k_proc, dns, k_file, k_audit
+            );
+        } else {
+            println!(
+                "[ETW] Real-time Kernel ETW Session partial with Autonomous IOA Engine (kernel_process={}, dns_client={}, kernel_file={}, kernel_audit_api={})",
+                k_proc, dns, k_file, k_audit
+            );
+        }
+        if k_audit {
+            println!("[ETW] Microsoft-Windows-Kernel-Audit-API-Calls: active");
+        } else {
+            eprintln!("[ETW] Microsoft-Windows-Kernel-Audit-API-Calls: unavailable (EnableTraceEx2 failed; requires Administrator/SYSTEM privileges)");
+        }
         let rx = session.subscribe();
         let engine_clone = autonomous_engine.clone();
         tokio::spawn(async move {
@@ -819,18 +1244,45 @@ async fn run_sensor_runtime(
             .await;
         });
     } else {
-        println!("[ETW] Running in user-mode snapshot baseline mode");
+        eprintln!(
+            "[ETW] ETW Kernel Session unavailable (kernel_process=false, dns_client=false, kernel_file=false, kernel_audit_api=false); running in user-mode snapshot baseline mode"
+        );
+        eprintln!(
+            "[ETW] Microsoft-Windows-Kernel-Audit-API-Calls: unavailable (ETW kernel session did not start)"
+        );
+    }
+    if once_mode {
+        if let Some(ref session) = _etw_session {
+            let (k_proc, dns, k_file) = session.provider_flags();
+            let k_audit = session.is_kernel_audit_api_active();
+            let status = if k_proc && dns && k_file && k_audit {
+                "success"
+            } else if k_proc || dns || k_file || k_audit {
+                "partial"
+            } else {
+                "unsupported"
+            };
+            println!(
+                "[Once] etw: status={status} kernel_process={k_proc} dns_client={dns} kernel_file={k_file} kernel_audit_api={k_audit}"
+            );
+        } else {
+            println!(
+                "[Once] etw: status=unsupported kernel_process=false dns_client=false kernel_file=false kernel_audit_api=false"
+            );
+        }
     }
 
     // 3. Session 0 IPC Named Pipe Server (create first pipe instance synchronously before reporting SERVICE_RUNNING)
     // Run the blocking ConnectNamedPipe accept loop on a dedicated OS thread rather than
     // `tokio::task::spawn_blocking`, so Tokio runtime drop on `--once`/service stop cannot hang.
-    let keystrokes_policy_enabled = config.keystroke_biometrics_enabled;
+    let keystrokes_policy_flag =
+        insiedr_core::collectors::keystroke_biometrics::runtime_keystroke_policy_flag().clone();
     // Another program holding the name must not stop collection, so the accept loop keeps trying.
     let initial_pipe_server =
         insiedr_core::core::ipc::NamedPipeServer::create_first(insiedr_core::core::ipc::IPC_PIPE_NAME)
             .map_err(|e| eprintln!("[IPC] Pipe not available yet, possibly held by another program: {e}"))
             .ok();
+    let initial_pipe_active = initial_pipe_server.is_some();
     let pipe_shutdown_rx = shutdown_rx.clone();
     std::thread::Builder::new()
         .name("insiedr-ipc-accept".to_string())
@@ -904,6 +1356,7 @@ async fn run_sensor_runtime(
                         // Before this instance can close: without any instance the name is free to take.
                         next_server =
                             insiedr_core::core::ipc::NamedPipeServer::create(insiedr_core::core::ipc::IPC_PIPE_NAME).ok();
+                        let keystrokes_policy_flag = keystrokes_policy_flag.clone();
                         std::thread::spawn(move || {
                             while let Ok(msg_bytes) = server.read_message() {
                                 if let Ok(msg_str) = std::str::from_utf8(&msg_bytes) {
@@ -911,19 +1364,9 @@ async fn run_sensor_runtime(
                                         let src = val.get("source").and_then(|s| s.as_str());
                                         match src {
                                             Some("insiedr-status-query") => {
-                                                let status_resp = serde_json::json!({
-                                                    "ok": true,
-                                                    "ready": SERVICE_READY.load(AtomicOrdering::SeqCst),
-                                                    "service": SERVICE_NAME,
-                                                    "version": AGENT_VERSION,
-                                                    "pid": std::process::id(),
-                                                    "scm_managed": SCM_MANAGED.load(AtomicOrdering::SeqCst),
-                                                    "health": health::signals()
-                                                        .evaluate(chrono::Utc::now().timestamp_millis(), false, false, false)
-                                                        .as_str(),
-                                                    "etw_active": insiedr_core::etw::EtwCollectorHub::global().is_active(),
-                                                    "keystroke_biometrics_enabled": keystrokes_policy_enabled,
-                                                });
+                                                let status_resp = build_status_query_response(
+                                                    keystrokes_policy_flag.load(AtomicOrdering::SeqCst),
+                                                );
                                                 let _ = server.write_message(status_resp.to_string().as_bytes());
                                             }
                                             Some("insiedr-amsi-provider") => {
@@ -984,7 +1427,7 @@ async fn run_sensor_runtime(
                                                 }
                                             }
                                             Some("insiedr-broker-keystrokes") => {
-                                                if !keystrokes_policy_enabled {
+                                                if !keystrokes_policy_flag.load(AtomicOrdering::SeqCst) {
                                                     continue;
                                                 }
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "keystrokes") {
@@ -1106,7 +1549,9 @@ async fn run_sensor_runtime(
         Arc::new(NetworkCollector::new()),
         Arc::new(UsbDeviceCollector::new()),
         Arc::new(BrowserHistoryCollector::new()),
-        Arc::new(KeystrokeBiometricsCollector::with_enabled(config.keystroke_biometrics_enabled)),
+        Arc::new(KeystrokeBiometricsCollector::with_shared_policy_flag(
+            insiedr_core::collectors::keystroke_biometrics::runtime_keystroke_policy_flag().clone(),
+        )),
         Arc::new(ActivityCollector::new()),
         Arc::new(ClipboardCollector::new()),
         Arc::new(NamedPipeCollector::new()),
@@ -1154,6 +1599,17 @@ async fn run_sensor_runtime(
     if scm_managed {
         update_scm_status(SERVICE_RUNNING, 0, 0, true);
     }
+    let supervise_brokers = !once_mode && insiedr_core::core::session::is_session_zero();
+    let broker_exe = supervise_brokers
+        .then(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("insiedr-broker.exe")))
+        })
+        .flatten();
+    if let Some(ref exe) = broker_exe {
+        spawn_broker_supervision_check(exe, broker_check_in_flight(), &shutdown_rx);
+    }
 
     let cycle_ctx = Arc::new(CycleContext {
         collectors,
@@ -1164,6 +1620,7 @@ async fn run_sensor_runtime(
         stop: shutdown_rx.clone(),
         config: config.clone(),
         sender: sender_tx.clone(),
+        once_mode,
         outbox: Mutex::default(),
     });
     let mut cycles = tokio::task::JoinSet::new();
@@ -1172,6 +1629,11 @@ async fn run_sensor_runtime(
     sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut checkpoint = tokio::time::interval(Duration::from_secs(config.checkpoint_interval_secs.max(1)));
     checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut broker_supervisor_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    broker_supervisor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let inv_mem_interval_ms = (sample_secs.max(60) as i64) * 1_000;
     let mut last_inv_mem_ms: i64 = 0;
     let mut last_cycle_done_ms: i64 = 0;
@@ -1250,6 +1712,11 @@ async fn run_sensor_runtime(
                     eprintln!("[Window] Checkpoint write warning: {e}");
                 }
             }
+            _ = broker_supervisor_tick.tick(), if broker_exe.is_some() => {
+                if let Some(ref exe) = broker_exe {
+                    spawn_broker_supervision_check(exe, broker_check_in_flight(), &shutdown_rx);
+                }
+            }
             Some(done) = cycles.join_next(), if !cycles.is_empty() => {
                 cycle_failures = settle_cycle(done, cycle_failures, &window);
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
@@ -1317,6 +1784,26 @@ async fn run_sensor_runtime(
             &mut SenderRuntimeState::new(), &status_provider,
             || (cpu.get_cpu_percent(), get_process_memory_mb())).await;
     }
+    if once_mode {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let coverage = insiedr_core::core::session::inspect_broker_coverage();
+        let active_interactive_sessions: Vec<u32> = coverage
+            .active_sessions
+            .iter()
+            .map(|s| s.session_id)
+            .collect();
+        let connected_broker_sessions = insiedr_core::core::session::BrokerSessionStore::global()
+            .lock()
+            .map(|store| store.connected_session_ids(now_ms, BROKER_STALE_AFTER_MS))
+            .unwrap_or_default();
+        println!(
+            "[Once] broker-ipc: pipe_active={} active_interactive_sessions={:?} running_broker_sessions={:?} connected_broker_sessions={:?}",
+            initial_pipe_active,
+            active_interactive_sessions,
+            coverage.running_broker_sessions,
+            connected_broker_sessions
+        );
+    }
     if let Some(reason) = fatal {
         return Err(reason.into());
     }
@@ -1327,4 +1814,162 @@ async fn run_sensor_runtime(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_query_response_preserves_legacy_keys_and_adds_broker_fields() {
+        let resp = build_status_query_response(true);
+        // Existing keys
+        assert_eq!(resp["ok"], serde_json::json!(true));
+        assert!(resp.get("ready").and_then(|v| v.as_bool()).is_some());
+        assert_eq!(resp["service"], serde_json::json!(SERVICE_NAME));
+        assert_eq!(resp["version"], serde_json::json!(AGENT_VERSION));
+        assert!(resp.get("pid").and_then(|v| v.as_u64()).is_some());
+        assert!(resp.get("scm_managed").and_then(|v| v.as_bool()).is_some());
+        assert!(resp.get("health").and_then(|v| v.as_str()).is_some());
+        assert!(resp.get("etw_active").and_then(|v| v.as_bool()).is_some());
+        assert_eq!(resp["keystroke_biometrics_enabled"], serde_json::json!(true));
+
+        // Additive broker supervision keys
+        assert!(resp.get("service_session_id").and_then(|v| v.as_u64()).is_some());
+        assert!(resp.get("active_interactive_sessions").and_then(|v| v.as_array()).is_some());
+        assert!(resp.get("running_broker_sessions").and_then(|v| v.as_array()).is_some());
+        assert!(resp.get("connected_broker_sessions").and_then(|v| v.as_array()).is_some());
+        assert!(resp.get("session_zero_broker_pids").and_then(|v| v.as_array()).is_some());
+        assert!(resp.get("supervisor_privilege_unavailable").and_then(|v| v.as_bool()).is_some());
+        assert!(resp.get("broker_supervisor_error").is_some());
+    }
+
+    #[test]
+    fn broker_check_guard_resets_in_flight_on_drop_and_panic() {
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = BrokerCheckGuard(flag.clone());
+            assert!(flag.load(AtomicOrdering::SeqCst));
+        }
+        assert!(!flag.load(AtomicOrdering::SeqCst));
+
+        flag.store(true, AtomicOrdering::SeqCst);
+        let flag_clone = flag.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = BrokerCheckGuard(flag_clone);
+            panic!("simulated panic inside broker check");
+        }));
+        assert!(res.is_err());
+        assert!(!flag.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn format_once_collector_summary_formats_success() {
+        let result = CollectorResult::success(
+            "wmi-activity",
+            "2026-12-09T18:00:00.000Z",
+            serde_json::json!({ "coverage_status": "active" }),
+            QualityFlags {
+                exact: true,
+                partial: false,
+                elevated: true,
+                heuristic: false,
+            },
+        );
+        let summary = format_once_collector_summary(&result);
+        assert_eq!(
+            summary,
+            "wmi-activity: status=success success=true exact=true partial=false elevated=true coverage=active detail=-"
+        );
+    }
+
+    #[test]
+    fn format_once_collector_summary_formats_unsupported_with_reason() {
+        let result = CollectorResult::unsupported(
+            "print-monitor",
+            "2026-12-09T18:00:00.000Z",
+            serde_json::json!({
+                "coverage_status": "unsupported",
+                "reason": "PrintService/Operational channel disabled"
+            }),
+            "PrintService/Operational channel disabled",
+            QualityFlags {
+                exact: false,
+                partial: false,
+                elevated: false,
+                heuristic: false,
+            },
+        );
+        let summary = format_once_collector_summary(&result);
+        assert!(summary.starts_with("print-monitor: status=unsupported success=false exact=false partial=false elevated=false coverage=unsupported"));
+        assert!(summary.contains("reason=PrintService/Operational channel disabled"));
+        assert!(summary.contains("error=UnsupportedSource:PrintService/Operational channel disabled"));
+    }
+
+    #[test]
+    fn format_once_collector_summary_surfaces_logon_security_log_diagnostics() {
+        let mut result = CollectorResult::success(
+            "logon",
+            "2026-12-09T18:00:00.000Z",
+            serde_json::json!({
+                "security_log_status": "unavailable",
+                "security_log_error": "ERROR_ACCESS_DENIED (5)"
+            }),
+            QualityFlags {
+                exact: false,
+                partial: true,
+                elevated: false,
+                heuristic: false,
+            },
+        );
+        result.error = Some("Security event log unavailable".into());
+        let summary = format_once_collector_summary(&result);
+        assert!(summary.contains("logon: status=success success=true exact=false partial=true elevated=false coverage=unavailable"));
+        assert!(summary.contains("security_log_error=ERROR_ACCESS_DENIED (5)"));
+        assert!(summary.contains("error=CollectorError:Security event log unavailable"));
+    }
+
+    #[test]
+    fn format_once_collector_summary_surfaces_print_monitor_fields() {
+        let result = CollectorResult::success(
+            "print-monitor",
+            "2026-12-09T18:00:00.000Z",
+            serde_json::json!({
+                "print_jobs_status": "unavailable",
+                "availability_reason": "Microsoft-Windows-PrintService/Operational disabled"
+            }),
+            QualityFlags {
+                exact: false,
+                partial: true,
+                elevated: false,
+                heuristic: false,
+            },
+        );
+        let summary = format_once_collector_summary(&result);
+        assert!(summary.contains("print-monitor: status=success success=true exact=false partial=true elevated=false coverage=unavailable"));
+        assert!(summary.contains("availability_reason=Microsoft-Windows-PrintService/Operational disabled"));
+    }
+
+    #[test]
+    fn format_once_collector_summary_surfaces_usn_volumes_and_errors() {
+        let result = CollectorResult::success(
+            "usn-monitor",
+            "2026-12-09T18:00:00.000Z",
+            serde_json::json!({
+                "coverage_status": "partial",
+                "volumes_read": 1,
+                "errors": ["D:\\: access denied"]
+            }),
+            QualityFlags {
+                exact: false,
+                partial: true,
+                elevated: true,
+                heuristic: false,
+            },
+        );
+        let summary = format_once_collector_summary(&result);
+        assert!(summary.contains("usn-monitor: status=success success=true exact=false partial=true elevated=true coverage=partial"));
+        assert!(summary.contains("volumes_read=1"));
+        assert!(summary.contains("errors=[\"D:\\\\: access denied\"]"));
+    }
 }

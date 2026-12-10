@@ -415,7 +415,7 @@ impl AgentConfig {
                     .ok()
                     .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             })
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let corporate_domains = file_cfg
             .corporate_domains
@@ -798,6 +798,15 @@ mod tests {
     fn test_autonomous_containment_default_false() {
         let cfg = AgentConfig::test_default();
         assert!(!cfg.autonomous_containment_enabled, "Autonomous containment must default to false (Audit mode)");
+    }
+
+    #[test]
+    fn test_keystroke_biometrics_default_true_and_explicit_false_override() {
+        let cfg = AgentConfig::test_default();
+        assert!(cfg.keystroke_biometrics_enabled, "Keystroke biometrics must default to true");
+
+        let parsed: ConfigFile = serde_json::from_str(r#"{"keystroke_biometrics_enabled": false}"#).unwrap();
+        assert_eq!(parsed.keystroke_biometrics_enabled, Some(false));
     }
 
     #[test]
