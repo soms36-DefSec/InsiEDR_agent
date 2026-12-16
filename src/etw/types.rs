@@ -71,6 +71,17 @@ pub struct EtwLsassOpenProcess {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtwNetworkEvent {
+    pub pid: u32,
+    pub protocol: String,
+    pub local_addr: String,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub event_type: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum EtwEvent {
     ProcessStart(EtwProcessStart),
@@ -79,4 +90,5 @@ pub enum EtwEvent {
     DnsQuery(EtwDnsQuery),
     FileIo(EtwFileIo),
     LsassOpenProcess(EtwLsassOpenProcess),
+    NetworkEvent(EtwNetworkEvent),
 }

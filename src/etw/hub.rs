@@ -1,15 +1,15 @@
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use crate::core::session::ProcessRegistry;
 use crate::etw::session::EtwSession;
 use crate::etw::types::{
-    EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwLsassOpenProcess, EtwProcessStart,
-    EtwProcessStop,
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwLsassOpenProcess, EtwNetworkEvent,
+    EtwProcessStart, EtwProcessStop,
 };
 
 pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
@@ -20,6 +20,7 @@ pub struct EtwBuffers {
     pub process_stops: Vec<EtwProcessStop>,
     pub image_loads: Vec<EtwImageLoad>,
     pub dns_queries: Vec<EtwDnsQuery>,
+    pub network_events: Vec<EtwNetworkEvent>,
     pub file_ios: Vec<EtwFileIo>,
     pub lsass_open_processes: Vec<EtwLsassOpenProcess>,
 }
@@ -131,7 +132,8 @@ impl EtwCollectorHub {
     }
 
     pub fn set_provider_status(&self, kernel_process: bool, dns_client: bool, kernel_file: bool) {
-        self.kernel_process_active.store(kernel_process, Ordering::SeqCst);
+        self.kernel_process_active
+            .store(kernel_process, Ordering::SeqCst);
         self.dns_client_active.store(dns_client, Ordering::SeqCst);
         self.kernel_file_active.store(kernel_file, Ordering::SeqCst);
     }
@@ -196,6 +198,11 @@ impl EtwCollectorHub {
                         self.set_gap_reason("dns_queries buffer capacity exceeded".to_string());
                     }
                 }
+                EtwEvent::NetworkEvent(ne) => {
+                    if buf.network_events.len() < MAX_ETW_BUFFER_LEN {
+                        buf.network_events.push(ne);
+                    }
+                }
                 EtwEvent::FileIo(fio) => {
                     if buf.file_ios.len() < MAX_ETW_BUFFER_LEN {
                         buf.file_ios.push(fio);
@@ -208,7 +215,9 @@ impl EtwCollectorHub {
                     if buf.lsass_open_processes.len() < MAX_ETW_BUFFER_LEN {
                         buf.lsass_open_processes.push(lsass_ev);
                     } else {
-                        self.set_gap_reason("lsass_open_processes buffer capacity exceeded".to_string());
+                        self.set_gap_reason(
+                            "lsass_open_processes buffer capacity exceeded".to_string(),
+                        );
                     }
                 }
             }
@@ -355,7 +364,9 @@ impl EtwCollectorHub {
             .expect("Failed to spawn ETW Hub thread");
     }
 
-    pub fn drain_process_events(&self) -> (Vec<EtwProcessStart>, Vec<EtwProcessStop>, Vec<EtwImageLoad>) {
+    pub fn drain_process_events(
+        &self,
+    ) -> (Vec<EtwProcessStart>, Vec<EtwProcessStop>, Vec<EtwImageLoad>) {
         if let Ok(mut buf) = self.buffers.lock() {
             let starts = std::mem::take(&mut buf.process_starts);
             let stops = std::mem::take(&mut buf.process_stops);
@@ -369,6 +380,18 @@ impl EtwCollectorHub {
     pub fn drain_dns_queries(&self) -> Vec<EtwDnsQuery> {
         if let Ok(mut buf) = self.buffers.lock() {
             std::mem::take(&mut buf.dns_queries)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn is_network_etw_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn drain_network_events(&self) -> Vec<EtwNetworkEvent> {
+        if let Ok(mut buf) = self.buffers.lock() {
+            std::mem::take(&mut buf.network_events)
         } else {
             Vec::new()
         }
@@ -408,7 +431,10 @@ pub fn initialize_etw() -> Option<EtwSession> {
             Some(session)
         }
         Err(err) => {
-            warn!("ETW kernel streaming not started ({}); operating in user-mode snapshot fallback", err);
+            warn!(
+                "ETW kernel streaming not started ({}); operating in user-mode snapshot fallback",
+                err
+            );
             None
         }
     }

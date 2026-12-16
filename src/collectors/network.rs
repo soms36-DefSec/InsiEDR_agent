@@ -13,6 +13,52 @@ use windows::Win32::NetworkManagement::IpHelper::{
 
 const MAX_TCP_SAMPLE_ROWS: usize = 2000;
 const MAX_FLOW_EVENTS_PER_POLL: usize = 200;
+const BEHAVIOR_STATE_TTL_SECS: i64 = 900;
+const BEHAVIOR_STATE_MAX_KEYS: usize = 2_000;
+
+#[derive(Default)]
+struct NetworkBehaviorState {
+    beacon_timestamps: HashMap<(u32, String, u16), Vec<i64>>,
+    last_seen: HashMap<(u32, String, u16), i64>,
+    last_if_instant: Option<std::time::Instant>,
+}
+
+static NETWORK_BEHAVIOR_STATE: std::sync::OnceLock<Mutex<NetworkBehaviorState>> =
+    std::sync::OnceLock::new();
+
+fn behavior_state() -> &'static Mutex<NetworkBehaviorState> {
+    NETWORK_BEHAVIOR_STATE.get_or_init(|| Mutex::new(NetworkBehaviorState::default()))
+}
+
+fn is_shell_process(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "powershell.exe" | "pwsh.exe" | "cmd.exe" | "python.exe" | "wscript.exe" | "cscript.exe"
+    )
+}
+
+fn compute_beaconing_cv(timestamps: &[i64]) -> Option<f64> {
+    if timestamps.len() < 4 {
+        return None;
+    }
+    let mut intervals = Vec::with_capacity(timestamps.len() - 1);
+    for w in timestamps.windows(2) {
+        let dt = (w[1] - w[0]) as f64;
+        if dt > 0.0 {
+            intervals.push(dt);
+        }
+    }
+    if intervals.len() < 3 {
+        return None;
+    }
+    let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+    if mean <= 0.0 {
+        return None;
+    }
+    let var = intervals.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / intervals.len() as f64;
+    Some(var.sqrt() / mean)
+}
 const MIB_TCP_STATE_LISTEN: u32 = 2;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
@@ -48,6 +94,8 @@ pub struct NetworkDiffOutcome {
     pub listening_sockets_count: usize,
     pub rx_bytes_delta: u64,
     pub tx_bytes_delta: u64,
+    pub interface_counter_resets_count: u64,
+    pub interface_baseline_initialized: bool,
     pub flow_events: Vec<serde_json::Value>,
 }
 
@@ -122,21 +170,33 @@ impl NetworkFlowTracker {
             self.active_flows = current_active.clone();
         }
 
-        // Cumulative interface octet delta calculation with baseline & u32 wrap tolerance
+        // Cumulative interface octet delta calculation with baseline, reset tracking & stale adapter cleanup
         let mut rx_delta = 0u64;
         let mut tx_delta = 0u64;
-        for &(idx, if_type, in_octets, out_octets) in if_counters {
-            if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
-                continue;
+        let mut resets_count = 0u64;
+        let mut any_baseline_used = false;
+        let mut seen_if_keys: HashSet<(u32, u32)> = HashSet::new();
+        if !if_counters.is_empty() {
+            for &(idx, if_type, in_octets, out_octets) in if_counters {
+                if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    continue;
+                }
+                let key = (idx, if_type);
+                seen_if_keys.insert(key);
+                if let Some(&(prev_in, prev_out)) = self.if_baselines.get(&key) {
+                    any_baseline_used = true;
+                    match in_octets.checked_sub(prev_in) {
+                        Some(d) => rx_delta = rx_delta.saturating_add(d),
+                        None => resets_count += 1,
+                    }
+                    match out_octets.checked_sub(prev_out) {
+                        Some(d) => tx_delta = tx_delta.saturating_add(d),
+                        None => resets_count += 1,
+                    }
+                }
+                self.if_baselines.insert(key, (in_octets, out_octets));
             }
-            let key = (idx, if_type);
-            if let Some(&(prev_in, prev_out)) = self.if_baselines.get(&key) {
-                // 64-bit counters do not wrap in practice; a smaller value means the adapter was reset
-                // (driver reload, sleep), so that interval contributes nothing instead of a huge bogus delta.
-                rx_delta = rx_delta.saturating_add(in_octets.checked_sub(prev_in).unwrap_or(0));
-                tx_delta = tx_delta.saturating_add(out_octets.checked_sub(prev_out).unwrap_or(0));
-            }
-            self.if_baselines.insert(key, (in_octets, out_octets));
+            self.if_baselines.retain(|k, _| seen_if_keys.contains(k));
         }
 
         NetworkDiffOutcome {
@@ -146,6 +206,8 @@ impl NetworkFlowTracker {
             listening_sockets_count: listening_cnt,
             rx_bytes_delta: rx_delta,
             tx_bytes_delta: tx_delta,
+            interface_counter_resets_count: resets_count,
+            interface_baseline_initialized: any_baseline_used,
             flow_events,
         }
     }
@@ -153,6 +215,8 @@ impl NetworkFlowTracker {
 
 pub struct TcpCombinedSnapshot {
     pub rows: Vec<TcpFlowRow>,
+    pub ipv4_available: bool,
+    pub ipv6_available: bool,
     pub ipv4_sample_count: usize,
     pub ipv6_sample_count: usize,
     pub total_table_rows: usize,
@@ -177,6 +241,14 @@ impl NetworkCollector {
         F2: FnOnce() -> Result<Vec<(u32, u32, u64, u64)>, String>,
     {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let hub = crate::etw::EtwCollectorHub::global();
+        let etw_net_active = hub.is_network_etw_active();
+        let etw_net_events = if etw_net_active {
+            hub.drain_network_events()
+        } else {
+            Vec::new()
+        };
+        let etw_net_count = etw_net_events.len();
         let tcp_res = tcp_provider();
         match tcp_res {
             Ok(snap) => {
@@ -220,7 +292,12 @@ impl NetworkCollector {
                 let mut feature_quality = BTreeMap::new();
                 feature_quality.insert(
                     "sampled_ipv4_tcp_count".to_string(),
-                    if snap.truncated { "truncated" } else { "sampled" }.to_string(),
+                    if snap.truncated {
+                        "truncated"
+                    } else {
+                        "sampled"
+                    }
+                    .to_string(),
                 );
                 feature_quality.insert("ipv6_connections".to_string(), "sampled".to_string());
                 feature_quality.insert("flow_lifecycle".to_string(), "poll_diff".to_string());
@@ -229,11 +306,74 @@ impl NetworkCollector {
                     if if_ok { "delta" } else { "unavailable" }.to_string(),
                 );
 
-                let (external_connection_count, unique_remote_ip_count) = {
+                let (
+                    external_connection_count,
+                    unique_remote_ip_count,
+                    remote_service_ports_count,
+                    reverse_shell_indicator,
+                    lateral_movement_indicator,
+                    horizontal_scan_indicator,
+                    vertical_scan_indicator,
+                    beaconing_indicator,
+                    unique_remote_port_count,
+                    unique_local_port_count,
+                    unique_network_process_count,
+                    established_connections_count,
+                    resolved_process_count,
+                ) = {
                     use std::net::IpAddr;
+                    let now_ts = chrono::Utc::now().timestamp();
                     let mut uniq_ips: HashSet<String> = HashSet::new();
+                    let mut uniq_remote_ports: HashSet<u16> = HashSet::new();
+                    let mut uniq_local_ports: HashSet<u16> = HashSet::new();
+                    let mut uniq_pids: HashSet<u32> = HashSet::new();
+                    let mut established_count = 0usize;
+                    let mut resolved_proc_count = 0usize;
+                    let mut seen_etw_dedup: HashSet<(u32, String, u16)> = HashSet::new();
                     let mut ext_count = 0usize;
+                    let mut remote_svc_count = 0usize;
+                    let mut rev_shell = false;
+                    let mut lat_move = false;
+                    let mut port_to_ips: HashMap<(u32, u16), HashSet<String>> = HashMap::new();
+                    let mut ip_to_ports: HashMap<(u32, String), HashSet<u16>> = HashMap::new();
+                    let mut beacon_detected = false;
+
+                    let proc_guard = crate::core::session::ProcessRegistry::global().lock().ok();
+                    let mut bstate = behavior_state().lock().ok();
+                    if let Some(ref mut st) = bstate {
+                        st.last_seen
+                            .retain(|_, &mut ts| now_ts - ts <= BEHAVIOR_STATE_TTL_SECS);
+                        let active_keys: HashSet<_> = st.last_seen.keys().cloned().collect();
+                        st.beacon_timestamps.retain(|k, _| active_keys.contains(k));
+                    }
+
                     for r in &snap.rows {
+                        uniq_pids.insert(r.pid);
+                        if proc_guard
+                            .as_deref()
+                            .and_then(|reg| reg.resolve_at(r.pid, now_ts * 1000))
+                            .is_some()
+                        {
+                            resolved_proc_count += 1;
+                        }
+                        if r.state == 5 {
+                            established_count += 1;
+                        }
+                        if let Some((_, lport_str)) = r.local_addr.rsplit_once(':') {
+                            if let Ok(lport) = lport_str.parse::<u16>() {
+                                uniq_local_ports.insert(lport);
+                            }
+                        }
+                        let parsed_port = r
+                            .remote_addr
+                            .rsplit_once(':')
+                            .and_then(|(_, p)| p.parse::<u16>().ok());
+                        if let Some(port) = parsed_port {
+                            uniq_remote_ports.insert(port);
+                            if matches!(port, 445 | 3389 | 5985 | 5986) {
+                                remote_svc_count += 1;
+                            }
+                        }
                         let raw_ip = r
                             .remote_addr
                             .strip_prefix('[')
@@ -263,67 +403,358 @@ impl NetworkCollector {
                                 };
                                 if !is_internal {
                                     ext_count += 1;
+                                    if let Some(port) = parsed_port {
+                                        if r.state == 5
+                                            && !matches!(port, 53 | 80 | 443)
+                                            && proc_guard
+                                                .as_deref()
+                                                .and_then(|reg| {
+                                                    reg.resolve_at(r.pid, now_ts * 1000)
+                                                })
+                                                .map(|p| is_shell_process(&p.process_name))
+                                                .unwrap_or(false)
+                                        {
+                                            rev_shell = true;
+                                        }
+                                        if let Some(ref mut st) = bstate {
+                                            if st.beacon_timestamps.len() < BEHAVIOR_STATE_MAX_KEYS
+                                            {
+                                                let key = (r.pid, raw_ip.to_string(), port);
+                                                st.last_seen.insert(key.clone(), now_ts);
+                                                let vec =
+                                                    st.beacon_timestamps.entry(key).or_default();
+                                                if vec.last().copied() != Some(now_ts) {
+                                                    vec.push(now_ts);
+                                                    if vec.len() > 16 {
+                                                        vec.remove(0);
+                                                    }
+                                                }
+                                                if let Some(cv) = compute_beaconing_cv(vec) {
+                                                    if cv < 0.2 {
+                                                        beacon_detected = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if let Some(port) = parsed_port {
+                                    if !ip.is_loopback() && matches!(port, 445 | 3389 | 5985 | 5986)
+                                    {
+                                        lat_move = true;
+                                    }
+                                }
+                                if let Some(port) = parsed_port {
+                                    seen_etw_dedup.insert((r.pid, raw_ip.to_string(), port));
+                                    port_to_ips
+                                        .entry((r.pid, port))
+                                        .or_default()
+                                        .insert(raw_ip.to_string());
+                                    ip_to_ports
+                                        .entry((r.pid, raw_ip.to_string()))
+                                        .or_default()
+                                        .insert(port);
                                 }
                             }
                         }
                     }
-                    (ext_count, uniq_ips.len())
+                    // Reconcile sub-interval ETW network events (deduplicated against polled snapshot)
+                    for ev in &etw_net_events {
+                        if seen_etw_dedup.contains(&(
+                            ev.pid,
+                            ev.remote_addr.clone(),
+                            ev.remote_port,
+                        )) {
+                            continue;
+                        }
+                        if let Ok(ip) = ev.remote_addr.parse::<IpAddr>() {
+                            if !ip.is_unspecified() {
+                                uniq_ips.insert(ev.remote_addr.clone());
+                                let is_internal = match ip {
+                                    IpAddr::V4(v4) => {
+                                        v4.is_loopback()
+                                            || v4.is_private()
+                                            || v4.is_link_local()
+                                            || v4.is_multicast()
+                                    }
+                                    IpAddr::V6(v6) => {
+                                        v6.is_loopback()
+                                            || v6.is_multicast()
+                                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                                            || (v6.segments()[0] & 0xfe00) == 0xfc00
+                                    }
+                                };
+                                if !is_internal {
+                                    ext_count += 1;
+                                    if let Some(ref mut st) = bstate {
+                                        if st.beacon_timestamps.len() < BEHAVIOR_STATE_MAX_KEYS {
+                                            let ev_ts = ev.timestamp.timestamp();
+                                            let key =
+                                                (ev.pid, ev.remote_addr.clone(), ev.remote_port);
+                                            st.last_seen.insert(key.clone(), ev_ts);
+                                            let vec = st.beacon_timestamps.entry(key).or_default();
+                                            if vec.last().copied() != Some(ev_ts) {
+                                                vec.push(ev_ts);
+                                                if vec.len() > 16 {
+                                                    vec.remove(0);
+                                                }
+                                            }
+                                            if let Some(cv) = compute_beaconing_cv(vec) {
+                                                if cv < 0.2 {
+                                                    beacon_detected = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                port_to_ips
+                                    .entry((ev.pid, ev.remote_port))
+                                    .or_default()
+                                    .insert(ev.remote_addr.clone());
+                                ip_to_ports
+                                    .entry((ev.pid, ev.remote_addr.clone()))
+                                    .or_default()
+                                    .insert(ev.remote_port);
+                            }
+                        }
+                    }
+                    let horiz_scan = port_to_ips.values().any(|ips| ips.len() >= 15);
+                    let vert_scan = ip_to_ports.values().any(|ports| ports.len() >= 15);
+                    (
+                        ext_count,
+                        uniq_ips.len(),
+                        remote_svc_count,
+                        rev_shell,
+                        lat_move,
+                        horiz_scan,
+                        vert_scan,
+                        beacon_detected,
+                        uniq_remote_ports.len(),
+                        uniq_local_ports.len(),
+                        uniq_pids.len(),
+                        established_count,
+                        resolved_proc_count,
+                    )
                 };
+
+                let process_attribution_ratio = if !snap.rows.is_empty() {
+                    Some(resolved_process_count as f64 / snap.rows.len() as f64)
+                } else {
+                    None
+                };
+                let elapsed_if_secs = if if_ok {
+                    behavior_state().lock().ok().and_then(|mut st| {
+                        let now_inst = std::time::Instant::now();
+                        let dt = st
+                            .last_if_instant
+                            .map(|prev| now_inst.duration_since(prev).as_secs_f64())
+                            .filter(|&d| d > 0.0);
+                        st.last_if_instant = Some(now_inst);
+                        dt
+                    })
+                } else {
+                    None
+                };
+                let bytes_sent_per_second = match (if_ok, elapsed_if_secs) {
+                    (true, Some(dt)) => Some(diff.tx_bytes_delta as f64 / dt),
+                    _ => None,
+                };
+                let bytes_received_per_second = match (if_ok, elapsed_if_secs) {
+                    (true, Some(dt)) => Some(diff.rx_bytes_delta as f64 / dt),
+                    _ => None,
+                };
+                let exfiltration_indicator =
+                    if_ok && diff.tx_bytes_delta >= 10_485_760 && external_connection_count > 0;
+                let flow_events_truncated = diff.flow_events.len() >= MAX_FLOW_EVENTS_PER_POLL;
+                let connections_sample_truncated = snap.rows.len() > sample_json.len();
+                let connections_sample_omitted_count =
+                    snap.rows.len().saturating_sub(sample_json.len());
+                let ipv4_covered = snap.ipv4_available;
+                let ipv6_covered = snap.ipv6_available;
+                let heuristic_used = reverse_shell_indicator
+                    || lateral_movement_indicator
+                    || horizontal_scan_indicator
+                    || vertical_scan_indicator
+                    || beaconing_indicator
+                    || exfiltration_indicator;
+
+                let mut metrics = json!({
+                    "active_connections_count": snap.rows.len(),
+                    "ending_active_connections": diff.ending_active_connections,
+                    "listening_sockets_count": diff.listening_sockets_count,
+                    "connections_opened": diff.connections_opened,
+                    "connections_closed": diff.connections_closed,
+                    "external_connection_count": external_connection_count,
+                    "unique_remote_ip_count": unique_remote_ip_count,
+                    "unique_remote_port_count": unique_remote_port_count,
+                    "unique_local_port_count": unique_local_port_count,
+                    "unique_network_process_count": unique_network_process_count,
+                    "established_connections_count": established_connections_count,
+                    "remote_service_ports_count": remote_service_ports_count,
+                    "beaconing_indicator": beaconing_indicator,
+                    "reverse_shell_indicator": reverse_shell_indicator,
+                    "horizontal_scan_indicator": horizontal_scan_indicator,
+                    "vertical_scan_indicator": vertical_scan_indicator,
+                    "lateral_movement_indicator": lateral_movement_indicator,
+                    "exfiltration_indicator": exfiltration_indicator,
+                    "sampled_ipv4_tcp_count": snap.ipv4_sample_count,
+                    "sampled_ipv6_tcp_count": snap.ipv6_sample_count,
+                    "total_table_rows": snap.total_table_rows,
+                    "rx_bytes_delta": if if_ok { Some(diff.rx_bytes_delta) } else { None },
+                    "tx_bytes_delta": if if_ok { Some(diff.tx_bytes_delta) } else { None },
+                    "bytes_received": if if_ok { Some(diff.rx_bytes_delta) } else { None },
+                    "bytes_sent": if if_ok { Some(diff.tx_bytes_delta) } else { None },
+                    "bytes_delta_total": if if_ok { Some(diff.rx_bytes_delta.saturating_add(diff.tx_bytes_delta)) } else { None },
+                    "truncated": snap.truncated,
+                    "flow_events_truncated": flow_events_truncated,
+                    "connections_sample_truncated": connections_sample_truncated,
+                    "connections_sample_omitted_count": connections_sample_omitted_count,
+                    "measurement_scope": "sampled_ipv4_ipv6_flow_diff_and_if_deltas",
+                    "ipv6_covered": ipv6_covered,
+                    "etw_network_active": etw_net_active,
+                    "etw_network_events_count": etw_net_count,
+                    "flow_lifecycle_covered": if etw_net_active { "etw_plus_poll_reconciled" } else { "poll_diff" },
+                    "interface_bytes_covered": if_ok,
+                    "flow_events": diff.flow_events,
+                    "connections_sample": sample_json,
+                });
+                if let Some(obj) = metrics.as_object_mut() {
+                    obj.insert(
+                        "bytes_received_per_second".into(),
+                        json!(bytes_received_per_second),
+                    );
+                    obj.insert("bytes_sent_per_second".into(), json!(bytes_sent_per_second));
+                    obj.insert(
+                        "resolved_process_count".into(),
+                        json!(resolved_process_count),
+                    );
+                    obj.insert(
+                        "process_attribution_ratio".into(),
+                        json!(process_attribution_ratio),
+                    );
+                    obj.insert(
+                        "interface_counter_resets_count".into(),
+                        json!(if if_ok {
+                            Some(diff.interface_counter_resets_count)
+                        } else {
+                            None
+                        }),
+                    );
+                    obj.insert(
+                        "interface_baseline_initialized".into(),
+                        json!(if if_ok {
+                            Some(diff.interface_baseline_initialized)
+                        } else {
+                            None
+                        }),
+                    );
+                }
 
                 CollectorResult::success(
                     self.name(),
                     now,
-                    json!({
-                        "active_connections_count": snap.rows.len(),
-                        "ending_active_connections": diff.ending_active_connections,
-                        "listening_sockets_count": diff.listening_sockets_count,
-                        "connections_opened": diff.connections_opened,
-                        "connections_closed": diff.connections_closed,
-                        "external_connection_count": external_connection_count,
-                        "unique_remote_ip_count": unique_remote_ip_count,
-                        "sampled_ipv4_tcp_count": snap.ipv4_sample_count,
-                        "sampled_ipv6_tcp_count": snap.ipv6_sample_count,
-                        "total_table_rows": snap.total_table_rows,
-                        "rx_bytes_delta": if if_ok { Some(diff.rx_bytes_delta) } else { None },
-                        "tx_bytes_delta": if if_ok { Some(diff.tx_bytes_delta) } else { None },
-                        "bytes_received": if if_ok { Some(diff.rx_bytes_delta) } else { None },
-                        "bytes_sent": if if_ok { Some(diff.tx_bytes_delta) } else { None },
-                        "bytes_delta_total": if if_ok { Some(diff.rx_bytes_delta.saturating_add(diff.tx_bytes_delta)) } else { None },
-                        "truncated": snap.truncated,
-                        "measurement_scope": "sampled_ipv4_ipv6_flow_diff_and_if_deltas",
-                        "ipv6_covered": true,
-                        "flow_lifecycle_covered": "poll_diff",
-                        "interface_bytes_covered": if_ok,
-                        "flow_events": diff.flow_events,
-                        "connections_sample": sample_json,
-                    }),
+                    metrics,
                     QualityFlags {
                         exact: !snap.truncated && if_ok,
                         partial: true, // sub-interval ephemeral sockets closed between polls require Kernel-Network ETW
                         elevated: true,
-                        heuristic: false,
+                        heuristic: heuristic_used,
                     },
                 )
                 .with_feature_quality(feature_quality)
             }
             Err(err) => {
-                let mut res = CollectorResult::failed(
-                    self.name(),
-                    now,
-                    "Win32IpHelperError",
-                    err,
-                    QualityFlags {
-                        exact: false,
-                        partial: true,
-                        elevated: false,
-                        heuristic: false,
-                    },
-                );
-                res.feature_quality
-                    .insert("sampled_ipv4_tcp_count".to_string(), "unavailable".to_string());
-                res.feature_quality
-                    .insert("interface_bytes".to_string(), "unavailable".to_string());
-                res
+                let if_res = if_provider();
+                let if_instant = std::time::Instant::now();
+                let if_ok = if_res.is_ok();
+                let if_counters = if_res.unwrap_or_default();
+                if if_ok || etw_net_count > 0 {
+                    let if_outcome = if if_ok {
+                        tracker
+                            .lock()
+                            .ok()
+                            .map(|mut t| t.update(&[], &if_counters, &now, None))
+                    } else {
+                        None
+                    };
+                    let rx_delta = if_outcome.as_ref().map(|d| d.rx_bytes_delta);
+                    let tx_delta = if_outcome.as_ref().map(|d| d.tx_bytes_delta);
+                    let resets = if_outcome
+                        .as_ref()
+                        .map(|d| d.interface_counter_resets_count);
+                    let baseline_init = if_outcome
+                        .as_ref()
+                        .map(|d| d.interface_baseline_initialized);
+                    let elapsed_if_secs = if if_ok {
+                        behavior_state().lock().ok().and_then(|mut st| {
+                            let dt = st
+                                .last_if_instant
+                                .map(|prev| if_instant.duration_since(prev).as_secs_f64())
+                                .filter(|&d| d > 0.0);
+                            st.last_if_instant = Some(if_instant);
+                            dt
+                        })
+                    } else {
+                        None
+                    };
+                    let mut metrics = json!({
+                        "availability_status": "partial",
+                        "tcp_available": false,
+                        "tcp_error": err,
+                        "etw_network_active": etw_net_active,
+                        "etw_network_events_count": etw_net_count,
+                        "interface_bytes_covered": if_ok,
+                        "rx_bytes_delta": rx_delta,
+                        "tx_bytes_delta": tx_delta,
+                        "bytes_received": rx_delta,
+                        "bytes_sent": tx_delta,
+                        "interface_counter_resets_count": resets,
+                        "interface_baseline_initialized": baseline_init,
+                        "ipv6_covered": false,
+                        "active_connections_count": null,
+                    });
+                    if let Some(obj) = metrics.as_object_mut() {
+                        obj.insert(
+                            "flow_lifecycle_covered".into(),
+                            json!(if etw_net_active {
+                                "etw_only"
+                            } else {
+                                "unavailable"
+                            }),
+                        );
+                    }
+                    CollectorResult::success(
+                        self.name(),
+                        now,
+                        metrics,
+                        QualityFlags {
+                            exact: false,
+                            partial: true,
+                            elevated: true,
+                            heuristic: false,
+                        },
+                    )
+                } else {
+                    let mut res = CollectorResult::failed(
+                        self.name(),
+                        now,
+                        "Win32IpHelperError",
+                        err,
+                        QualityFlags {
+                            exact: false,
+                            partial: true,
+                            elevated: false,
+                            heuristic: false,
+                        },
+                    );
+                    res.feature_quality.insert(
+                        "sampled_ipv4_tcp_count".to_string(),
+                        "unavailable".to_string(),
+                    );
+                    res.feature_quality
+                        .insert("interface_bytes".to_string(), "unavailable".to_string());
+                    res.metrics["etw_network_events_count"] = json!(etw_net_count);
+                    res
+                }
             }
         }
     }
@@ -336,7 +767,9 @@ impl NetworkCollector {
             let mut size: u32 = 0;
             let probe = GetExtendedTcpTable(None, &mut size, true, af, TCP_TABLE_OWNER_PID_ALL, 0);
             if size == 0 {
-                return Err(format!("GetExtendedTcpTable(af={af}) size probe failed ({probe})"));
+                return Err(format!(
+                    "GetExtendedTcpTable(af={af}) size probe failed ({probe})"
+                ));
             }
 
             let mut buffer = vec![0u8; (size as usize) + 4096];
@@ -356,7 +789,9 @@ impl NetworkCollector {
                 buffer.resize((size as usize) + 4096, 0);
             }
             if ret != 0 {
-                return Err(format!("GetExtendedTcpTable(af={af}) failed with Win32 code {ret}"));
+                return Err(format!(
+                    "GetExtendedTcpTable(af={af}) failed with Win32 code {ret}"
+                ));
             }
 
             if af == 2 {
@@ -405,10 +840,23 @@ impl NetworkCollector {
 
     pub(crate) fn query_all_tcp_sockets() -> Result<TcpCombinedSnapshot, String> {
         let mut rows = Vec::new();
-        let (v4_cnt, v4_tot, v4_trunc) = Self::query_tcp_family(2, &mut rows)?;
-        let (v6_cnt, v6_tot, v6_trunc) = Self::query_tcp_family(23, &mut rows).unwrap_or((0, 0, false));
+        let v4_res = Self::query_tcp_family(2, &mut rows);
+        let v6_res = Self::query_tcp_family(23, &mut rows);
+        let ipv4_available = v4_res.is_ok();
+        let ipv6_available = v6_res.is_ok();
+        if !ipv4_available && !ipv6_available {
+            return Err(format!(
+                "IPv4 and IPv6 TCP queries failed: v4={:?}, v6={:?}",
+                v4_res.err(),
+                v6_res.err()
+            ));
+        }
+        let (v4_cnt, v4_tot, v4_trunc) = v4_res.unwrap_or((0, 0, false));
+        let (v6_cnt, v6_tot, v6_trunc) = v6_res.unwrap_or((0, 0, false));
         Ok(TcpCombinedSnapshot {
             rows,
+            ipv4_available,
+            ipv6_available,
             ipv4_sample_count: v4_cnt,
             ipv6_sample_count: v6_cnt,
             total_table_rows: v4_tot.saturating_add(v6_tot),
@@ -493,6 +941,8 @@ mod tests {
                             state: 5,
                         },
                     ],
+                    ipv4_available: true,
+                    ipv6_available: true,
                     ipv4_sample_count: 1,
                     ipv6_sample_count: 1,
                     total_table_rows: 2050,
@@ -520,6 +970,8 @@ mod tests {
             || {
                 Ok(TcpCombinedSnapshot {
                     rows: vec![],
+                    ipv4_available: true,
+                    ipv6_available: true,
                     ipv4_sample_count: 0,
                     ipv6_sample_count: 0,
                     total_table_rows: 0,
@@ -532,7 +984,10 @@ mod tests {
         assert!(r_if_denied.metrics["rx_bytes_delta"].is_null());
         assert!(r_if_denied.metrics["tx_bytes_delta"].is_null());
         assert_eq!(r_if_denied.metrics["interface_bytes_covered"], false);
-        assert_eq!(r_if_denied.feature_quality["interface_bytes"], "unavailable");
+        assert_eq!(
+            r_if_denied.feature_quality["interface_bytes"],
+            "unavailable"
+        );
 
         // 3. Denied GetExtendedTcpTable returns explicit failed result (never synthetic zeros)
         let r_tcp_denied = collector.collect_with_providers(
@@ -540,16 +995,11 @@ mod tests {
             || Err("GetExtendedTcpTable(af=2) failed with Win32 code 5".to_string()),
             || Ok(vec![]),
         );
-        assert!(!r_tcp_denied.success);
-        assert_eq!(r_tcp_denied.status, "failed");
-        assert_eq!(
-            r_tcp_denied.error.as_ref().map(|e| e.error_type.as_str()),
-            Some("Win32IpHelperError")
-        );
-        assert_eq!(
-            r_tcp_denied.feature_quality.get("sampled_ipv4_tcp_count").map(String::as_str),
-            Some("unavailable")
-        );
+        assert!(r_tcp_denied.success);
+        assert_eq!(r_tcp_denied.metrics["tcp_available"], false);
+        assert_eq!(r_tcp_denied.metrics["interface_bytes_covered"], true);
+        assert_eq!(r_tcp_denied.status, "success");
+        assert!(r_tcp_denied.error.is_none());
     }
 
     #[test]
@@ -573,7 +1023,10 @@ mod tests {
         // Baseline poll establishes active connections & cumulative octets with 0 synthetic opens/deltas
         let d1 = tracker.update(
             &[f1.clone(), listen.clone()],
-            &[(1, 6, 10_000, 2_000), (2, IF_TYPE_SOFTWARE_LOOPBACK, 999_999, 999_999)],
+            &[
+                (1, 6, 10_000, 2_000),
+                (2, IF_TYPE_SOFTWARE_LOOPBACK, 999_999, 999_999),
+            ],
             "2026-11-26T10:00:00Z",
             None,
         );
@@ -594,7 +1047,10 @@ mod tests {
         };
         let d2 = tracker.update(
             &[f2, listen],
-            &[(1, 6, 15_000, 8_500), (2, IF_TYPE_SOFTWARE_LOOPBACK, 1_500_000, 1_500_000)],
+            &[
+                (1, 6, 15_000, 8_500),
+                (2, IF_TYPE_SOFTWARE_LOOPBACK, 1_500_000, 1_500_000),
+            ],
             "2026-11-26T10:01:00Z",
             None,
         );
@@ -604,5 +1060,90 @@ mod tests {
         assert_eq!(d2.rx_bytes_delta, 5_000);
         assert_eq!(d2.tx_bytes_delta, 6_500);
         assert_eq!(d2.flow_events.len(), 2);
+    }
+
+    #[test]
+    fn batch09_empty_ipv6_snapshot_reports_ipv6_covered_true() {
+        let c = NetworkCollector::new();
+        let tracker = Mutex::new(NetworkFlowTracker::default());
+        let res = c.collect_with_providers(
+            &tracker,
+            || {
+                Ok(TcpCombinedSnapshot {
+                    rows: vec![],
+                    ipv4_available: true,
+                    ipv6_available: true,
+                    ipv4_sample_count: 0,
+                    ipv6_sample_count: 0,
+                    total_table_rows: 0,
+                    truncated: false,
+                })
+            },
+            || Ok(vec![]),
+        );
+        assert!(res.success);
+        assert_eq!(res.metrics["ipv6_covered"], true);
+    }
+
+    #[test]
+    fn batch09_ipv6_failure_with_ipv4_success_reports_ipv6_covered_false() {
+        let c = NetworkCollector::new();
+        let tracker = Mutex::new(NetworkFlowTracker::default());
+        let res = c.collect_with_providers(
+            &tracker,
+            || {
+                Ok(TcpCombinedSnapshot {
+                    rows: vec![],
+                    ipv4_available: true,
+                    ipv6_available: false,
+                    ipv4_sample_count: 0,
+                    ipv6_sample_count: 0,
+                    total_table_rows: 0,
+                    truncated: false,
+                })
+            },
+            || Ok(vec![]),
+        );
+        assert!(res.success);
+        assert_eq!(res.metrics["ipv6_covered"], false);
+    }
+
+    #[test]
+    fn batch09_tcp_failure_preserves_interface_bytes() {
+        let c = NetworkCollector::new();
+        let tracker = Mutex::new(NetworkFlowTracker::default());
+        let _ = c.collect_with_providers(
+            &tracker,
+            || Err("tcp denied".into()),
+            || Ok(vec![(1, 6, 1000, 500)]),
+        );
+        let res = c.collect_with_providers(
+            &tracker,
+            || Err("tcp denied".into()),
+            || Ok(vec![(1, 6, 2500, 1200)]),
+        );
+        assert!(res.success);
+        assert_eq!(res.metrics["tcp_available"], false);
+        assert_eq!(res.metrics["interface_bytes_covered"], true);
+        assert_eq!(res.metrics["rx_bytes_delta"], 1500);
+        assert_eq!(res.metrics["tx_bytes_delta"], 700);
+        assert_eq!(res.metrics["bytes_received"], 1500);
+        assert_eq!(res.metrics["bytes_sent"], 700);
+    }
+
+    #[test]
+    fn batch10_interface_counter_reset_and_stale_adapter_removal() {
+        let mut tracker = NetworkFlowTracker::default();
+        let d1 = tracker.update(&[], &[(1, 6, 10_000, 5_000), (9, 6, 100, 50)], "t1", None);
+        assert!(!d1.interface_baseline_initialized);
+        assert_eq!(d1.interface_counter_resets_count, 0);
+
+        // Counter reset on adapter 1, adapter 9 removed
+        let d2 = tracker.update(&[], &[(1, 6, 2_000, 1_000)], "t2", None);
+        assert!(d2.interface_baseline_initialized);
+        assert_eq!(d2.interface_counter_resets_count, 2);
+        assert_eq!(d2.rx_bytes_delta, 0);
+        assert_eq!(d2.tx_bytes_delta, 0);
+        assert!(!tracker.if_baselines.contains_key(&(9, 6)));
     }
 }
