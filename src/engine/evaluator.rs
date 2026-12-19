@@ -31,7 +31,9 @@ use crate::collectors::memory_scanner::MemoryThreat;
 use crate::control::isolate::isolate_host;
 use crate::control::lock::lock_workstation;
 use crate::control::terminate::terminate_process_by_pid;
-use crate::engine::rules::{evaluate_command_line, BUILTIN_RULES, ContainmentAction, DetectionRule, RuleSeverity};
+use crate::engine::rules::{
+    evaluate_command_line, ContainmentAction, DetectionRule, RuleSeverity, BUILTIN_RULES,
+};
 use crate::etw::types::EtwProcessStart;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +61,9 @@ impl AutonomousEngine {
     pub fn new(server_target: String, autonomous_enabled: bool) -> Self {
         let is_dry_run = cfg!(test)
             || !autonomous_enabled
-            || std::env::var("INSIEDR_CONTAINMENT_DRY_RUN").map(|v| v != "0" && v != "false").unwrap_or(false);
+            || std::env::var("INSIEDR_CONTAINMENT_DRY_RUN")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(false);
         Self::with_dry_run(server_target, is_dry_run)
     }
 
@@ -131,9 +135,15 @@ impl AutonomousEngine {
         let lower = reason.to_ascii_lowercase();
         let rule_id = if lower.contains("shadow") {
             "IOA-001"
-        } else if lower.contains("mimikatz") || lower.contains("lsass") || lower.contains("credential") {
+        } else if lower.contains("mimikatz")
+            || lower.contains("lsass")
+            || lower.contains("credential")
+        {
             "IOA-004"
-        } else if lower.contains("memory") || lower.contains("injection") || lower.contains("thread") {
+        } else if lower.contains("memory")
+            || lower.contains("injection")
+            || lower.contains("thread")
+        {
             "IOA-003"
         } else {
             "IOA-005"
@@ -167,7 +177,10 @@ impl AutonomousEngine {
         let current_pid = std::process::id();
 
         if self.dry_run.load(Ordering::SeqCst) {
-            action_taken = format!("[DRY RUN] Containment action {:?} simulated for PID {} (rule: {})", rule.action, pid, rule.id);
+            action_taken = format!(
+                "[DRY RUN] Containment action {:?} simulated for PID {} (rule: {})",
+                rule.action, pid, rule.id
+            );
             info!("[AUTONOMOUS SIMULATION] {}", action_taken);
             containment_success = true;
         } else {
@@ -206,7 +219,8 @@ impl AutonomousEngine {
                         actions.push("Self-kill skipped".to_string());
                     }
                     match isolate_host(&self.server_ip) {
-                        Ok(_) => actions.push("Host network quarantined via Windows Firewall".to_string()),
+                        Ok(_) => actions
+                            .push("Host network quarantined via Windows Firewall".to_string()),
                         Err(e) => {
                             actions.push(format!("Host isolation failed ({})", e));
                             containment_success = false;
@@ -341,7 +355,10 @@ mod tests {
     #[tokio::test]
     async fn ioa_etw_loop_survives_receiver_lag_and_resumes_detection() {
         let (tx, rx) = tokio::sync::broadcast::channel(2);
-        let engine = Arc::new(AutonomousEngine::with_dry_run("127.0.0.1".to_string(), true));
+        let engine = Arc::new(AutonomousEngine::with_dry_run(
+            "127.0.0.1".to_string(),
+            true,
+        ));
         let hub = crate::etw::EtwCollectorHub::new();
 
         // Overflow channel capacity (2) before consumer starts to force RecvError::Lagged
@@ -374,7 +391,11 @@ mod tests {
         assert!(health.coverage_gap);
 
         let alerts = engine.drain_alerts();
-        assert_eq!(alerts.len(), 1, "Loop must resume after lag and catch IOA-001");
+        assert_eq!(
+            alerts.len(),
+            1,
+            "Loop must resume after lag and catch IOA-001"
+        );
         assert_eq!(alerts[0].rule_id, "IOA-001");
     }
 
@@ -430,7 +451,8 @@ mod tests {
             base_address: "0x2A0000".to_string(),
             region_size: 65536,
             threat_type: "Reflective PE Injection (Unbacked MZ Header)".to_string(),
-            details: "Private executable memory region contains portable executable MZ header".to_string(),
+            details: "Private executable memory region contains portable executable MZ header"
+                .to_string(),
         };
         let alert3 = engine.evaluate_memory_threat(&mem_threat);
         assert_eq!(alert3.rule_id, "IOA-003");
@@ -442,4 +464,3 @@ mod tests {
         assert!(engine.drain_alerts().is_empty());
     }
 }
-

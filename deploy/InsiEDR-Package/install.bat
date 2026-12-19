@@ -25,7 +25,6 @@ set "DATA_DIR=C:\ProgramData\InsiEDR"
 set "SERVICE_ACCOUNT=LocalSystem"
 set "ARG_SERVER_URL="
 set "ARG_AES_KEY="
-set "ARG_ENROLL_TOKEN="
 set "ARG_AGENT_TOKEN="
 set "ARG_ED25519_PUBKEY="
 set "ARG_TLS_CA="
@@ -45,12 +44,6 @@ if /I "%~1"=="--server-url" (
 )
 if /I "%~1"=="--aes-key" (
     set "ARG_AES_KEY=%~2"
-    shift
-    shift
-    goto parse_args
-)
-if /I "%~1"=="--enrollment-token" (
-    set "ARG_ENROLL_TOKEN=%~2"
     shift
     shift
     goto parse_args
@@ -84,9 +77,6 @@ if not defined ARG_AES_KEY if exist "%PKG_DIR%site.key" (
 )
 if not defined ARG_AGENT_TOKEN if exist "%PKG_DIR%agent.token" (
     for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'agent.token') -Raw).Trim()"`) do set "ARG_AGENT_TOKEN=%%T"
-)
-if not defined ARG_ENROLL_TOKEN if exist "%PKG_DIR%enrollment.token" (
-    for /f "usebackq delims=" %%E in (`powershell -NoProfile -Command "(Get-Content -LiteralPath (Join-Path $env:PKG_DIR 'enrollment.token') -Raw).Trim()"`) do set "ARG_ENROLL_TOKEN=%%E"
 )
 if /I "%SERVICE_ACCOUNT%"=="NT AUTHORITY\LocalService" (
     echo [^^!] WARNING: --local-service mode restricts Security EventLog, ETW Kernel Sessions, and NTFS USN Journal access
@@ -155,7 +145,7 @@ if not exist "%DATA_DIR%\agent_config.json" (
 if not exist "%DATA_DIR%\policy_matrix.json" if exist "%PKG_DIR%policy_matrix.json" (
     copy /Y "%PKG_DIR%policy_matrix.json" "%DATA_DIR%\policy_matrix.json" >nul
 )
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $pkgCfg=(Get-Content (Join-Path $env:PKG_DIR 'agent_config.json') -Raw | ConvertFrom-Json); $j=$null; try { $raw=Get-Content $p -Raw; if ($raw) { $j=$raw | ConvertFrom-Json } } catch {}; if (-not $j) { $j=$pkgCfg }; $set={ param($n,$v) if ($null -ne $v -and $v -ne '') { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; if (-not $j.server_url -and $pkgCfg.server_url) { & $set 'server_url' $pkgCfg.server_url }; if (-not $j.crypto_scheme -and $pkgCfg.crypto_scheme) { & $set 'crypto_scheme' $pkgCfg.crypto_scheme }; if ($pkgCfg.egress_profile) { & $set 'egress_profile' $pkgCfg.egress_profile }; foreach ($k in @('snapshot_interval_secs','keystroke_biometrics_enabled','redact_command_lines','event_telemetry_enabled','corporate_domains','approved_usb_ids','policy_matrix_path')) { if ($null -ne $pkgCfg.$k) { $j | Add-Member -NotePropertyName $k -NotePropertyValue $pkgCfg.$k -Force } }; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'agent_token' $env:ARG_AGENT_TOKEN; & $set 'enrollment_token' $env:ARG_ENROLL_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $p=Join-Path $env:DATA_DIR 'agent_config.json'; $pkgCfg=(Get-Content (Join-Path $env:PKG_DIR 'agent_config.json') -Raw | ConvertFrom-Json); $j=$null; try { $raw=Get-Content $p -Raw; if ($raw) { $j=$raw | ConvertFrom-Json } } catch {}; if (-not $j) { $j=$pkgCfg }; $set={ param($n,$v) if ($null -ne $v -and $v -ne '') { $j | Add-Member -NotePropertyName $n -NotePropertyValue $v -Force } }; & $set 'agent_id' ('AGENT-' + $env:COMPUTERNAME); & $set 'server_url' $env:ARG_SERVER_URL; if (-not $j.server_url -and $pkgCfg.server_url) { & $set 'server_url' $pkgCfg.server_url }; if (-not $j.crypto_scheme -and $pkgCfg.crypto_scheme) { & $set 'crypto_scheme' $pkgCfg.crypto_scheme }; if ($pkgCfg.egress_profile) { & $set 'egress_profile' $pkgCfg.egress_profile }; foreach ($k in @('snapshot_interval_secs','keystroke_biometrics_enabled','redact_command_lines','event_telemetry_enabled','corporate_domains','approved_usb_ids','policy_matrix_path')) { if ($null -ne $pkgCfg.$k) { $j | Add-Member -NotePropertyName $k -NotePropertyValue $pkgCfg.$k -Force } }; & $set 'aes_key_base64' $env:ARG_AES_KEY; & $set 'agent_token' $env:ARG_AGENT_TOKEN; & $set 'ed25519_public_key_hex' $env:ARG_ED25519_PUBKEY; & $set 'tls_ca_cert_path' $env:ARG_TLS_CA; [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 10)); if (-not $j.server_url -or -not $j.aes_key_base64) { exit 2 } } catch { Write-Host $_; exit 1 }"
 set "CFG_RESULT=%errorlevel%"
 if "%CFG_RESULT%"=="2" (
     echo [-] ERROR: server_url and aes_key_base64 are required. Put site.key next to install.bat or pass --aes-key; set server_url with --server-url if needed.

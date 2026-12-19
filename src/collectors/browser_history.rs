@@ -113,10 +113,23 @@ pub fn ingest_browser_extension_event(
         .or_else(|| val.get("tenant"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let tenant_class = classify_account_tenant(&domain, account_tenant.as_deref(), corporate_domains).to_string();
+    let tenant_class =
+        classify_account_tenant(&domain, account_tenant.as_deref(), corporate_domains).to_string();
+    let event_timestamp = val
+        .get("event_time")
+        .or_else(|| val.get("timestamp"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
     let ev = BrowserExtensionEvent {
-        event_id: Uuid::new_v4().to_string(),
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        event_id: val
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        timestamp: event_timestamp,
         session_id,
         user_name: user_name.to_string(),
         browser: val
@@ -128,7 +141,10 @@ pub fn ingest_browser_extension_event(
         destination_domain: domain,
         account_tenant,
         tenant_class,
-        file_name: val.get("file_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        file_name: val
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         size_bytes: val.get("size_bytes").and_then(|v| v.as_u64()),
         outcome: val
             .get("outcome")
@@ -150,7 +166,9 @@ const MAX_VISIT_EVENTS: usize = 500;
 
 /// The Windows user a profile path under `C:\Users` belongs to.
 fn profile_owner(db_path: &Path) -> Option<String> {
-    let mut parts = db_path.components().map(|c| c.as_os_str().to_string_lossy());
+    let mut parts = db_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy());
     parts.find(|p| p.eq_ignore_ascii_case("Users"))?;
     parts.next().map(|p| p.into_owned())
 }
@@ -189,17 +207,35 @@ impl BrowserHistoryCollector {
     }
 
     fn drain_extension_metrics() -> (serde_json::Map<String, serde_json::Value>, bool) {
-        let (events, connected) = bridge().lock().map(|mut st| {
-            let connected = st.extension_seen
-                && chrono::Utc::now().timestamp_millis() - st.last_extension_heartbeat_ms < 300_000;
-            (std::mem::take(&mut st.extension_events), connected)
-        }).unwrap_or_default();
+        let (events, connected) = bridge()
+            .lock()
+            .map(|mut st| {
+                let connected = st.extension_seen
+                    && chrono::Utc::now().timestamp_millis() - st.last_extension_heartbeat_ms
+                        < 300_000;
+                (std::mem::take(&mut st.extension_events), connected)
+            })
+            .unwrap_or_default();
         let available = connected || !events.is_empty();
-        let count = |action: &str| available.then(|| events.iter().filter(|e| e.action == action).count());
+        let count =
+            |action: &str| available.then(|| events.iter().filter(|e| e.action == action).count());
         let metrics = serde_json::Map::from_iter([
-            ("browser_extension_status".into(), json!(if available { "available" } else { "unavailable" })),
-            ("browser_upload_attempts".into(), json!(count("upload_attempt"))),
-            ("cloud_storage_uploads".into(), json!(count("confirmed_upload"))),
+            (
+                "browser_extension_status".into(),
+                json!(if available {
+                    "available"
+                } else {
+                    "unavailable"
+                }),
+            ),
+            (
+                "browser_upload_attempts".into(),
+                json!(count("upload_attempt")),
+            ),
+            (
+                "cloud_storage_uploads".into(),
+                json!(count("confirmed_upload")),
+            ),
             ("browser_paste_events".into(), json!(count("paste"))),
             ("extension_events".into(), json!(events)),
         ]);
@@ -216,7 +252,10 @@ impl BrowserHistoryCollector {
             crate::collectors::CollectorId::Http.as_str(),
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             metrics.into(),
-            QualityFlags { exact: true, ..Default::default() },
+            QualityFlags {
+                exact: true,
+                ..Default::default()
+            },
         ))
     }
 
@@ -286,6 +325,87 @@ impl BrowserHistoryCollector {
         results
     }
 
+    pub fn collect_profile_db_with_spool(
+        kind: &str,
+        db_path: &Path,
+        spooler: &crate::spool::sqlite_spool::SqliteSpooler,
+        window_id: &str,
+    ) -> rusqlite::Result<(usize, Option<i64>)> {
+        let Some(visits) = Self::query_profile_visits(kind, db_path, Some(spooler)) else {
+            return Ok((0, None));
+        };
+        Self::persist_visits_with_spool(kind, db_path, &visits, spooler, window_id)
+    }
+
+    fn persist_visits_with_spool(
+        kind: &str,
+        db_path: &Path,
+        visits: &[(String, i64, bool)],
+        spooler: &crate::spool::sqlite_spool::SqliteSpooler,
+        window_id: &str,
+    ) -> rusqlite::Result<(usize, Option<i64>)> {
+        let db_key = db_path.to_string_lossy().to_string();
+        let offset = if kind == "firefox" {
+            0
+        } else {
+            CHROME_EPOCH_OFFSET_US
+        };
+        let owner = profile_owner(db_path);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut committed = 0usize;
+        let max_ts = visits.iter().map(|(_, t, _)| *t).max();
+        for (url, raw_ts, is_after_hours) in visits {
+            let unix_us = raw_ts - offset;
+            let rest = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            let domain = rest.split('/').next().unwrap_or("unknown").to_lowercase();
+            let owner_key = owner.as_deref().unwrap_or("unknown");
+            let record_id = format!("visit:{kind}:{owner_key}:{unix_us}:{domain}");
+            let occurred_at = chrono::DateTime::from_timestamp_micros(unix_us)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_else(|| now.clone());
+            let payload = json!({
+                "event_id": record_id,
+                "event_time": occurred_at,
+                "action": "web_visit",
+                "destination_domain": domain,
+                "browser": kind,
+                "user_name": owner,
+                "is_after_hours": is_after_hours,
+            });
+            let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let cursor_val = raw_ts.to_string();
+            let obs = crate::spool::sqlite_spool::ObservationInput {
+                source_id: "browser-history",
+                partition_key: &db_key,
+                source_record_id: &record_id,
+                occurred_at: &occurred_at,
+                observed_at: &now,
+                window_id,
+                coverage_status: "available",
+                payload_bytes: &payload_bytes,
+            };
+            let cur = crate::spool::sqlite_spool::CursorUpdate {
+                source_id: "browser-history",
+                partition_key: &db_key,
+                generation: kind,
+                cursor_value: &cursor_val,
+                last_event_time: Some(&occurred_at),
+            };
+            if matches!(
+                spooler.commit_observation_with_cursor(Some(&obs), &cur, None)?,
+                crate::spool::sqlite_spool::ObservationCommitOutcome::Committed { .. }
+            ) {
+                committed += 1;
+            }
+            if let Ok(mut g) = bridge().lock() {
+                g.visit_cursors.insert(db_key.clone(), *raw_ts);
+            }
+        }
+        Ok((committed, max_ts))
+    }
+
     fn query_profile_visits(
         kind: &str,
         db_path: &Path,
@@ -327,7 +447,8 @@ impl BrowserHistoryCollector {
                 });
 
             if kind == "firefox" {
-                let default_cutoff = (chrono::Utc::now().timestamp_micros()) - 86_400 * 1_000_000_i64;
+                let default_cutoff =
+                    (chrono::Utc::now().timestamp_micros()) - 86_400 * 1_000_000_i64;
                 let since = prev_cursor.unwrap_or(default_cutoff);
                 if let Ok(mut stmt) = c.prepare(
                     "SELECT p.url, h.visit_date FROM moz_historyvisits h JOIN moz_places p ON p.id = h.place_id WHERE h.visit_date > ?1 ORDER BY h.visit_date ASC LIMIT 2000",
@@ -368,43 +489,8 @@ impl BrowserHistoryCollector {
                 }
             }
 
-            if let Some(max_ts) = out.iter().map(|(_, t, _)| *t).max() {
-                if let Ok(mut g) = bridge().lock() {
-                    g.visit_cursors.insert(db_key.clone(), max_ts);
-                }
-                if let Some(sp) = spooler {
-                    let val = max_ts.to_string();
-                    let cur = crate::spool::sqlite_spool::CursorUpdate {
-                        source_id: "browser-history",
-                        partition_key: &db_key,
-                        generation: kind,
-                        cursor_value: &val,
-                        last_event_time: None,
-                    };
-                    let _ = sp.commit_observation_with_cursor(None, &cur, None);
-                }
-            } else if prev_cursor.is_none() {
-                // Establish initial baseline cleanly even when 0 recent rows
-                let now_marker = if kind == "firefox" {
-                    chrono::Utc::now().timestamp_micros()
-                } else {
-                    chrono::Utc::now().timestamp_micros() + 11_644_473_600 * 1_000_000
-                };
-                if let Ok(mut g) = bridge().lock() {
-                    g.visit_cursors.insert(db_key.clone(), now_marker);
-                }
-                if let Some(sp) = spooler {
-                    let val = now_marker.to_string();
-                    let cur = crate::spool::sqlite_spool::CursorUpdate {
-                        source_id: "browser-history",
-                        partition_key: &db_key,
-                        generation: kind,
-                        cursor_value: &val,
-                        last_event_time: None,
-                    };
-                    let _ = sp.commit_observation_with_cursor(None, &cur, None);
-                }
-            }
+            // Cursor persistence is handled atomically alongside observations in
+            // `persist_visits_with_spool` (and when no spooler is attached, in memory by the caller).
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(with_suffix(&tmp_path, suffix));
@@ -443,11 +529,35 @@ impl Collector for BrowserHistoryCollector {
         let mut visits_with_time = Vec::new();
         for (kind, path) in &candidates {
             if let Some(visits) = Self::query_profile_visits(kind, path, spooler) {
+                if let Some(spool) = spooler {
+                    if let Err(err) =
+                        Self::persist_visits_with_spool(kind, path, &visits, spool, _window_id)
+                    {
+                        log::warn!(
+                            "browser_history: failed to persist visits for {}: {err}",
+                            path.display()
+                        );
+                    }
+                } else if let Some(max_ts) = visits.iter().map(|(_, t, _)| *t).max() {
+                    if let Ok(mut g) = bridge().lock() {
+                        g.visit_cursors
+                            .insert(path.to_string_lossy().to_string(), max_ts);
+                    }
+                }
                 profiles_scanned += 1;
                 let owner = profile_owner(path);
                 for (u, raw_ts, after_hr) in visits {
-                    let offset = if kind == "firefox" { 0 } else { CHROME_EPOCH_OFFSET_US };
-                    visits_with_time.push((u.clone(), raw_ts - offset, kind.clone(), owner.clone()));
+                    let offset = if kind == "firefox" {
+                        0
+                    } else {
+                        CHROME_EPOCH_OFFSET_US
+                    };
+                    visits_with_time.push((
+                        u.clone(),
+                        raw_ts - offset,
+                        kind.clone(),
+                        owner.clone(),
+                    ));
                     if after_hr {
                         after_hours_visits += 1;
                     }
@@ -459,7 +569,9 @@ impl Collector for BrowserHistoryCollector {
         let domains: Vec<String> = all_urls
             .iter()
             .filter_map(|u| {
-                let s = u.trim_start_matches("https://").trim_start_matches("http://");
+                let s = u
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://");
                 s.split('/').next().map(|h| h.to_lowercase())
             })
             .collect();
@@ -482,8 +594,22 @@ impl Collector for BrowserHistoryCollector {
             0.0
         };
 
-        let file_sharing_kw = ["drive.google", "onedrive", "dropbox", "mega.nz", "wetransfer", "box.com"];
-        let job_search_kw = ["linkedin", "indeed", "glassdoor", "monster", "naukri", "jobsite"];
+        let file_sharing_kw = [
+            "drive.google",
+            "onedrive",
+            "dropbox",
+            "mega.nz",
+            "wetransfer",
+            "box.com",
+        ];
+        let job_search_kw = [
+            "linkedin",
+            "indeed",
+            "glassdoor",
+            "monster",
+            "naukri",
+            "jobsite",
+        ];
         let suspicious_tlds = [".ru", ".cn", ".tk", ".xyz", ".top", ".pw"];
 
         // Visits that matter for a leak or an attack, each with its own time. Only the domain is
@@ -491,7 +617,9 @@ impl Collector for BrowserHistoryCollector {
         let visit_events: Vec<serde_json::Value> = visits_with_time
             .iter()
             .filter_map(|(url, unix_us, browser, owner)| {
-                let rest = url.trim_start_matches("https://").trim_start_matches("http://");
+                let rest = url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://");
                 let domain = rest.split('/').next()?.to_lowercase();
                 let category = if file_sharing_kw.iter().any(|k| domain.contains(k)) {
                     "file_sharing"
@@ -501,8 +629,9 @@ impl Collector for BrowserHistoryCollector {
                     return None;
                 };
                 let time = chrono::DateTime::from_timestamp_micros(*unix_us)?;
+                let owner_key = owner.as_deref().unwrap_or("unknown");
                 Some(json!({
-                    "event_id": Uuid::new_v4().to_string(),
+                    "event_id": format!("visit:{browser}:{owner_key}:{unix_us}:{domain}"),
                     "event_time": time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     "action": "web_visit",
                     "destination_domain": domain,
@@ -528,7 +657,7 @@ impl Collector for BrowserHistoryCollector {
             .count();
         let corporate_visits = domains
             .iter()
-            .filter(|d| classify_account_tenant(d, None, &corporate_domains) == "corporate")
+            .filter(|d| classify_account_tenant(d, None, corporate_domains) == "corporate")
             .count();
         let external_domains = domains
             .iter()
@@ -560,33 +689,35 @@ impl Collector for BrowserHistoryCollector {
         };
 
         let found = profiles_scanned > 0;
+        let opt_num = |v: f64| if found { json!(v) } else { serde_json::Value::Null };
+        let opt_usize = |v: usize| if found { json!(v) } else { serde_json::Value::Null };
         let mut result = CollectorResult::success(
             self.name(),
             now,
             json!({
-                "http_count": all_urls.len() as f64,
-                "daily_http_request_count": all_urls.len() as f64,
-                "http_request_count": all_urls.len() as f64,
-                "unique_url_count": unique_urls.len() as f64,
-                "suspicious_url_count": suspicious_urls as f64,
-                "file_sharing_site_visits": file_sharing_visits as f64,
-                "file_sharing_visit_count": file_sharing_visits as f64,
-                "job_search_site_visits": job_search_visits as f64,
-                "corporate_domain_visits": corporate_visits as f64,
-                "http_after_hours": if found { json!(after_hours_visits as f64) } else { serde_json::Value::Null },
-                "daily_unique_domain_count": domain_freq.len() as f64,
-                "unique_domain_count": domain_freq.len() as f64,
-                "daily_new_domain_count": if found { json!(new_domain_count as f64) } else { serde_json::Value::Null },
-                "new_domain_count": if found { json!(new_domain_count as f64) } else { serde_json::Value::Null },
-                "daily_domain_access_entropy": (entropy * 1000.0).round() / 1000.0,
-                "domain_access_entropy": (entropy * 1000.0).round() / 1000.0,
-                "daily_external_domain_ratio": (external_ratio * 1000.0).round() / 1000.0,
-                "external_domain_ratio": (external_ratio * 1000.0).round() / 1000.0,
-                "url_access_count": all_urls.len(),
+                "http_count": opt_num(all_urls.len() as f64),
+                "daily_http_request_count": opt_num(all_urls.len() as f64),
+                "http_request_count": opt_num(all_urls.len() as f64),
+                "unique_url_count": opt_num(unique_urls.len() as f64),
+                "suspicious_url_count": opt_num(suspicious_urls as f64),
+                "file_sharing_site_visits": opt_num(file_sharing_visits as f64),
+                "file_sharing_visit_count": opt_num(file_sharing_visits as f64),
+                "job_search_site_visits": opt_num(job_search_visits as f64),
+                "corporate_domain_visits": opt_num(corporate_visits as f64),
+                "http_after_hours": opt_num(after_hours_visits as f64),
+                "daily_unique_domain_count": opt_num(domain_freq.len() as f64),
+                "unique_domain_count": opt_num(domain_freq.len() as f64),
+                "daily_new_domain_count": opt_num(new_domain_count as f64),
+                "new_domain_count": opt_num(new_domain_count as f64),
+                "daily_domain_access_entropy": opt_num((entropy * 1000.0).round() / 1000.0),
+                "domain_access_entropy": opt_num((entropy * 1000.0).round() / 1000.0),
+                "daily_external_domain_ratio": opt_num((external_ratio * 1000.0).round() / 1000.0),
+                "external_domain_ratio": opt_num((external_ratio * 1000.0).round() / 1000.0),
+                "url_access_count": opt_usize(all_urls.len()),
                 "profiles_scanned": profiles_scanned,
-                "domain_entropy": (entropy * 1000.0).round() / 1000.0,
-                "watchlisted_domain_hits": suspicious_urls,
-                "external_url_ratio": (external_ratio * 1000.0).round() / 1000.0,
+                "domain_entropy": opt_num((entropy * 1000.0).round() / 1000.0),
+                "watchlisted_domain_hits": opt_usize(suspicious_urls),
+                "external_url_ratio": opt_num((external_ratio * 1000.0).round() / 1000.0),
                 "browser_db_found": found,
                 "visit_events": visit_events,
             }),
@@ -653,5 +784,13 @@ mod tests {
             classify_account_tenant("acme.com", None, &corp),
             "corporate"
         );
+    }
+
+    #[test]
+    fn profile_owner_extracts_windows_username() {
+        let p = Path::new(r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\History");
+        assert_eq!(profile_owner(p).as_deref(), Some("alice"));
+        let other = Path::new(r"C:\Temp\History");
+        assert_eq!(profile_owner(other), None);
     }
 }

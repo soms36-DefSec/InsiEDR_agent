@@ -31,7 +31,9 @@ pub struct TaskSupervisor<T> {
 
 impl<T: Send + 'static> Default for TaskSupervisor<T> {
     fn default() -> Self {
-        Self { pending: Mutex::new(HashMap::new()) }
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -49,7 +51,9 @@ impl<T: Send + 'static> TaskSupervisor<T> {
         let finished = match rx.try_recv() {
             Err(TryRecvError::Empty) => return Late::StillRunning,
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("task thread ended without a result".to_string()),
+            Err(TryRecvError::Disconnected) => {
+                Err("task thread ended without a result".to_string())
+            }
         };
         pending.remove(name);
         Late::Finished(finished)
@@ -62,16 +66,18 @@ impl<T: Send + 'static> TaskSupervisor<T> {
         task: impl FnOnce() -> T + Send + 'static,
     ) -> Outcome<T> {
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new().name(name.to_string()).spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(task)).map_err(|panic| {
-                panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string())
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(task)).map_err(|panic| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string())
+                });
+                let _ = tx.send(result);
             });
-            let _ = tx.send(result);
-        });
         if let Err(e) = spawned {
             return Outcome::Failed(format!("could not start thread: {e}"));
         }
@@ -97,7 +103,10 @@ mod tests {
     fn panic_is_contained_and_next_run_succeeds() {
         let s = TaskSupervisor::<u32>::default();
         let long = Duration::from_secs(5);
-        assert_eq!(s.run("t", long, || panic!("boom")), Outcome::Failed("boom".to_string()));
+        assert_eq!(
+            s.run("t", long, || panic!("boom")),
+            Outcome::Failed("boom".to_string())
+        );
         assert_eq!(s.poll_late("t"), Late::Idle);
         assert_eq!(s.run("t", long, || 7), Outcome::Done(7));
     }
@@ -113,7 +122,10 @@ mod tests {
         assert_eq!(outcome, Outcome::TimedOut);
         assert_eq!(s.poll_late("slow"), Late::StillRunning);
         // Other tasks are unaffected while one hangs.
-        assert_eq!(s.run("other", Duration::from_secs(5), || 1), Outcome::Done(1));
+        assert_eq!(
+            s.run("other", Duration::from_secs(5), || 1),
+            Outcome::Done(1)
+        );
 
         release.send(()).unwrap();
         let late = (0..500)

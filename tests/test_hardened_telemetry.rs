@@ -12,20 +12,40 @@ fn test_hardened_process_watcher_exports_full_process_list() {
     assert_eq!(res.name, "process-watcher");
 
     // Verify processes array exists and is populated
-    let processes = res.metrics.get("processes").expect("processes field must be present in metrics");
+    let processes = res
+        .metrics
+        .get("processes")
+        .expect("processes field must be present in metrics");
     assert!(processes.is_array(), "processes must be an array");
     let proc_list = processes.as_array().unwrap();
-    assert!(!proc_list.is_empty(), "processes list must not be empty on an active Windows host");
+    assert!(
+        !proc_list.is_empty(),
+        "processes list must not be empty on an active Windows host"
+    );
 
     // Verify each process entry has required fields
     let first = &proc_list[0];
     assert!(first.get("pid").is_some(), "process item must contain pid");
-    assert!(first.get("name").is_some(), "process item must contain name");
-    assert!(first.get("source").is_some(), "process item must contain source");
+    assert!(
+        first.get("name").is_some(),
+        "process item must contain name"
+    );
+    assert!(
+        first.get("source").is_some(),
+        "process item must contain source"
+    );
 
     // Verify process_count matches the assembled processes length
-    let count = res.metrics.get("process_count").and_then(|v| v.as_u64()).unwrap_or(0);
-    assert_eq!(count, proc_list.len() as u64, "process_count must equal processes array length");
+    let count = res
+        .metrics
+        .get("process_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert_eq!(
+        count,
+        proc_list.len() as u64,
+        "process_count must equal processes array length"
+    );
 }
 
 #[test]
@@ -57,7 +77,10 @@ fn test_hardened_network_collector_deterministic_success_and_denied() {
     assert!(res.success, "Mocked network collection should succeed");
     assert_eq!(res.name, "network");
 
-    let connections = res.metrics.get("connections_sample").expect("connections_sample field must be present");
+    let connections = res
+        .metrics
+        .get("connections_sample")
+        .expect("connections_sample field must be present");
     let conn_list = connections.as_array().unwrap();
     assert_eq!(conn_list.len(), 1);
     assert_eq!(conn_list[0]["local_addr"], "10.0.0.5:51234");
@@ -92,11 +115,20 @@ fn test_agent_id_auto_binding_and_stale_template_correction() {
     assert_eq!(resolve_agent_id(None, hostname), "AGENT-DATASL-173");
 
     // 2. Stale AGENT-SANDY template on DATASL-173 is auto-corrected
-    assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "DATASL-173"), "AGENT-DATASL-173");
-    assert_eq!(resolve_agent_id(Some("agent-sandy"), "DATASL-173"), "AGENT-DATASL-173");
+    assert_eq!(
+        resolve_agent_id(Some("AGENT-SANDY"), "DATASL-173"),
+        "AGENT-DATASL-173"
+    );
+    assert_eq!(
+        resolve_agent_id(Some("agent-sandy"), "DATASL-173"),
+        "AGENT-DATASL-173"
+    );
 
     // 3. Stale AGENT-SANDY on actual SANDY is preserved
-    assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "SANDY"), "AGENT-SANDY");
+    assert_eq!(
+        resolve_agent_id(Some("AGENT-SANDY"), "SANDY"),
+        "AGENT-SANDY"
+    );
 
     // 4. Cadence intervals default to 60s
     let cfg = AgentConfig::test_default();
@@ -107,9 +139,9 @@ fn test_agent_id_auto_binding_and_stale_template_correction() {
 
 #[test]
 fn test_autonomous_engine_audit_mode_and_alert_drain() {
+    use chrono::Utc;
     use insiedr_core::engine::evaluator::AutonomousEngine;
     use insiedr_core::etw::types::EtwProcessStart;
-    use chrono::Utc;
 
     // Default autonomous_enabled = false (Audit mode)
     let engine = AutonomousEngine::new("http://172.16.22.198:8000".to_string(), false);
@@ -128,7 +160,11 @@ fn test_autonomous_engine_audit_mode_and_alert_drain() {
     let a = alert.unwrap();
     assert_eq!(a.rule_id, "IOA-001");
     // Action taken must be simulated in dry-run mode
-    assert!(a.action_taken.contains("DRY RUN"), "Action must be simulated dry-run: {}", a.action_taken);
+    assert!(
+        a.action_taken.contains("DRY RUN"),
+        "Action must be simulated dry-run: {}",
+        a.action_taken
+    );
 
     // Drain alerts
     let drained = engine.drain_alerts();
@@ -143,8 +179,14 @@ fn test_autonomous_engine_audit_mode_and_alert_drain() {
 fn test_firewall_server_isolation_ip_resolution() {
     use insiedr_core::control::isolate::extract_ip_or_host;
 
-    assert_eq!(extract_ip_or_host("http://172.16.22.198:8000"), "172.16.22.198");
-    assert_eq!(extract_ip_or_host("https://edr-c2.corp.internal:443/telemetry"), "edr-c2.corp.internal");
+    assert_eq!(
+        extract_ip_or_host("http://172.16.22.198:8000"),
+        "172.16.22.198"
+    );
+    assert_eq!(
+        extract_ip_or_host("https://edr-c2.corp.internal:443/telemetry"),
+        "edr-c2.corp.internal"
+    );
     assert_eq!(extract_ip_or_host("10.0.0.5:9000"), "10.0.0.5");
 }
 
@@ -163,7 +205,9 @@ fn test_stage1_honest_telemetry_and_batch_contract() {
     assert_eq!(EmailCollector::new().id(), CollectorId::EmailMonitor);
     assert_eq!(email.status, "success");
     assert!(email.metrics.get("outbound_attachment_count").is_none());
-    assert!(lsass.status == "unsupported" || lsass.status == "success" || lsass.status == "critical");
+    assert!(
+        lsass.status == "unsupported" || lsass.status == "success" || lsass.status == "critical"
+    );
     assert!(wmi.status == "unsupported" || wmi.status == "success" || wmi.status == "critical");
 
     let mut payload = TelemetryPayload::with_username(
@@ -214,7 +258,10 @@ fn test_stage1_honest_telemetry_and_batch_contract() {
     );
     assert_eq!(batch.events.len(), 4);
     assert_eq!(batch.events[0].status.as_deref(), Some("success"));
-    assert_eq!(batch.events[1].status.as_deref(), Some(lsass_status.as_str()));
+    assert_eq!(
+        batch.events[1].status.as_deref(),
+        Some(lsass_status.as_str())
+    );
     if lsass_status == "unsupported" {
         assert_eq!(batch.events[1].event_action, "unsupported");
         assert_eq!(
@@ -269,10 +316,7 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
         CursorUpdate, ObservationCommitOutcome, ObservationInput, SqliteSpooler,
     };
 
-    let path = std::env::temp_dir().join(format!(
-        "insiedr-sec170-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("insiedr-sec170-{}.sqlite", uuid::Uuid::new_v4()));
 
     let bounds = WindowBounds::for_timestamp_ms(1_700_000_000_000, 0);
     let mut win = WindowReducerState::new("ep-170", bounds, 1, "v1", 0);
@@ -284,21 +328,38 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
         assert_eq!(spooler.init_boot_generation(1_700_000_000).unwrap(), 1);
 
         let steps = [
-            ("usb-rec-1", UsbTransition::Arrival {
-                device_id: "USB-A".into(),
-                physical_serial: Some("SER-A".into()),
-                volumes: vec!["E:".into()],
-                approved: Some(true),
-                mount_generation: 1,
-            }, "2026-11-26T00:00:10Z", "1"),
-            ("usb-rec-2", UsbTransition::Removal { device_id: "USB-A".into() }, "2026-11-26T00:01:00Z", "2"),
-            ("usb-rec-3", UsbTransition::Arrival {
-                device_id: "USB-A".into(),
-                physical_serial: Some("SER-A".into()),
-                volumes: vec!["E:".into()],
-                approved: Some(true),
-                mount_generation: 2,
-            }, "2026-11-26T00:02:00Z", "3"),
+            (
+                "usb-rec-1",
+                UsbTransition::Arrival {
+                    device_id: "USB-A".into(),
+                    physical_serial: Some("SER-A".into()),
+                    volumes: vec!["E:".into()],
+                    approved: Some(true),
+                    mount_generation: 1,
+                },
+                "2026-11-26T00:00:10Z",
+                "1",
+            ),
+            (
+                "usb-rec-2",
+                UsbTransition::Removal {
+                    device_id: "USB-A".into(),
+                },
+                "2026-11-26T00:01:00Z",
+                "2",
+            ),
+            (
+                "usb-rec-3",
+                UsbTransition::Arrival {
+                    device_id: "USB-A".into(),
+                    physical_serial: Some("SER-A".into()),
+                    volumes: vec!["E:".into()],
+                    approved: Some(true),
+                    mount_generation: 2,
+                },
+                "2026-11-26T00:02:00Z",
+                "3",
+            ),
         ];
 
         for (rec_id, tr, ts, cur_val) in steps {
@@ -321,7 +382,9 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
                 last_event_time: Some(ts),
             };
             assert!(matches!(
-                spooler.commit_observation_with_cursor(Some(&obs), &cur, None).unwrap(),
+                spooler
+                    .commit_observation_with_cursor(Some(&obs), &cur, None)
+                    .unwrap(),
                 ObservationCommitOutcome::Committed { .. }
             ));
             win.apply_usb_transition(tr, ts);
@@ -330,7 +393,9 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
         spooler.save_open_window_checkpoint(&win).unwrap();
 
         // Now commit removal at second 170 BEFORE a simulated crash before window close!
-        let rem_170 = UsbTransition::Removal { device_id: "USB-A".into() };
+        let rem_170 = UsbTransition::Removal {
+            device_id: "USB-A".into(),
+        };
         let bytes_170 = serde_json::to_vec(&rem_170).unwrap();
         let obs_170 = ObservationInput {
             source_id: "usb-pnp",
@@ -349,7 +414,9 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
             cursor_value: "4",
             last_event_time: Some("2026-11-26T00:02:50Z"),
         };
-        spooler.commit_observation_with_cursor(Some(&obs_170), &cur_170, None).unwrap();
+        spooler
+            .commit_observation_with_cursor(Some(&obs_170), &cur_170, None)
+            .unwrap();
         // Simulated abrupt crash BEFORE updating checkpoint or sealing window!
     }
 
@@ -371,7 +438,11 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
         let unreplayed = spooler
             .list_observations_after(recovered.journal_cutoff_obs_id, Some(&recovered.window_id))
             .unwrap();
-        assert_eq!(unreplayed.len(), 1, "Only the post-checkpoint observation (id=4) must replay");
+        assert_eq!(
+            unreplayed.len(),
+            1,
+            "Only the post-checkpoint observation (id=4) must replay"
+        );
         for obs in unreplayed {
             let tr: UsbTransition = serde_json::from_value(obs.payload_json).unwrap();
             recovered.apply_usb_transition(tr, &obs.observed_at);
@@ -386,7 +457,9 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
 
         let next_bounds = WindowBounds::for_timestamp_ms(bounds.end_unix_ms, 0);
         let next_win = recovered.start_successor(next_bounds, boot_gen);
-        spooler.seal_window_atomic(&sealed, &recovered, Some(&next_win)).unwrap();
+        spooler
+            .seal_window_atomic(&sealed, &recovered, Some(&next_win))
+            .unwrap();
 
         let (_, seq_start, seq_end) = spooler
             .freeze_batch_atomic(
@@ -411,7 +484,7 @@ fn test_stage2_second_170_fault_boundaries_and_offline_recovery() {
         assert!(spooler.has_ack_receipt("batch-sec170").unwrap());
     }
 
-        let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("lock"));
     let _ = std::fs::remove_file(path.with_extension("key"));
 }
@@ -430,9 +503,7 @@ fn test_stage3_cross_window_usb_release_gate() {
     use insiedr_core::protocol::payload::{
         BatchPriority, CollectorResult, QualityFlags, TelemetryBatch,
     };
-    use insiedr_core::spool::sqlite_spool::{
-        CursorUpdate, ObservationInput, SqliteSpooler,
-    };
+    use insiedr_core::spool::sqlite_spool::{CursorUpdate, ObservationInput, SqliteSpooler};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
@@ -572,7 +643,10 @@ fn test_stage3_cross_window_usb_release_gate() {
     }
     let (dm_evs1, dm_m1, _) = dm.drain_events();
     assert_eq!(dm_m1.attempted_transfers, 1);
-    assert_eq!(dm_m1.completed_transfers, 0, "Cross-window copy must NOT complete prematurely in Window 1");
+    assert_eq!(
+        dm_m1.completed_transfers, 0,
+        "Cross-window copy must NOT complete prematurely in Window 1"
+    );
     assert_eq!(dm_m1.observed_bytes_delta, 524_288);
     assert_eq!(dm.active_transfer_count(), 1);
     win1.increment_counter("attempted_transfers", dm_m1.attempted_transfers);
@@ -582,7 +656,9 @@ fn test_stage3_cross_window_usb_release_gate() {
     let sealed1 = win1.into_sealed_record(b0.end_unix_ms);
     let b1 = WindowBounds::for_timestamp_ms(b0.end_unix_ms, 0);
     let mut win2 = win1.start_successor(b1, boot_gen);
-    spooler.seal_window_atomic(&sealed1, &win1, Some(&win2)).unwrap();
+    spooler
+        .seal_window_atomic(&sealed1, &win1, Some(&win2))
+        .unwrap();
 
     // Window 2: remaining 512 KiB written & copy completes at t = 190s
     for _ in 0..8 {
@@ -669,8 +745,12 @@ fn test_stage3_cross_window_usb_release_gate() {
     let sealed2 = win2.into_sealed_record(b1.end_unix_ms);
 
     // Verify cross-window totals & exact attributions
-    let total_insertions = sealed1.summary_payload["usb"]["insertions"].as_u64().unwrap()
-        + sealed2.summary_payload["usb"]["insertions"].as_u64().unwrap();
+    let total_insertions = sealed1.summary_payload["usb"]["insertions"]
+        .as_u64()
+        .unwrap()
+        + sealed2.summary_payload["usb"]["insertions"]
+            .as_u64()
+            .unwrap();
     assert_eq!(total_insertions, 2);
     assert_eq!(sealed2.summary_payload["usb"]["removals"], 1);
     assert!(sealed2.partial);
@@ -680,7 +760,11 @@ fn test_stage3_cross_window_usb_release_gate() {
         .iter()
         .filter(|e| e.operation_outcome == "completed")
         .collect();
-    assert_eq!(completed.len(), 1, "Zero duplicate copies or chunk inflation");
+    assert_eq!(
+        completed.len(),
+        1,
+        "Zero duplicate copies or chunk inflation"
+    );
     assert_eq!(completed[0].transfer_id, tid1);
     assert_eq!(completed[0].observed_bytes, 1_048_576);
     assert_eq!(completed[0].user_name.as_deref(), Some("CORP\\bob"));
@@ -699,7 +783,10 @@ fn test_stage3_cross_window_usb_release_gate() {
     // Verify all events serialize into a valid offline TelemetryBatch for SOC ingest
     let all_usb_evs: Vec<_> = usb_evs1.into_iter().chain(usb_evs2).collect();
     assert_eq!(
-        all_usb_evs.iter().filter(|e| e.action == UsbEventAction::Arrival).count(),
+        all_usb_evs
+            .iter()
+            .filter(|e| e.action == UsbEventAction::Arrival)
+            .count(),
         2
     );
     let col_usb = CollectorResult::success(
@@ -733,7 +820,9 @@ fn test_stage3_cross_window_usb_release_gate() {
         cursor_value: "2",
         last_event_time: Some("2023-11-14T22:17:10.000Z"),
     };
-    spooler.commit_observation_with_cursor(Some(&obs_in), &cur_up, None).unwrap();
+    spooler
+        .commit_observation_with_cursor(Some(&obs_in), &cur_up, None)
+        .unwrap();
 
     let batch = TelemetryBatch::from_collectors(
         uuid::Uuid::new_v4().to_string(),
@@ -913,7 +1002,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.user_name.as_deref() != Some(expected_user) {
             wrong_user_confirmed += 1;
         }
@@ -977,7 +1069,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let can = evs.iter().find(|e| e.operation_outcome == "canceled").unwrap();
+        let can = evs
+            .iter()
+            .find(|e| e.operation_outcome == "canceled")
+            .unwrap();
         if can.user_name.as_deref() != Some("CORP\\bob") {
             wrong_user_confirmed += 1;
         } else if can.device_id != dev2_id {
@@ -1075,7 +1170,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.source_path.as_deref() == Some(src_a.as_str()) {
             resolved_exact += 1;
         } else {
@@ -1151,7 +1249,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.source_path.is_none()
             && done.relationship_basis == "ambiguous"
             && done.candidate_sources.len() == 2
@@ -1207,7 +1308,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.source_path.is_none() && done.event_action == "destination_closed" {
             resolved_exact += 1;
         } else {
@@ -1324,7 +1428,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.source_path.as_deref() == Some(orig.as_str())
             && done.destination_path == usb_final
             && done.sensitivity_provenance == "labeled_restricted"
@@ -1380,7 +1487,10 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
             "win-m",
         );
         let (evs, _, _) = dm.drain_events();
-        let done = evs.iter().find(|e| e.operation_outcome == "unknown").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e.operation_outcome == "unknown")
+            .unwrap();
         if done.user_name.is_none() && done.attribution_confidence == "unknown" {
             resolved_exact += 1;
         } else {
@@ -1389,11 +1499,24 @@ fn test_stage3_100_attempt_usb_correlation_matrix() {
     }
 
     assert!(total_cases >= 100);
-    assert_eq!(wrong_user_confirmed, 0, "0 wrong-user confirmed claims required");
-    assert_eq!(wrong_device_confirmed, 0, "0 wrong-device confirmed claims required");
-    assert_eq!(wrong_source_confirmed, 0, "0 wrong-source confirmed claims required");
+    assert_eq!(
+        wrong_user_confirmed, 0,
+        "0 wrong-user confirmed claims required"
+    );
+    assert_eq!(
+        wrong_device_confirmed, 0,
+        "0 wrong-device confirmed claims required"
+    );
+    assert_eq!(
+        wrong_source_confirmed, 0,
+        "0 wrong-source confirmed claims required"
+    );
     let accuracy = (resolved_exact as f64) / (total_cases as f64);
-    assert!(accuracy >= 0.95, "Expected >= 95% accuracy across {total_cases} scenarios, got {:.2}%", accuracy * 100.0);
+    assert!(
+        accuracy >= 0.95,
+        "Expected >= 95% accuracy across {total_cases} scenarios, got {:.2}%",
+        accuracy * 100.0
+    );
 }
 
 #[test]
@@ -1411,74 +1534,233 @@ fn test_stage4_all_collector_families_window_reducer_and_480_window_recovery_pac
 
     // Feed representative results across ALL collector families (including unavailable LSASS/WMI + high-severity alerts + subsequent clean scan)
     let samples: Vec<(CollectorId, CollectorResult)> = vec![
-        (CollectorId::ProcessWatcher, CollectorResult::success("process-watcher", "2026-11-26T10:00:10Z", serde_json::json!({
-            "process_count": 120,
-            "executables_from_temp_folder": 1,
-            "tunneling_process_count": 0,
-            "etw_lifecycle_events": {"started_count": 4, "stopped_count": 2, "image_loads_count": 15}
-        }), QualityFlags::default())),
-        (CollectorId::Network, CollectorResult::success("network", "2026-11-26T10:00:10Z", serde_json::json!({
-            "tcp_connections_count": 44,
-            "truncated": false
-        }), QualityFlags::default())),
-        (CollectorId::DnsMonitor, CollectorResult::success("dns-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "total_queries_captured": 18,
-            "suspicious_queries_count": 1,
-            "tunneling_detected": false
-        }), QualityFlags::default())),
-        (CollectorId::Logon, CollectorResult::success("logon", "2026-11-26T10:00:10Z", serde_json::json!({
-            "successful_logons": 2,
-            "failed_logons": 1,
-            "after_hours_logon": true
-        }), QualityFlags::default())),
-        (CollectorId::ShortTermEdrFeature, CollectorResult::success("short-Term_EDR_Feature", "2026-11-26T10:00:10Z", serde_json::json!({
-            "edr_failed_auth_ratio_window": 0.25
-        }), QualityFlags::default())),
-        (CollectorId::Http, CollectorResult::success("http", "2026-11-26T10:00:10Z", serde_json::json!({
-            "total_urls": 12,
-            "suspicious_url_count": 0,
-            "watchlisted_domain_hits": 1
-        }), QualityFlags::default())),
-        (CollectorId::EmailMonitor, CollectorResult::success("email-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "email_clients_installed": 1
-        }), QualityFlags { exact: false, partial: true, elevated: false, heuristic: false })),
-        (CollectorId::ActivityMonitor, CollectorResult::success("activity-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "is_user_active": true
-        }), QualityFlags::default())),
-        (CollectorId::ClipboardMonitor, CollectorResult::success("clipboard-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "clipboard_changes": 3
-        }), QualityFlags::default())),
-        (CollectorId::KeystrokeCollector, CollectorResult::success("keystroke-collector", "2026-11-26T10:00:10Z", serde_json::json!({
-            "sample_count": 48
-        }), QualityFlags::default())),
-        (CollectorId::PersistenceMonitor, CollectorResult::success("persistence-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "entries_count": 6,
-            "modifications_detected": true
-        }), QualityFlags::default())),
-        (CollectorId::DriverMonitor, CollectorResult::success("driver-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "driver_count": 140
-        }), QualityFlags::default())),
-        (CollectorId::NamedPipeMonitor, CollectorResult::success("named-pipe-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "pipe_count": 50
-        }), QualityFlags::default())),
-        (CollectorId::FileIntegrityMonitor, CollectorResult::success("file-integrity-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "event_count": 10
-        }), QualityFlags::default())),
-        (CollectorId::UsnMonitor, CollectorResult::success("usn-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "usn_records_captured": 37,
-            "journal_gap_detected": false
-        }), QualityFlags::default())),
-        (CollectorId::DecoyMonitor, CollectorResult::success("decoy-monitor", "2026-11-26T10:00:10Z", serde_json::json!({
-            "threat_triggered": true,
-            "events_recorded": 1
-        }), QualityFlags::default())),
-        (CollectorId::LsassMonitor, CollectorResult::unsupported("lsass-monitor", "2026-11-26T10:00:10Z", serde_json::json!({}), "No protected-object source", QualityFlags::default())),
-        (CollectorId::WmiActivity, CollectorResult::unsupported("wmi-activity", "2026-11-26T10:00:10Z", serde_json::json!({}), "WMI source unavailable", QualityFlags::default())),
+        (
+            CollectorId::ProcessWatcher,
+            CollectorResult::success(
+                "process-watcher",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "process_count": 120,
+                    "executables_from_temp_folder": 1,
+                    "tunneling_process_count": 0,
+                    "etw_lifecycle_events": {"started_count": 4, "stopped_count": 2, "image_loads_count": 15}
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::Network,
+            CollectorResult::success(
+                "network",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "tcp_connections_count": 44,
+                    "truncated": false
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::DnsMonitor,
+            CollectorResult::success(
+                "dns-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "total_queries_captured": 18,
+                    "suspicious_queries_count": 1,
+                    "tunneling_detected": false
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::Logon,
+            CollectorResult::success(
+                "logon",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "successful_logons": 2,
+                    "failed_logons": 1,
+                    "after_hours_logon": true
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::ShortTermEdrFeature,
+            CollectorResult::success(
+                "short-Term_EDR_Feature",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "edr_failed_auth_ratio_window": 0.25
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::Http,
+            CollectorResult::success(
+                "http",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "total_urls": 12,
+                    "suspicious_url_count": 0,
+                    "watchlisted_domain_hits": 1
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::EmailMonitor,
+            CollectorResult::success(
+                "email-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "email_clients_installed": 1
+                }),
+                QualityFlags {
+                    exact: false,
+                    partial: true,
+                    elevated: false,
+                    heuristic: false,
+                },
+            ),
+        ),
+        (
+            CollectorId::ActivityMonitor,
+            CollectorResult::success(
+                "activity-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "is_user_active": true
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::ClipboardMonitor,
+            CollectorResult::success(
+                "clipboard-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "clipboard_changes": 3
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::KeystrokeCollector,
+            CollectorResult::success(
+                "keystroke-collector",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "sample_count": 48
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::PersistenceMonitor,
+            CollectorResult::success(
+                "persistence-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "entries_count": 6,
+                    "modifications_detected": true
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::DriverMonitor,
+            CollectorResult::success(
+                "driver-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "driver_count": 140
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::NamedPipeMonitor,
+            CollectorResult::success(
+                "named-pipe-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "pipe_count": 50
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::FileIntegrityMonitor,
+            CollectorResult::success(
+                "file-integrity-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "event_count": 10
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::UsnMonitor,
+            CollectorResult::success(
+                "usn-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "usn_records_captured": 37,
+                    "journal_gap_detected": false
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::DecoyMonitor,
+            CollectorResult::success(
+                "decoy-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({
+                    "threat_triggered": true,
+                    "events_recorded": 1
+                }),
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::LsassMonitor,
+            CollectorResult::unsupported(
+                "lsass-monitor",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({}),
+                "No protected-object source",
+                QualityFlags::default(),
+            ),
+        ),
+        (
+            CollectorId::WmiActivity,
+            CollectorResult::unsupported(
+                "wmi-activity",
+                "2026-11-26T10:00:10Z",
+                serde_json::json!({}),
+                "WMI source unavailable",
+                QualityFlags::default(),
+            ),
+        ),
         // Subsequent lower-severity Memory scan must NOT clear the latched max_security_severity = 90.0!
-        (CollectorId::MemoryScanner, CollectorResult::success("memory-scanner", "2026-11-26T10:02:00Z", serde_json::json!({
-            "threats_detected": 0,
-            "unbacked_executable_regions": 0
-        }), QualityFlags::default())),
+        (
+            CollectorId::MemoryScanner,
+            CollectorResult::success(
+                "memory-scanner",
+                "2026-11-26T10:02:00Z",
+                serde_json::json!({
+                    "threats_detected": 0,
+                    "unbacked_executable_regions": 0
+                }),
+                QualityFlags::default(),
+            ),
+        ),
     ];
 
     for (cid, res) in &samples {
@@ -1493,7 +1775,10 @@ fn test_stage4_all_collector_families_window_reducer_and_480_window_recovery_pac
     assert_eq!(sp["counters"]["usn_records_captured"], 37);
     assert_eq!(sp["latched_peaks"]["max_security_severity"], 90.0);
     assert_eq!(sp["latched_flags"]["decoy_threat_triggered"], true);
-    assert_eq!(sp["latched_flags"]["persistence_modifications_detected"], true);
+    assert_eq!(
+        sp["latched_flags"]["persistence_modifications_detected"],
+        true
+    );
     assert_eq!(sp["ending_gauges"]["ending_tcp_connections_sample"], 44);
     assert_eq!(sp["source_health"]["lsass-monitor"], "unavailable");
     assert_eq!(sp["source_health"]["wmi-activity"], "unavailable");
@@ -1504,18 +1789,40 @@ fn test_stage4_all_collector_families_window_reducer_and_480_window_recovery_pac
     let b1 = WindowBounds::for_timestamp_ms(b0.end_unix_ms, 0);
     let win2 = win.start_successor(b1, 1);
     assert!(!win2.open_incident_ids.is_empty());
-    assert_eq!(win2.ending_gauges.get("ending_tcp_connections_sample"), Some(&serde_json::json!(44)));
+    assert_eq!(
+        win2.ending_gauges.get("ending_tcp_connections_sample"),
+        Some(&serde_json::json!(44))
+    );
 
     // Verify High spool pressure pauses Inventory & Memory enrichment while preserving Security Collectors
-    assert!(!should_collect_for_pressure(CollectorId::MemoryScanner, true, true, SpoolPressure::High, false));
-    assert!(!should_collect_for_pressure(CollectorId::Http, true, true, SpoolPressure::High, false));
-    assert!(should_collect_for_pressure(CollectorId::IoaAlerts, true, true, SpoolPressure::Critical, true));
+    assert!(!should_collect_for_pressure(
+        CollectorId::MemoryScanner,
+        true,
+        true,
+        SpoolPressure::High,
+        false
+    ));
+    assert!(!should_collect_for_pressure(
+        CollectorId::Http,
+        true,
+        true,
+        SpoolPressure::High,
+        false
+    ));
+    assert!(should_collect_for_pressure(
+        CollectorId::IoaAlerts,
+        true,
+        true,
+        SpoolPressure::Critical,
+        true
+    ));
 
     // Verify 480 offline windows (24h outage) pack in <= 60 batches (<= 3h drain at 180s slots, >= 7.0 avg windows/slot!)
     let mut cfg = AgentConfig::test_default();
     cfg.recovery_packing_enabled = true;
     cfg.recovery_pack_max_windows = 9;
-    let spool_path = std::env::temp_dir().join(format!("insiedr-s4-480-{}.sqlite", uuid::Uuid::new_v4()));
+    let spool_path =
+        std::env::temp_dir().join(format!("insiedr-s4-480-{}.sqlite", uuid::Uuid::new_v4()));
     let spooler = SqliteSpooler::new(&spool_path, 2000).unwrap();
     spooler.init_boot_generation(1_700_000_000).unwrap();
 
@@ -1542,8 +1849,14 @@ fn test_stage4_all_collector_families_window_reducer_and_480_window_recovery_pac
     assert_eq!(windows_packed_total, 480);
     let avg_windows_per_slot = (windows_packed_total as f64) / (batches_packed as f64);
     let drain_hours = (batches_packed as f64 * 180.0) / 3600.0;
-    assert!(avg_windows_per_slot >= 7.0, "Expected >= 7.0 avg windows/slot, got {avg_windows_per_slot:.2}");
-    assert!(drain_hours <= 4.0, "Expected <= 4.0 h drain for 480 windows, got {drain_hours:.2} h");
+    assert!(
+        avg_windows_per_slot >= 7.0,
+        "Expected >= 7.0 avg windows/slot, got {avg_windows_per_slot:.2}"
+    );
+    assert!(
+        drain_hours <= 4.0,
+        "Expected <= 4.0 h drain for 480 windows, got {drain_hours:.2} h"
+    );
 
     drop(spooler);
     let _ = std::fs::remove_file(&spool_path);
@@ -1583,7 +1896,10 @@ fn test_stage4_sensor_resource_and_copy_overhead_gate() {
         }
     })
     .expect("Process memory measurement unavailable; cannot verify <150 MiB budget");
-    assert!(mem_mb < 150.0, "Process WorkingSet {mem_mb:.2} MiB must stay strictly below 150 MiB budget");
+    assert!(
+        mem_mb < 150.0,
+        "Process WorkingSet {mem_mb:.2} MiB must stay strictly below 150 MiB budget"
+    );
 
     // 2. Compare raw file copy vs instrumented CopyFileExW latency (4 MiB payload)
     let tmp = std::env::temp_dir().join(format!("insiedr-s4-bench-{}", uuid::Uuid::new_v4()));
@@ -1602,10 +1918,28 @@ fn test_stage4_sensor_resource_and_copy_overhead_gate() {
         Arc::new(Mutex::new(ProcessRegistry::new("boot-bench"))),
     );
     let t1 = std::time::Instant::now();
-    let out = copy_file_ex_tracked(&src, &dst_tracked, &dm, std::process::id(), None, "win-b", None).unwrap();
+    let out = copy_file_ex_tracked(
+        &src,
+        &dst_tracked,
+        &dm,
+        std::process::id(),
+        None,
+        "win-b",
+        None,
+    )
+    .unwrap();
     let tracked_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    assert!(matches!(out, insiedr_core::collectors::data_movement::TrackedCopyOutcome::Completed { bytes: 4_194_304, .. }));
-    assert!(tracked_ms < 2_000.0, "4 MiB instrumented copy took too long: {tracked_ms:.2} ms");
+    assert!(matches!(
+        out,
+        insiedr_core::collectors::data_movement::TrackedCopyOutcome::Completed {
+            bytes: 4_194_304,
+            ..
+        }
+    ));
+    assert!(
+        tracked_ms < 2_000.0,
+        "4 MiB instrumented copy took too long: {tracked_ms:.2} ms"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1625,8 +1959,6 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     use insiedr_core::collectors::network::{
         NetworkCollector, NetworkFlowTracker, TcpCombinedSnapshot, TcpFlowRow,
     };
-    use std::collections::HashSet;
-    use std::sync::Mutex;
     use insiedr_core::collectors::persistence::PersistenceCollector;
     use insiedr_core::collectors::printer::PrintMonitorCollector;
     use insiedr_core::collectors::process_watcher::{
@@ -1635,6 +1967,8 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     use insiedr_core::collectors::{Collector, CollectorId};
     use insiedr_core::core::session::BrokerSessionStore;
     use insiedr_core::core::window::{WindowBounds, WindowReducerState};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
 
     // 1. Verify multi-session broker stores concurrent Console & RDP clipboard + activity deltas
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1683,7 +2017,10 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     let redacted = redact_command_line("app.exe --token sec_abc123 Password=MySecret! /out");
     assert!(!redacted.contains("sec_abc123"));
     assert!(!redacted.contains("MySecret!"));
-    assert_eq!(query_pe_signature_status(r"C:\Missing\NoSuchApp.exe"), "unknown");
+    assert_eq!(
+        query_pe_signature_status(r"C:\Missing\NoSuchApp.exe"),
+        "unknown"
+    );
 
     // 5. Exercise all live Windows collectors + feed into WindowReducerState
     let b0 = WindowBounds::for_timestamp_ms(1_764_100_000_000, 0);
@@ -1700,7 +2037,10 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     for c in live_collectors {
         let res = c.collect();
         if c.name() == "driver-monitor" && !res.success {
-            assert!(res.error.is_some(), "Collector driver-monitor should report an error when unavailable");
+            assert!(
+                res.error.is_some(),
+                "Collector driver-monitor should report an error when unavailable"
+            );
         } else {
             assert!(res.success, "Collector {} should succeed cleanly", c.name());
         }
@@ -1727,13 +2067,20 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
         },
         || Ok(vec![(1, 6, 1000, 500)]),
     );
-    assert!(net_res.success, "Deterministic NetworkCollector should succeed cleanly");
+    assert!(
+        net_res.success,
+        "Deterministic NetworkCollector should succeed cleanly"
+    );
     win.ingest_collector_result(CollectorId::Network, &net_res);
 
     let pipe_baseline = Mutex::new(None::<HashSet<String>>);
-    let pipe_res = NamedPipeCollector::new()
-        .collect_with_enumerator(&pipe_baseline, || Ok(vec![r"\\.\pipe\insiedr-ipc".to_string()]));
-    assert!(pipe_res.success, "Deterministic NamedPipeCollector should succeed cleanly");
+    let pipe_res = NamedPipeCollector::new().collect_with_enumerator(&pipe_baseline, || {
+        Ok(vec![r"\\.\pipe\insiedr-ipc".to_string()])
+    });
+    assert!(
+        pipe_res.success,
+        "Deterministic NamedPipeCollector should succeed cleanly"
+    );
     win.ingest_collector_result(CollectorId::NamedPipeMonitor, &pipe_res);
     win.ingest_collector_result(CollectorId::Http, &http_res);
     win.ingest_collector_result(CollectorId::KeystrokeCollector, &ks_off);
@@ -1801,17 +2148,28 @@ fn test_stage6_signed_update_key_rotation_diagnostics_policy_block_and_case_retr
         .map(|b| format!("{b:02x}"))
         .collect();
     assert!(matches!(
-        apply_verified_artifact_atomic(&man2, &stage_v2, &target_pol, Some(pub_key), None, |_| Ok(())).unwrap(),
+        apply_verified_artifact_atomic(&man2, &stage_v2, &target_pol, Some(pub_key), None, |_| Ok(
+            ()
+        ))
+        .unwrap(),
         UpdateApplyOutcome::Applied { .. }
     ));
     let rolled = rollback_to_lkg(&target_pol).unwrap();
     assert_eq!(rolled.active_version, "lkg");
-    assert_eq!(std::fs::read(&target_pol).unwrap(), br#"{"version":"1.0.0"}"#);
+    assert_eq!(
+        std::fs::read(&target_pol).unwrap(),
+        br#"{"version":"1.0.0"}"#
+    );
 
     // 2. Credential rotation on disk preserves spooled windows without data loss
     let cfg_path = tmp.join("agent_config.json");
-    std::fs::write(&cfg_path, br#"{"agent_id":"ep-s6","agent_token":"old-tok-1"}"#).unwrap();
-    AgentConfig::rotate_credentials_on_disk(&cfg_path, Some("new-tok-2"), Some("key-v2"), None).unwrap();
+    std::fs::write(
+        &cfg_path,
+        br#"{"agent_id":"ep-s6","agent_token":"old-tok-1"}"#,
+    )
+    .unwrap();
+    AgentConfig::rotate_credentials_on_disk(&cfg_path, Some("new-tok-2"), Some("key-v2"), None)
+        .unwrap();
     let updated_raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(updated_raw.contains("new-tok-2"));
     assert!(updated_raw.contains("key-v2"));
@@ -1823,7 +2181,9 @@ fn test_stage6_signed_update_key_rotation_diagnostics_policy_block_and_case_retr
     let bundle_json = serde_json::to_string(&collect_redacted_diagnostics(&cfg)).unwrap();
     assert!(!bundle_json.contains("top-secret-bearer-token-s6"));
     assert!(!bundle_json.contains("enroll-secret-s6"));
-    assert!(!redact_diagnostic_text("aes_key_base64=SuperKey123 --token tok99").contains("SuperKey123"));
+    assert!(
+        !redact_diagnostic_text("aes_key_base64=SuperKey123 --token tok99").contains("SuperKey123")
+    );
 
     // 4. Purview Policy Matrix pre-action Block on CopyFileExW prevents file copy on disk
     let usb = UsbDeviceMonitor::new();
@@ -1893,7 +2253,10 @@ fn test_stage6_signed_update_key_rotation_diagnostics_policy_block_and_case_retr
     )
     .unwrap();
     assert!(matches!(block_out, TrackedCopyOutcome::Blocked { .. }));
-    assert!(!dst_blocked.exists(), "Blocked pre-action copy must not write destination");
+    assert!(
+        !dst_blocked.exists(),
+        "Blocked pre-action copy must not write destination"
+    );
 
     // 5. Case-bound evidence retrieval: rejects expired TTL, executes valid signed request & hashes file
     let ledger_db = tmp.join("ledger.db");
@@ -1914,7 +2277,8 @@ fn test_stage6_signed_update_key_rotation_diagnostics_policy_block_and_case_retr
         signature: None,
     };
     expired_task.signature = Some(sign_task(&expired_task, hmac_secret).unwrap());
-    let (exp_code, exp_msg) = execute_remote_task(&expired_task, "http://localhost:8000", Some(hmac_secret));
+    let (exp_code, exp_msg) =
+        execute_remote_task(&expired_task, "http://localhost:8000", Some(hmac_secret));
     assert_eq!(exp_code, 6);
     assert!(exp_msg.contains("expired"));
 
@@ -1932,7 +2296,8 @@ fn test_stage6_signed_update_key_rotation_diagnostics_policy_block_and_case_retr
         signature: None,
     };
     valid_task.signature = Some(sign_task(&valid_task, hmac_secret).unwrap());
-    let (ok_code, ok_msg) = execute_remote_task(&valid_task, "http://localhost:8000", Some(hmac_secret));
+    let (ok_code, ok_msg) =
+        execute_remote_task(&valid_task, "http://localhost:8000", Some(hmac_secret));
     assert_eq!(ok_code, 0);
     assert!(ok_msg.contains("CASE-202"));
     assert!(ok_msg.contains(&sha256_hex(b"TOP SECRET MERGER DATA")));
@@ -1946,7 +2311,10 @@ async fn regression_bearer_auth_attached_to_heartbeat_and_task_result() {
     use insiedr_core::transport::client::InsiTransportClient;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn spawn_auth_checking_server(expected_path: &'static str, response_json: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    async fn spawn_auth_checking_server(
+        expected_path: &'static str,
+        response_json: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -1959,7 +2327,9 @@ async fn regression_bearer_auth_attached_to_heartbeat_and_task_result() {
                 assert_ne!(n, 0);
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let hdr_str = std::str::from_utf8(&buf[..hdr_end]).unwrap().to_ascii_lowercase();
+                    let hdr_str = std::str::from_utf8(&buf[..hdr_end])
+                        .unwrap()
+                        .to_ascii_lowercase();
                     let clen = hdr_str
                         .lines()
                         .find_map(|l| l.strip_prefix("content-length:"))
@@ -2010,7 +2380,8 @@ async fn regression_bearer_auth_attached_to_heartbeat_and_task_result() {
     let hb_headers = hb_srv.await.unwrap();
     assert!(hb_headers.contains("authorization: bearer tok-reg-123"));
 
-    let (tr_addr, tr_srv) = spawn_auth_checking_server("/api/agent/task_result", r#"{"ok":true}"#).await;
+    let (tr_addr, tr_srv) =
+        spawn_auth_checking_server("/api/agent/task_result", r#"{"ok":true}"#).await;
     let tr_client = InsiTransportClient::new(&format!("http://{tr_addr}"))
         .with_agent_token(Some("tok-reg-123".into()));
     let tr_req = TaskResultPayload {
@@ -2143,13 +2514,24 @@ fn regression_activity_intervals_split_cleanly_across_180s_boundaries() {
     );
     w0.ingest_collector_result(CollectorId::ActivityMonitor, &act_res);
     let sealed0 = w0.into_sealed_record(b0.end_unix_ms);
-    assert_eq!(sealed0.summary_payload["counters"]["activity_active_ms"], 10_000);
-    assert_eq!(sealed0.summary_payload["counters"]["activity_idle_ms"], 5_000);
+    assert_eq!(
+        sealed0.summary_payload["counters"]["activity_active_ms"],
+        10_000
+    );
+    assert_eq!(
+        sealed0.summary_payload["counters"]["activity_idle_ms"],
+        5_000
+    );
 
     let w1 = w0.start_successor(b1, 1);
     let sealed1 = w1.into_sealed_record(b1.end_unix_ms);
-    assert_eq!(sealed1.summary_payload["counters"]["activity_active_ms"], 15_000);
-    assert!(sealed1.summary_payload["counters"].get("activity_idle_ms").is_none());
+    assert_eq!(
+        sealed1.summary_payload["counters"]["activity_active_ms"],
+        15_000
+    );
+    assert!(sealed1.summary_payload["counters"]
+        .get("activity_idle_ms")
+        .is_none());
 }
 
 #[test]
@@ -2193,15 +2575,36 @@ fn regression_policy_persistence_diagnostics_spool_and_manifest_canonical_bindin
         .iter()
         .map(|b| format!("{:02x}", b))
         .collect();
-    assert!(verify_signed_artifact(&manifest, &artifact, Some("2.0.0"), Some(kp.public_key().as_ref()), None).is_ok());
+    assert!(verify_signed_artifact(
+        &manifest,
+        &artifact,
+        Some("2.0.0"),
+        Some(kp.public_key().as_ref()),
+        None
+    )
+    .is_ok());
 
     let mut tampered = manifest.clone();
     tampered.require_authenticode = true;
-    assert!(verify_signed_artifact(&tampered, &artifact, Some("2.0.0"), Some(kp.public_key().as_ref()), None).is_err());
+    assert!(verify_signed_artifact(
+        &tampered,
+        &artifact,
+        Some("2.0.0"),
+        Some(kp.public_key().as_ref()),
+        None
+    )
+    .is_err());
 
     let mut tampered_min = manifest.clone();
     tampered_min.min_compatible_version = Some("1.9.0".into());
-    assert!(verify_signed_artifact(&tampered_min, &artifact, Some("2.0.0"), Some(kp.public_key().as_ref()), None).is_err());
+    assert!(verify_signed_artifact(
+        &tampered_min,
+        &artifact,
+        Some("2.0.0"),
+        Some(kp.public_key().as_ref()),
+        None
+    )
+    .is_err());
 
     // 2. Active SqliteSpooler lock + export_diagnostics + apply_signed_policy persistence + process_tree receipt
     let spool_db = tmp.join("active_spool.db");
@@ -2232,7 +2635,13 @@ fn regression_policy_persistence_diagnostics_spool_and_manifest_canonical_bindin
         signature: None,
     };
     pol_task.signature = Some(sign_task(&pol_task, key).unwrap());
-    let (pcode, pmsg) = execute_remote_task_with_context(&pol_task, "http://127.0.0.1:8000", Some(key), Some(&cfg), Some(&spooler));
+    let (pcode, pmsg) = execute_remote_task_with_context(
+        &pol_task,
+        "http://127.0.0.1:8000",
+        Some(key),
+        Some(&cfg),
+        Some(&spooler),
+    );
     assert_eq!(pcode, 0, "apply_signed_policy failed: {pmsg}");
     let reloaded = PolicyMatrix::load_from_path(&policy_path).unwrap();
     assert_eq!(reloaded.policy_version, "v4-persisted");
@@ -2249,7 +2658,13 @@ fn regression_policy_persistence_diagnostics_spool_and_manifest_canonical_bindin
         signature: None,
     };
     tree_task.signature = Some(sign_task(&tree_task, key).unwrap());
-    let (tcode, tmsg) = execute_remote_task_with_context(&tree_task, "http://127.0.0.1:8000", Some(key), Some(&cfg), Some(&spooler));
+    let (tcode, tmsg) = execute_remote_task_with_context(
+        &tree_task,
+        "http://127.0.0.1:8000",
+        Some(key),
+        Some(&cfg),
+        Some(&spooler),
+    );
     assert_eq!(tcode, 0);
     let receipt: serde_json::Value = serde_json::from_str(&tmsg).unwrap();
     assert!(receipt["processes"].is_array());
@@ -2415,15 +2830,21 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
             timeout: Duration,
         ) -> Result<serde_json::Value, String> {
             let cfg = self.active_cfg().to_string();
-            let role = if cfg == self.lkg_cfg { "lkg" } else { "candidate" };
+            let role = if cfg == self.lkg_cfg {
+                "lkg"
+            } else {
+                "candidate"
+            };
             let out = run_command_with_timeout(
                 &self.service_bin,
                 &["--self-check"],
                 &[("INSIEDR_CONFIG_PATH", &cfg)],
                 timeout,
             )?;
-            self.events
-                .push(format!("ready_check:{service_name}:{role}:{}", out.status.success()));
+            self.events.push(format!(
+                "ready_check:{service_name}:{role}:{}",
+                out.status.success()
+            ));
             if !out.status.success() {
                 return Err(format!(
                     "Service '{service_name}' ({role}) failed spool initialization: {}",
@@ -2485,7 +2906,10 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
     )
     .unwrap();
     assert!(matches!(seeded, BinaryUpdateStatus::Applied { .. }));
-    assert!(ok_spool.exists(), "LKG --self-check should have initialized real SQLite spool");
+    assert!(
+        ok_spool.exists(),
+        "LKG --self-check should have initialized real SQLite spool"
+    );
 
     // 2. Apply broken candidate -> passes --version, fails spool init -> restores LKG, restarts service, verifies LKG readiness
     ops.events.clear();
@@ -2507,9 +2931,13 @@ fn regression_updater_rejects_candidate_failing_spool_init_and_verifies_restarte
     assert!(matches!(rb, BinaryUpdateStatus::RolledBackHealthy { .. }));
     assert_eq!(up_sha256(&std::fs::read(&target_exe).unwrap()), ops.lkg_sha);
     assert!(ops.events.contains(&"start:InsiEDR:candidate".to_string()));
-    assert!(ops.events.contains(&"ready_check:InsiEDR:candidate:false".to_string()));
+    assert!(ops
+        .events
+        .contains(&"ready_check:InsiEDR:candidate:false".to_string()));
     assert!(ops.events.contains(&"start:InsiEDR:lkg".to_string()));
-    assert!(ops.events.contains(&"ready_check:InsiEDR:lkg:true".to_string()));
+    assert!(ops
+        .events
+        .contains(&"ready_check:InsiEDR:lkg:true".to_string()));
 
     // 3. Restored file alone is INSUFFICIENT if restarted LKG service fails readiness
     ops.fail_lkg_restart = true;

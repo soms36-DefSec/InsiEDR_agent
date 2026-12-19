@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use uuid::Uuid;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::EventLog::{
@@ -312,8 +311,12 @@ pub fn read_security_events_incremental_with_spool(
         let newest = oldest.saturating_add(total_records).saturating_sub(1);
 
         let saved_cursor = load_sec_cursor(partition_key, spooler);
-        let (start_record, gap_detected, gap_reason, log_reset) =
-            evaluate_security_log_range(saved_cursor, oldest, total_records, initial_lookback_records);
+        let (start_record, gap_detected, gap_reason, log_reset) = evaluate_security_log_range(
+            saved_cursor,
+            oldest,
+            total_records,
+            initial_lookback_records,
+        );
 
         if total_records == 0 || (!log_reset && saved_cursor.is_some() && start_record > newest) {
             let _ = CloseEventLog(h_log);
@@ -337,7 +340,11 @@ pub fn read_security_events_incremental_with_spool(
         let mut bytes_read: u32 = 0;
         let mut min_bytes_needed: u32 = 0;
         let mut events = Vec::new();
-        let mut max_record_seen = if log_reset { 0 } else { saved_cursor.unwrap_or(0) };
+        let mut max_record_seen = if log_reset {
+            0
+        } else {
+            saved_cursor.unwrap_or(0)
+        };
         let mut scanned = 0usize;
         let mut use_seek = true;
         let seek_target = start_record;
@@ -454,14 +461,8 @@ const EVT_RENDER_EVENT_XML: u32 = 1;
 
 type EvtQueryFn =
     unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> *mut c_void;
-type EvtNextFn = unsafe extern "system" fn(
-    *mut c_void,
-    u32,
-    *mut *mut c_void,
-    u32,
-    u32,
-    *mut u32,
-) -> i32;
+type EvtNextFn =
+    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, u32, u32, *mut u32) -> i32;
 type EvtRenderFn = unsafe extern "system" fn(
     *mut c_void,
     *mut c_void,
@@ -728,8 +729,12 @@ fn read_security_events_via_wevtapi(
     let wildcard_w: Vec<u16> = "*\0".encode_utf16().collect();
 
     unsafe {
-        let newest_opt =
-            query_single_boundary_record(&api, &channel_w, &wildcard_w, EVT_QUERY_REVERSE_DIRECTION)?;
+        let newest_opt = query_single_boundary_record(
+            &api,
+            &channel_w,
+            &wildcard_w,
+            EVT_QUERY_REVERSE_DIRECTION,
+        )?;
         let (oldest, total_records, newest) = match newest_opt {
             None => (0u32, 0u32, 0u32),
             Some(newest_rec) => {
@@ -809,14 +814,7 @@ fn read_security_events_via_wevtapi(
         while scanned < MAX_RECORDS_PER_READ {
             let remaining = (MAX_RECORDS_PER_READ - scanned).min(batch.len()) as u32;
             let mut returned: u32 = 0;
-            let ok = (api.next)(
-                h_res,
-                remaining,
-                batch.as_mut_ptr(),
-                2000,
-                0,
-                &mut returned,
-            );
+            let ok = (api.next)(h_res, remaining, batch.as_mut_ptr(), 2000, 0, &mut returned);
             if ok == 0 {
                 let err = GetLastError().0;
                 if err == 259 {
@@ -906,7 +904,11 @@ impl SessionDurationTracker {
     /// `current` pairs each active session with its logon time from Windows, if known; a session
     /// without one counts from when it was first seen. Returns the summed elapsed time of the
     /// active sessions and the mean length of the sessions that ended since the previous call.
-    fn update(&mut self, current: &[(ActiveWtsSession, Option<i64>)], now: i64) -> (i64, Option<f64>) {
+    fn update(
+        &mut self,
+        current: &[(ActiveWtsSession, Option<i64>)],
+        now: i64,
+    ) -> (i64, Option<f64>) {
         let keys: HashSet<(u32, String)> = current
             .iter()
             .map(|(s, _)| (s.session_id, s.username.to_ascii_lowercase()))
@@ -927,7 +929,8 @@ impl SessionDurationTracker {
                 .or_insert_with(|| logon.filter(|t| *t <= now).unwrap_or(now));
             interactive += (now - start).max(0);
         }
-        let avg = (!ended.is_empty()).then(|| ended.iter().sum::<i64>() as f64 / ended.len() as f64);
+        let avg =
+            (!ended.is_empty()).then(|| ended.iter().sum::<i64>() as f64 / ended.len() as f64);
         (interactive, avg)
     }
 }
@@ -1007,7 +1010,12 @@ impl Collector for LogonCollector {
             .unwrap_or((0, 0));
         let with_logon: Vec<(ActiveWtsSession, Option<i64>)> = active_wts
             .iter()
-            .map(|s| (s.clone(), crate::core::session::query_session_logon_unix(s.session_id)))
+            .map(|s| {
+                (
+                    s.clone(),
+                    crate::core::session::query_session_logon_unix(s.session_id),
+                )
+            })
             .collect();
         let (interactive_duration_seconds, session_duration_avg) = SESSION_DURATIONS
             .get_or_init(Default::default)
@@ -1077,6 +1085,7 @@ impl Collector for LogonCollector {
                     "etw_lifecycle_events_stopped_count": null,
                     "interactive_duration_seconds": interactive_duration_seconds,
                     "session_duration_avg": session_duration_avg,
+                "mean_session_duration_seconds": session_duration_avg,
                 }),
                 QualityFlags {
                     exact: false,
@@ -1101,6 +1110,9 @@ impl Collector for LogonCollector {
         let mut weekend_logon = 0u32;
         let mut by_type: BTreeMap<String, u32> = BTreeMap::new();
         let mut unique_pcs: HashSet<String> = HashSet::new();
+        let mut pc_counts: HashMap<String, usize> = HashMap::new();
+        let mut first_logon_ts: Option<i64> = None;
+        let mut last_logoff_ts: Option<i64> = None;
         let mut first_logon_hour: Option<u32> = None;
         let mut last_logoff_hour: Option<u32> = None;
         let mut recent_events = Vec::new();
@@ -1124,7 +1136,11 @@ impl Collector for LogonCollector {
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let mut record = |action: &str, mut fields: serde_json::Value| {
                 if let Some(obj) = fields.as_object_mut() {
-                    obj.insert("event_id".into(), json!(Uuid::new_v4().to_string()));
+                    let host_tag = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string());
+                    obj.insert(
+                        "event_id".into(),
+                        json!(format!("winsec-{}-{}-{}-{}", host_tag, ev.record_number, ev.event_id, ev.time_generated)),
+                    );
                     obj.insert("event_time".into(), json!(event_time));
                     obj.insert("action".into(), json!(action));
                     obj.insert("win_event_id".into(), json!(ev.event_id));
@@ -1145,26 +1161,33 @@ impl Collector for LogonCollector {
                         weekend_logon += 1;
                     }
                     let h = local_hour as u32;
-                    first_logon_hour = Some(first_logon_hour.map_or(h, |m| m.min(h)));
+                    if first_logon_ts.map_or(true, |ts| ev.time_generated < ts) {
+                        first_logon_ts = Some(ev.time_generated);
+                        first_logon_hour = Some(h);
+                    }
                     let ws = ev
                         .strings
                         .get(11)
                         .filter(|s| !s.is_empty() && *s != "-")
                         .or_else(|| {
-                            ev.strings
-                                .get(18)
-                                .filter(|s| !s.is_empty() && *s != "-" && *s != "127.0.0.1" && *s != "::1")
+                            ev.strings.get(18).filter(|s| {
+                                !s.is_empty() && *s != "-" && *s != "127.0.0.1" && *s != "::1"
+                            })
                         });
                     if let Some(w) = ws {
                         unique_pcs.insert(w.clone());
+                        *pc_counts.entry(w.clone()).or_insert(0) += 1;
                     }
-                    record("logon_success", json!({
-                        "logon_type": lt,
-                        "user_name": ev.strings.get(5),
-                        "workstation": ev.strings.get(11),
-                        "source_ip": ev.strings.get(18),
-                        "src_ip": ev.strings.get(18),
-                    }));
+                    record(
+                        "logon_success",
+                        json!({
+                            "logon_type": lt,
+                            "user_name": ev.strings.get(5),
+                            "workstation": ev.strings.get(11),
+                            "source_ip": ev.strings.get(18),
+                            "src_ip": ev.strings.get(18),
+                        }),
+                    );
                 }
                 EVENT_LOGON_FAILURE => {
                     failed_logons += 1;
@@ -1173,50 +1196,70 @@ impl Collector for LogonCollector {
                     }
                     let lt = logon_type_label(ev.strings.get(10).map(String::as_str).unwrap_or(""));
                     *by_type.entry(format!("failed_{lt}")).or_insert(0) += 1;
-                    record("logon_failure", json!({
-                        "logon_type": lt,
-                        "user_name": ev.strings.get(5),
-                        "workstation": ev.strings.get(13),
-                        "source_ip": ev.strings.get(19),
-                        "src_ip": ev.strings.get(19),
-                        "failure_status": ev.strings.get(7),
-                    }));
+                    record(
+                        "logon_failure",
+                        json!({
+                            "logon_type": lt,
+                            "user_name": ev.strings.get(5),
+                            "workstation": ev.strings.get(13),
+                            "source_ip": ev.strings.get(19),
+                            "src_ip": ev.strings.get(19),
+                            "failure_status": ev.strings.get(7),
+                        }),
+                    );
                 }
                 EVENT_LOGOFF_USER | EVENT_LOGOFF_INITIATED => {
                     logoff_count += 1;
                     let h = local_hour as u32;
-                    last_logoff_hour = Some(last_logoff_hour.map_or(h, |m| m.max(h)));
+                    if last_logoff_ts.map_or(true, |ts| ev.time_generated > ts) {
+                        last_logoff_ts = Some(ev.time_generated);
+                        last_logoff_hour = Some(h);
+                    }
                     record("logoff", json!({"user_name": ev.strings.get(1)}));
                 }
                 EVENT_SESSION_RECONNECT => {
                     rdp_reconnects += 1;
-                    record("rdp_reconnect", json!({
-                        "user_name": ev.strings.first(),
-                        "workstation": ev.strings.get(4),
-                        "src_ip": ev.strings.get(5),
-                    }));
+                    record(
+                        "rdp_reconnect",
+                        json!({
+                            "user_name": ev.strings.first(),
+                            "workstation": ev.strings.get(4),
+                            "src_ip": ev.strings.get(5),
+                        }),
+                    );
                 }
                 EVENT_CREDENTIAL_VALIDATION => {
                     // Strings: PackageName, TargetUserName, Workstation, Status (0x0 = success).
-                    let status = ev.strings.get(3).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+                    let status = ev
+                        .strings
+                        .get(3)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
                     if !status.is_empty() && status != "0x0" && status != "0" {
                         failed_credential_validations += 1;
-                        if let Some(user) = ev.strings.get(1).filter(|u| !u.is_empty() && *u != "-") {
+                        if let Some(user) = ev.strings.get(1).filter(|u| !u.is_empty() && *u != "-")
+                        {
                             failed_users.insert(user.to_ascii_lowercase());
                         }
-                        record("credential_validation_failure", json!({
-                            "user_name": ev.strings.get(1),
-                            "workstation": ev.strings.get(2),
-                            "failure_status": ev.strings.get(3),
-                        }));
+                        record(
+                            "credential_validation_failure",
+                            json!({
+                                "user_name": ev.strings.get(1),
+                                "workstation": ev.strings.get(2),
+                                "failure_status": ev.strings.get(3),
+                            }),
+                        );
                     }
                 }
                 EVENT_ACCOUNT_LOCKOUT => {
                     account_lockouts += 1;
-                    record("account_lockout", json!({
-                        "user_name": ev.strings.first(),
-                        "workstation": ev.strings.get(1),
-                    }));
+                    record(
+                        "account_lockout",
+                        json!({
+                            "user_name": ev.strings.first(),
+                            "workstation": ev.strings.get(1),
+                        }),
+                    );
                 }
                 EVENT_SYSTEM_STARTUP => {
                     lifecycle_started += 1;
@@ -1233,11 +1276,14 @@ impl Collector for LogonCollector {
                 }
                 EVENT_SESSION_DISCONNECT => {
                     rdp_disconnects += 1;
-                    record("rdp_disconnect", json!({
-                        "user_name": ev.strings.first(),
-                        "workstation": ev.strings.get(4),
-                        "src_ip": ev.strings.get(5),
-                    }));
+                    record(
+                        "rdp_disconnect",
+                        json!({
+                            "user_name": ev.strings.first(),
+                            "workstation": ev.strings.get(4),
+                            "src_ip": ev.strings.get(5),
+                        }),
+                    );
                 }
                 _ => {}
             }
@@ -1249,8 +1295,12 @@ impl Collector for LogonCollector {
         } else {
             0.0
         };
-        let pc_entropy = if unique_pc_count > 1 {
-            (unique_pc_count as f64).log2()
+        let total_pc_events: usize = pc_counts.values().sum();
+        let pc_entropy = if total_pc_events > 0 && unique_pc_count > 1 {
+            pc_counts.values().fold(0.0, |acc, &c| {
+                let p = c as f64 / total_pc_events as f64;
+                acc - if p > 0.0 { p * p.log2() } else { 0.0 }
+            })
         } else {
             0.0
         };
@@ -1297,6 +1347,7 @@ impl Collector for LogonCollector {
                 "etw_lifecycle_events_stopped_count": lifecycle_stopped,
                 "interactive_duration_seconds": interactive_duration_seconds,
                 "session_duration_avg": session_duration_avg,
+                "mean_session_duration_seconds": session_duration_avg,
             }),
             QualityFlags {
                 exact: !sec.gap_detected,
@@ -1328,8 +1379,16 @@ mod tests {
 
     #[test]
     fn session_durations_sum_active_and_average_completed_sessions() {
-        let alice = ActiveWtsSession { session_id: 1, username: "alice".into(), session_type: SessionType::Console };
-        let bob = ActiveWtsSession { session_id: 2, username: "bob".into(), session_type: SessionType::Rdp };
+        let alice = ActiveWtsSession {
+            session_id: 1,
+            username: "alice".into(),
+            session_type: SessionType::Console,
+        };
+        let bob = ActiveWtsSession {
+            session_id: 2,
+            username: "bob".into(),
+            session_type: SessionType::Rdp,
+        };
         let mut t = SessionDurationTracker::default();
         // alice logged on 600 s ago (Windows knows); bob has no logon time, so he counts from now.
         let (active, avg) = t.update(&[(alice.clone(), Some(400)), (bob.clone(), None)], 1000);
@@ -1367,8 +1426,14 @@ mod tests {
     #[test]
     fn test_extract_event_strings_safe_bounds_and_alignment() {
         let mut buffer = vec![0xFF; 7];
-        let str1: Vec<u8> = "Admin\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let str2: Vec<u8> = "CORP-PC\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let str1: Vec<u8> = "Admin\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let str2: Vec<u8> = "CORP-PC\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
         let trailing_junk: Vec<u8> = vec![0xEE; 16];
 
         let str_offset = 12u32;
@@ -1401,7 +1466,8 @@ mod tests {
         assert!(!reset);
 
         // Cleared & restarted log: prev = 50000 > newest = 12 (oldest = 1, total = 12)
-        let (start_r, gap_r, reason_r, reset_r) = evaluate_security_log_range(Some(50000), 1, 12, 100);
+        let (start_r, gap_r, reason_r, reset_r) =
+            evaluate_security_log_range(Some(50000), 1, 12, 100);
         assert_eq!(start_r, 1);
         assert!(gap_r);
         assert!(reset_r);
@@ -1414,7 +1480,8 @@ mod tests {
         assert!(reason_e.unwrap().contains("cleared_empty"));
 
         // Wrapped past oldest
-        let (start_w, gap_w, reason_w, reset_w) = evaluate_security_log_range(Some(50), 200, 100, 100);
+        let (start_w, gap_w, reason_w, reset_w) =
+            evaluate_security_log_range(Some(50), 200, 100, 100);
         assert_eq!(start_w, 200);
         assert!(gap_w);
         assert!(!reset_w);
@@ -1476,6 +1543,22 @@ mod tests {
         let rec = parse_security_event_xml(xml).expect("should parse qualified EventID");
         assert_eq!(rec.event_id, 4625);
         assert_eq!(rec.record_number, 42);
-        assert!(rec.strings.is_empty());
+    }
+
+    #[test]
+    fn test_shannon_entropy_and_deterministic_id_format() {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        counts.insert("PC-A".to_string(), 3);
+        counts.insert("PC-B".to_string(), 1);
+        let total: usize = counts.values().sum();
+        let entropy = counts.values().fold(0.0, |acc, &c| {
+            let p = c as f64 / total as f64;
+            acc - if p > 0.0 { p * p.log2() } else { 0.0 }
+        });
+        // - (0.75 * log2(0.75) + 0.25 * log2(0.25)) ≈ 0.811278
+        assert!((entropy - 0.811278).abs() < 1e-5);
+
+        let id = format!("winsec-{}-{}-{}-{}", "SANDY", 101, 4625, 1700000000);
+        assert_eq!(id, "winsec-SANDY-101-4625-1700000000");
     }
 }

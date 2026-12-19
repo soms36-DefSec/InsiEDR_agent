@@ -1,6 +1,8 @@
 use windows::core::PCWSTR;
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows::Win32::Security::{DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, SetServiceObjectSecurity,
     SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
@@ -40,7 +42,9 @@ pub fn harden_service_dacl(service_name: &str) -> Result<(), String> {
         if conv_res.is_ok() && !sec_desc.0.is_null() {
             let info = OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION.0);
             let set_res = SetServiceObjectSecurity(service, info, sec_desc);
-            let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(sec_desc.0 as _));
+            let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+                sec_desc.0 as _,
+            ));
             let _ = CloseServiceHandle(service);
             let _ = CloseServiceHandle(scm);
 

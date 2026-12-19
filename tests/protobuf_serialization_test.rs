@@ -5,9 +5,7 @@ use insiedr_core::crypto::hpke::HpkeEngine;
 use insiedr_core::engine::evaluator::SecurityAlert;
 use insiedr_core::engine::rules::RuleSeverity;
 use insiedr_core::protocol::envelope::WireEnvelope;
-use insiedr_core::protocol::heartbeat::{
-    HostMetrics, PiggybackedHeartbeat, TaskResultPayload,
-};
+use insiedr_core::protocol::heartbeat::{HostMetrics, PiggybackedHeartbeat, TaskResultPayload};
 use insiedr_core::protocol::payload::{
     BatchPriority, CollectorError, QualityFlags, TelemetryBatch, TelemetryEvent,
 };
@@ -32,7 +30,9 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use tokio_tungstenite::tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Request as WsRequest, Response as WsResponse,
+};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 fn make_event(
@@ -291,14 +291,38 @@ fn test_protobuf_roundtrip_all_event_types_and_size_reduction() {
     let proto = batch.to_proto();
 
     assert_eq!(proto.events.len(), 8);
-    assert!(matches!(proto.events[0].payload, Some(telemetry_event_proto::Payload::Process(_))));
-    assert!(matches!(proto.events[1].payload, Some(telemetry_event_proto::Payload::Network(_))));
-    assert!(matches!(proto.events[2].payload, Some(telemetry_event_proto::Payload::Dns(_))));
-    assert!(matches!(proto.events[3].payload, Some(telemetry_event_proto::Payload::File(_))));
-    assert!(matches!(proto.events[4].payload, Some(telemetry_event_proto::Payload::Registry(_))));
-    assert!(matches!(proto.events[5].payload, Some(telemetry_event_proto::Payload::Keystroke(_))));
-    assert!(matches!(proto.events[6].payload, Some(telemetry_event_proto::Payload::Alert(_))));
-    assert!(matches!(proto.events[7].payload, Some(telemetry_event_proto::Payload::Generic(_))));
+    assert!(matches!(
+        proto.events[0].payload,
+        Some(telemetry_event_proto::Payload::Process(_))
+    ));
+    assert!(matches!(
+        proto.events[1].payload,
+        Some(telemetry_event_proto::Payload::Network(_))
+    ));
+    assert!(matches!(
+        proto.events[2].payload,
+        Some(telemetry_event_proto::Payload::Dns(_))
+    ));
+    assert!(matches!(
+        proto.events[3].payload,
+        Some(telemetry_event_proto::Payload::File(_))
+    ));
+    assert!(matches!(
+        proto.events[4].payload,
+        Some(telemetry_event_proto::Payload::Registry(_))
+    ));
+    assert!(matches!(
+        proto.events[5].payload,
+        Some(telemetry_event_proto::Payload::Keystroke(_))
+    ));
+    assert!(matches!(
+        proto.events[6].payload,
+        Some(telemetry_event_proto::Payload::Alert(_))
+    ));
+    assert!(matches!(
+        proto.events[7].payload,
+        Some(telemetry_event_proto::Payload::Generic(_))
+    ));
 
     let first_hdr = proto.events[0].header.as_ref().expect("header present");
     assert_eq!(first_hdr.host_id, "WORKSTATION-TEST");
@@ -320,20 +344,35 @@ fn test_protobuf_roundtrip_all_event_types_and_size_reduction() {
     assert_eq!(decoded.endpoint_id, batch.endpoint_id);
     assert_eq!(decoded.events.len(), batch.events.len());
     assert_eq!(decoded.events[0].payload["pid"], 4242);
-    assert_eq!(decoded.events[0].payload["extra_marker"], "preserved_residual");
+    assert_eq!(
+        decoded.events[0].payload["extra_marker"],
+        "preserved_residual"
+    );
     assert_eq!(decoded.events[1].payload["rx_bytes_delta"], 16384);
-    assert_eq!(decoded.events[2].payload["query_name"], "c2.example-telemetry.invalid");
+    assert_eq!(
+        decoded.events[2].payload["query_name"],
+        "c2.example-telemetry.invalid"
+    );
     assert_eq!(decoded.events[3].payload["sensitivity_tag"], "Confidential");
-    assert_eq!(decoded.events[4].payload["key_path"], "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    assert_eq!(
+        decoded.events[4].payload["key_path"],
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    );
     assert_eq!(decoded.events[5].payload["typing_speed_cpm"], 310.5);
     assert_eq!(decoded.events[6].payload["mitre_technique"], "T1059.001");
     assert_eq!(decoded.events[7].payload["clipboard_changes"], 3);
     assert_eq!(
-        decoded.events[7].error.as_ref().map(|e| e.error_type.as_str()),
+        decoded.events[7]
+            .error
+            .as_ref()
+            .map(|e| e.error_type.as_str()),
         Some("AccessDenied")
     );
     assert_eq!(
-        decoded.heartbeat.as_ref().and_then(|h| h.metrics.cpu_percent),
+        decoded
+            .heartbeat
+            .as_ref()
+            .and_then(|h| h.metrics.cpu_percent),
         Some(14.5)
     );
     assert_eq!(
@@ -355,7 +394,11 @@ fn test_protobuf_roundtrip_all_event_types_and_size_reduction() {
         action_taken: "blocked".to_string(),
         containment_success: true,
     };
-    let alert_pb = alert_to_proto(&alert, "WORKSTATION-TEST", r#"{"handle_access":"0x1410"}"#.to_string());
+    let alert_pb = alert_to_proto(
+        &alert,
+        "WORKSTATION-TEST",
+        r#"{"handle_access":"0x1410"}"#.to_string(),
+    );
     assert_eq!(alert_pb.context_json, r#"{"handle_access":"0x1410"}"#);
     let alert_rt = alert_from_proto(&alert_pb);
     assert_eq!(alert_rt.rule_id, "R-100");
@@ -407,7 +450,8 @@ fn test_wire_envelope_proto_aesgcm_and_hpke_roundtrip() {
         wire_json_bytes.len()
     );
 
-    let decoded_env = WireEnvelopeProto::decode(wire_pb_bytes.as_slice()).expect("decode wire proto");
+    let decoded_env =
+        WireEnvelopeProto::decode(wire_pb_bytes.as_slice()).expect("decode wire proto");
     assert_eq!(decoded_env.content_format, "protobuf");
     let plain_zstd = enc
         .decrypt_raw(&decoded_env.nonce, &decoded_env.ciphertext)
@@ -577,7 +621,9 @@ fn test_config_envelope_ed25519_push_pull_signature_and_tamper_rejection() {
     assert!(verify_config_envelope_ed25519(&body_mismatch, &pub_bytes).is_err());
 }
 
-fn collector_result_from_event(ev: &TelemetryEvent) -> insiedr_core::protocol::payload::CollectorResult {
+fn collector_result_from_event(
+    ev: &TelemetryEvent,
+) -> insiedr_core::protocol::payload::CollectorResult {
     insiedr_core::protocol::payload::CollectorResult {
         name: ev.event_type.clone(),
         collected_at: ev.event_time.clone(),
@@ -638,7 +684,11 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
     cfg.serialization_format = SerializationFormat::Protobuf;
 
     let sample = build_all_event_types_batch("33333333-3333-4333-8333-333333333333");
-    let collectors: Vec<_> = sample.events.iter().map(collector_result_from_event).collect();
+    let collectors: Vec<_> = sample
+        .events
+        .iter()
+        .map(collector_result_from_event)
+        .collect();
 
     // 1. Mock HTTP server capturing Content-Type for Protobuf & JSON fallback
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -737,7 +787,8 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
             .0
             .to_ascii_lowercase()
             .contains(&format!("content-type: {CONTENT_TYPE_PROTOBUF}")));
-        let rx_env = WireEnvelopeProto::decode(recorded[0].1.as_slice()).expect("decode http pb wire");
+        let rx_env =
+            WireEnvelopeProto::decode(recorded[0].1.as_slice()).expect("decode http pb wire");
         let dec = AesGcmEngine::new(&cfg.aes_key_bytes).unwrap();
         let plain_zstd = dec.decrypt_raw(&rx_env.nonce, &rx_env.ciphertext).unwrap();
         let plain_pb = if rx_env.compression == "zstd" {
@@ -767,16 +818,19 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
         // First connection serves 3 sequential frames persistently: 202, 202, and 403 error
         let (stream, _) = ws_listener.accept().await.expect("accept ws 1");
         let ws_seen_hdr = Arc::clone(&ws_seen_srv);
-        let mut ws = tokio_tungstenite::accept_hdr_async(stream, move |req: &WsRequest, resp: WsResponse| {
-            let ct = req
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            ws_seen_hdr.lock().unwrap().0 = ct;
-            Ok(resp)
-        })
+        let mut ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            move |req: &WsRequest, resp: WsResponse| {
+                let ct = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                ws_seen_hdr.lock().unwrap().0 = ct;
+                Ok(resp)
+            },
+        )
         .await
         .expect("ws accept 1");
         let replies = [
@@ -787,7 +841,9 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
         for reply in replies {
             if let Some(Ok(WsMessage::Binary(bin))) = ws.next().await {
                 ws_seen_srv.lock().unwrap().1.push(bin.to_vec());
-                ws.send(WsMessage::Text(reply.into())).await.expect("send ws reply");
+                ws.send(WsMessage::Text(reply.into()))
+                    .await
+                    .expect("send ws reply");
             }
         }
         let _ = ws.close(None).await;
@@ -800,7 +856,9 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
             let (s2, _) = ws_listener.accept().await.expect("accept ws err");
             let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
             if let Some(Ok(WsMessage::Binary(_))) = ws2.next().await {
-                ws2.send(WsMessage::Text(reply.into())).await.expect("send err reply");
+                ws2.send(WsMessage::Text(reply.into()))
+                    .await
+                    .expect("send err reply");
             }
         }
     });
@@ -823,8 +881,7 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
     )
     .expect("build ws pb");
     assert!(ws_is_pb);
-    let ws_hdrs: HashMap<String, String> =
-        serde_json::from_str(&ws_hdrs_json).expect("ws hdrs");
+    let ws_hdrs: HashMap<String, String> = serde_json::from_str(&ws_hdrs_json).expect("ws hdrs");
     let ws_out1 = ws_client
         .send_batch_wire(
             &ws_wire,
@@ -868,7 +925,10 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
         )
         .await
         .expect("send ws 403");
-    assert!(matches!(ws_out_403, BatchUploadOutcome::AuthExpired { status: 403, .. }));
+    assert!(matches!(
+        ws_out_403,
+        BatchUploadOutcome::AuthExpired { status: 403, .. }
+    ));
 
     // 401 over WS must map to AuthExpired { status: 401 }
     let ws_out_401 = ws_client
@@ -883,7 +943,10 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
         )
         .await
         .expect("send ws 401");
-    assert!(matches!(ws_out_401, BatchUploadOutcome::AuthExpired { status: 401, .. }));
+    assert!(matches!(
+        ws_out_401,
+        BatchUploadOutcome::AuthExpired { status: 401, .. }
+    ));
 
     // ok=false without status_code must fail closed (PermanentRejected(400)), never 202
     let ws_out_no_status = ws_client
@@ -898,11 +961,15 @@ async fn test_http_and_websocket_transport_content_type_and_json_fallback() {
         )
         .await
         .expect("send ws no status");
-    assert!(matches!(ws_out_no_status, BatchUploadOutcome::PermanentRejected { status: 400, .. }));
+    assert!(matches!(
+        ws_out_no_status,
+        BatchUploadOutcome::PermanentRejected { status: 400, .. }
+    ));
 
     let ws_guard = ws_seen.lock().unwrap();
     assert_eq!(ws_guard.0, CONTENT_TYPE_PROTOBUF);
-    let ws_env = WireEnvelopeProto::decode(ws_guard.1[0].as_slice()).expect("decode ws pb envelope");
+    let ws_env =
+        WireEnvelopeProto::decode(ws_guard.1[0].as_slice()).expect("decode ws pb envelope");
     assert_eq!(ws_env.payload_id, "55555555-5555-4555-8555-555555555555");
 }
 
@@ -912,13 +979,15 @@ async fn test_tls13_cipher_suites_enforced_and_tls12_or_aes128_rejected() {
         ALLOWED_TLS13_CIPHER_SUITES,
         ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
     );
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-        .expect("self signed cert");
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("self signed cert");
     let cert_pem = ck.cert.pem();
     let cert_der = CertificateDer::from(ck.cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()));
 
-    let client_cfg = Arc::new(build_tls13_client_config(Some(cert_pem.as_bytes())).expect("client tls cfg"));
+    let client_cfg =
+        Arc::new(build_tls13_client_config(Some(cert_pem.as_bytes())).expect("client tls cfg"));
 
     async fn probe_handshake(
         client_cfg: Arc<rustls::ClientConfig>,
@@ -936,7 +1005,9 @@ async fn test_tls13_cipher_suites_enforced_and_tls12_or_aes128_rejected() {
             .with_single_cert(vec![cert], key)
             .map_err(|e| e.to_string())?;
         let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
 
         let srv_task = tokio::spawn(async move {
@@ -945,13 +1016,21 @@ async fn test_tls13_cipher_suites_enforced_and_tls12_or_aes128_rejected() {
             }
         });
 
-        let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
         let connector = TlsConnector::from(client_cfg);
         let sni = ServerName::try_from("localhost").unwrap();
-        let tls_stream = connector.connect(sni, tcp).await.map_err(|e| e.to_string())?;
+        let tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
         let (_, conn) = tls_stream.get_ref();
         let pv = conn.protocol_version().ok_or("no protocol version")?;
-        let cs = conn.negotiated_cipher_suite().ok_or("no cipher suite")?.suite();
+        let cs = conn
+            .negotiated_cipher_suite()
+            .ok_or("no cipher suite")?
+            .suite();
         let _ = srv_task.await;
         Ok((pv, cs))
     }
@@ -991,7 +1070,10 @@ async fn test_tls13_cipher_suites_enforced_and_tls12_or_aes128_rejected() {
         key_der.clone_key(),
     )
     .await;
-    assert!(res_aes128.is_err(), "TLS_AES_128_GCM_SHA256 must be rejected");
+    assert!(
+        res_aes128.is_err(),
+        "TLS_AES_128_GCM_SHA256 must be rejected"
+    );
 
     // 4. Disallowed TLS 1.2 MUST fail
     let res_tls12 = probe_handshake(
@@ -1030,11 +1112,14 @@ async fn test_tls13_cipher_suites_enforced_and_tls12_or_aes128_rejected() {
             ack.len(),
             ack
         );
-        tls.write_all(resp.as_bytes()).await.expect("write tls resp");
+        tls.write_all(resp.as_bytes())
+            .await
+            .expect("write tls resp");
         tls.shutdown().await.ok();
     });
 
-    let pem_path = std::env::temp_dir().join(format!("insiedr_tls13_ca_{}.pem", std::process::id()));
+    let pem_path =
+        std::env::temp_dir().join(format!("insiedr_tls13_ca_{}.pem", std::process::id()));
     std::fs::write(&pem_path, cert_pem.as_bytes()).expect("write pem");
     let mut https_cfg = AgentConfig::test_default();
     https_cfg.agent_id = "ep-tls13-01".to_string();
@@ -1187,7 +1272,8 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
     let ca_path = std::env::var("INSIEDR_E2E_CA_PEM").expect("INSIEDR_E2E_CA_PEM");
     let enroll_tok = std::env::var("INSIEDR_E2E_ENROLL_TOKEN").expect("INSIEDR_E2E_ENROLL_TOKEN");
     let aes_hex = std::env::var("INSIEDR_E2E_AES_HEX").expect("INSIEDR_E2E_AES_HEX");
-    let seed_hex = std::env::var("INSIEDR_E2E_ED25519_SEED_HEX").expect("INSIEDR_E2E_ED25519_SEED_HEX");
+    let seed_hex =
+        std::env::var("INSIEDR_E2E_ED25519_SEED_HEX").expect("INSIEDR_E2E_ED25519_SEED_HEX");
 
     fn hex_to_32(s: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -1217,7 +1303,11 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
     cfg.agent_token = Some(token.clone());
 
     let sample = build_all_event_types_batch("88888888-8888-4888-8888-888888888881");
-    let collectors: Vec<_> = sample.events.iter().map(collector_result_from_event).collect();
+    let collectors: Vec<_> = sample
+        .events
+        .iter()
+        .map(collector_result_from_event)
+        .collect();
 
     // 2. HTTP Protobuf upload + retry (same batch_id must be durable then duplicate=true)
     let (wire_http, is_pb, hdrs_json, _, _) = build_frozen_batch_wire_for_config(
@@ -1246,7 +1336,9 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         )
         .await
         .expect("HTTP E2E upload");
-    assert!(matches!(r1, BatchUploadOutcome::Accepted(ref a) if !a.duplicate && a.accepted_events == 8));
+    assert!(
+        matches!(r1, BatchUploadOutcome::Accepted(ref a) if !a.duplicate && a.accepted_events == 8)
+    );
 
     let r1_retry = http_client
         .send_batch_wire(
@@ -1260,7 +1352,9 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         )
         .await
         .expect("HTTP E2E retry");
-    assert!(matches!(r1_retry, BatchUploadOutcome::Accepted(ref a) if a.duplicate && a.accepted_events == 8));
+    assert!(
+        matches!(r1_retry, BatchUploadOutcome::Accepted(ref a) if a.duplicate && a.accepted_events == 8)
+    );
 
     // 3. Persistent TLS 1.3 WebSocket Protobuf upload (>4 KiB multi-event batch) + retry
     cfg.use_websocket_transport = true;
@@ -1274,7 +1368,10 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
             rng.fill(&mut entropy).expect("rng entropy");
             let hex_pad: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
             if let Some(obj) = c.metrics.as_object_mut() {
-                obj.insert("e2e_entropy_pad".to_string(), serde_json::Value::String(hex_pad));
+                obj.insert(
+                    "e2e_entropy_pad".to_string(),
+                    serde_json::Value::String(hex_pad),
+                );
             }
             big_collectors.push(c);
         }
@@ -1292,7 +1389,11 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         None,
     )
     .unwrap();
-    assert!(wire_ws.len() > 4096, "expected >4KiB frame to exercise --ws-max-size (got {})", wire_ws.len());
+    assert!(
+        wire_ws.len() > 4096,
+        "expected >4KiB frame to exercise --ws-max-size (got {})",
+        wire_ws.len()
+    );
     let ws_hdrs: HashMap<String, String> = serde_json::from_str(&ws_hdrs_json).unwrap();
     let ws1 = ws_client
         .send_batch_wire(
@@ -1306,7 +1407,9 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         )
         .await
         .expect("WSS E2E upload");
-    assert!(matches!(ws1, BatchUploadOutcome::Accepted(ref a) if !a.duplicate && a.accepted_events == 32));
+    assert!(
+        matches!(ws1, BatchUploadOutcome::Accepted(ref a) if !a.duplicate && a.accepted_events == 32)
+    );
 
     let ws1_retry = ws_client
         .send_batch_wire(
@@ -1320,8 +1423,14 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         )
         .await
         .expect("WSS E2E retry");
-    assert!(matches!(ws1_retry, BatchUploadOutcome::Accepted(ref a) if a.duplicate && a.accepted_events == 32));
-    assert_eq!(ws_client.ws_connect_count(), 1, "WSS retry must reuse open connection");
+    assert!(
+        matches!(ws1_retry, BatchUploadOutcome::Accepted(ref a) if a.duplicate && a.accepted_events == 32)
+    );
+    assert_eq!(
+        ws_client.ws_connect_count(),
+        1,
+        "WSS retry must reuse open connection"
+    );
 
     // 4. Spoofed identity batch over WSS must return AuthExpired { status: 403 }
     let mut spoof_cfg = cfg.clone();
@@ -1352,7 +1461,10 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         )
         .await
         .expect("WSS spoof reply received cleanly");
-    assert!(matches!(ws_spoof, BatchUploadOutcome::AuthExpired { status: 403, .. }));
+    assert!(matches!(
+        ws_spoof,
+        BatchUploadOutcome::AuthExpired { status: 403, .. }
+    ));
 
     // 5. Cross-language Ed25519 ConfigEnvelope signed in Rust -> verified by Python server over TLS 1.3
     let seed = hex_to_32(&seed_hex);
@@ -1399,8 +1511,11 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
 
     // 5b. Live server MUST reject attacker-supplied X-Config-Pubkey-Hex, altered metadata, and missing body
     let mut attacker_seed = [0u8; 32];
-    SystemRandom::new().fill(&mut attacker_seed).expect("attacker seed");
-    let (attacker_kp, attacker_pub) = ed25519_keypair_from_seed(&attacker_seed).expect("attacker kp");
+    SystemRandom::new()
+        .fill(&mut attacker_seed)
+        .expect("attacker seed");
+    let (attacker_kp, attacker_pub) =
+        ed25519_keypair_from_seed(&attacker_seed).expect("attacker kp");
     let attacker_pub_hex: String = attacker_pub.iter().map(|b| format!("{b:02x}")).collect();
     let attacker_env = sign_config_envelope_ed25519(
         "e2e-cfg-attacker-1",
@@ -1420,7 +1535,10 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
         .await
         .expect("POST config verify attacker header");
     assert_eq!(attacker_resp.status().as_u16(), 403);
-    assert_eq!(attacker_resp.json::<serde_json::Value>().await.unwrap()["verified"], false);
+    assert_eq!(
+        attacker_resp.json::<serde_json::Value>().await.unwrap()["verified"],
+        false
+    );
 
     let mut bad_meta_cases: Vec<(&str, ConfigEnvelope)> = Vec::new();
     let mut m_eid = cfg_env.clone();
@@ -1452,7 +1570,14 @@ async fn e2e_rust_agent_tls13_durable_ingest_and_retry() {
             .send()
             .await
             .expect("POST config verify negative case");
-        assert_eq!(bad_r.status().as_u16(), 403, "expected 403 for live negative case {label}");
-        assert_eq!(bad_r.json::<serde_json::Value>().await.unwrap()["verified"], false);
+        assert_eq!(
+            bad_r.status().as_u16(),
+            403,
+            "expected 403 for live negative case {label}"
+        );
+        assert_eq!(
+            bad_r.json::<serde_json::Value>().await.unwrap()["verified"],
+            false
+        );
     }
 }

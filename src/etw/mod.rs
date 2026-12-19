@@ -1,8 +1,8 @@
-pub mod types;
+pub mod hub;
 pub mod parser;
 pub mod session;
-pub mod hub;
+pub mod types;
 
-pub use types::*;
-pub use session::EtwSession;
 pub use hub::*;
+pub use session::EtwSession;
+pub use types::*;

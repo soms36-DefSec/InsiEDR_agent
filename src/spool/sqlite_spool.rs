@@ -138,7 +138,10 @@ fn acquire_single_writer_lock(db_path: &Path) -> SqlResult<File> {
     opts.open(&lock_path).map_err(|e| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-            Some(format!("spool single-writer lock failed for {}: {e}", lock_path.display())),
+            Some(format!(
+                "spool single-writer lock failed for {}: {e}",
+                lock_path.display()
+            )),
         )
     })
 }
@@ -166,7 +169,9 @@ fn load_or_create_local_key(db_path: Option<&Path>) -> [u8; 32] {
     }
 
     if key_path.exists() {
-        eprintln!("[Spool] Local key is unreadable; keeping it as .key.unreadable and creating a new one");
+        eprintln!(
+            "[Spool] Local key is unreadable; keeping it as .key.unreadable and creating a new one"
+        );
         let _ = std::fs::rename(&key_path, path_with_suffix(&key_path, ".unreadable"));
     }
 
@@ -223,7 +228,10 @@ fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
 
 /// Copies whatever is still readable. Each table is independent, so one bad table loses only itself.
 fn salvage(conn: &Connection, damaged: &Path) {
-    if let Err(e) = conn.execute("ATTACH DATABASE ?1 AS damaged", params![damaged.to_string_lossy()]) {
+    if let Err(e) = conn.execute(
+        "ATTACH DATABASE ?1 AS damaged",
+        params![damaged.to_string_lossy()],
+    ) {
         eprintln!("[Spool] Nothing could be read from the corrupt database: {e}");
         return;
     }
@@ -456,7 +464,12 @@ impl SqliteSpooler {
 
     /// What was lost or recovered since the last call, for the open window's gap reasons.
     pub fn take_recovery_reasons(&self) -> Vec<&'static str> {
-        std::mem::take(&mut *self.recovery_reasons.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .recovery_reasons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     pub fn new<P: AsRef<Path>>(db_path: P, max_records: usize) -> SqlResult<Self> {
@@ -480,7 +493,9 @@ impl SqliteSpooler {
         let mut recovery_reasons = Vec::new();
         let conn = match open_database(path_ref) {
             Err(e) if !is_memory && is_corrupt(&e) => {
-                eprintln!("[Spool] Database is corrupt ({e}); moving it aside and starting a new one");
+                eprintln!(
+                    "[Spool] Database is corrupt ({e}); moving it aside and starting a new one"
+                );
                 let damaged = move_aside(path_ref).map_err(|io| {
                     eprintln!("[Spool] Could not move the corrupt database: {io}");
                     e
@@ -584,11 +599,15 @@ impl SqliteSpooler {
     /// Task results waiting for the server, encrypted because they can contain case evidence.
     pub fn save_task_results(&self, results: &[TaskResultPayload]) -> SqlResult<()> {
         if results.is_empty() {
-            self.db().execute("DELETE FROM agent_meta WHERE name = 'pending_task_results'", [])?;
+            self.db().execute(
+                "DELETE FROM agent_meta WHERE name = 'pending_task_results'",
+                [],
+            )?;
             return Ok(());
         }
-        let plain = serde_json::to_vec(results)
-            .map_err(|e| rusqlite::Error::InvalidParameterName(format!("task results serialize error: {e}")))?;
+        let plain = serde_json::to_vec(results).map_err(|e| {
+            rusqlite::Error::InvalidParameterName(format!("task results serialize error: {e}"))
+        })?;
         let (nonce, cipher) = self.encrypt_local(&plain)?;
         self.db().execute(
             "INSERT INTO agent_meta (name, value) VALUES ('pending_task_results', ?1)
@@ -602,7 +621,11 @@ impl SqliteSpooler {
     pub fn load_task_results(&self) -> Vec<TaskResultPayload> {
         let stored: Option<String> = self
             .db()
-            .query_row("SELECT value FROM agent_meta WHERE name = 'pending_task_results'", [], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM agent_meta WHERE name = 'pending_task_results'",
+                [],
+                |r| r.get(0),
+            )
             .optional()
             .unwrap_or_default();
         stored
@@ -653,7 +676,12 @@ impl SqliteSpooler {
         &self,
         obs: Option<&ObservationInput<'_>>,
         cursor: &CursorUpdate<'_>,
-        gap: Option<(&str /* window_id */, Option<&str> /* started_at */, &str /* ended_at */, &str /* reason */)>,
+        gap: Option<(
+            &str,         /* window_id */
+            Option<&str>, /* started_at */
+            &str,         /* ended_at */
+            &str,         /* reason */
+        )>,
     ) -> SqlResult<ObservationCommitOutcome> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let sealed_pair = if let Some(o) = obs {
@@ -739,7 +767,11 @@ impl SqliteSpooler {
         Ok(outcome)
     }
 
-    pub fn load_cursor(&self, source_id: &str, partition_key: &str) -> SqlResult<Option<StoredCursor>> {
+    pub fn load_cursor(
+        &self,
+        source_id: &str,
+        partition_key: &str,
+    ) -> SqlResult<Option<StoredCursor>> {
         let conn = self.db();
         conn.query_row(
             "SELECT source_id, partition_key, generation, cursor_value, last_event_time, updated_at
@@ -765,37 +797,75 @@ impl SqliteSpooler {
         window_id: Option<&str>,
     ) -> SqlResult<Vec<DecryptedObservation>> {
         let conn = self.db();
-        let rows_raw: Vec<(i64, String, String, String, String, String, String, String, String, String)> =
-            if let Some(wid) = window_id {
-                let mut stmt = conn.prepare(
+        let rows_raw: Vec<(
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )> = if let Some(wid) = window_id {
+            let mut stmt = conn.prepare(
                     "SELECT id, source_id, partition_key, source_record_id, occurred_at,
                             observed_at, window_id, coverage_status, sealed_nonce_b64, sealed_payload_b64
                      FROM observations WHERE id > ?1 AND window_id = ?2 ORDER BY id ASC",
                 )?;
-                let mapped = stmt.query_map(params![after_obs_id, wid], |r| {
-                    Ok((
-                        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
-                        r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
-                    ))
-                })?;
-                mapped.collect::<SqlResult<Vec<_>>>()?
-            } else {
-                let mut stmt = conn.prepare(
+            let mapped = stmt.query_map(params![after_obs_id, wid], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?;
+            mapped.collect::<SqlResult<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
                     "SELECT id, source_id, partition_key, source_record_id, occurred_at,
                             observed_at, window_id, coverage_status, sealed_nonce_b64, sealed_payload_b64
                      FROM observations WHERE id > ?1 ORDER BY id ASC",
                 )?;
-                let mapped = stmt.query_map(params![after_obs_id], |r| {
-                    Ok((
-                        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
-                        r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
-                    ))
-                })?;
-                mapped.collect::<SqlResult<Vec<_>>>()?
-            };
+            let mapped = stmt.query_map(params![after_obs_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?;
+            mapped.collect::<SqlResult<Vec<_>>>()?
+        };
 
         let mut out = Vec::with_capacity(rows_raw.len());
-        for (id, source_id, partition_key, source_record_id, occurred_at, observed_at, wid, cov, nonce, cipher) in rows_raw {
+        for (
+            id,
+            source_id,
+            partition_key,
+            source_record_id,
+            occurred_at,
+            observed_at,
+            wid,
+            cov,
+            nonce,
+            cipher,
+        ) in rows_raw
+        {
             let plain = self.decrypt_local(&nonce, &cipher)?;
             let payload_json = serde_json::from_slice(&plain).unwrap_or(serde_json::Value::Null);
             out.push(DecryptedObservation {
@@ -1001,7 +1071,9 @@ impl SqliteSpooler {
             match decoded {
                 Ok(state) => return Ok(Some(state)),
                 Err(e) => {
-                    eprintln!("[Spool] Open window {window_id} is unreadable and was set aside: {e}");
+                    eprintln!(
+                        "[Spool] Open window {window_id} is unreadable and was set aside: {e}"
+                    );
                     self.db().execute(
                         "UPDATE window_state SET status = 'unreadable', updated_at = ?2 WHERE window_id = ?1",
                         params![window_id, rfc3339_days_ago(0)],
@@ -1032,7 +1104,11 @@ impl SqliteSpooler {
         })
     }
 
-    pub fn list_windows_by_status(&self, status: &str, limit: usize) -> SqlResult<Vec<(String, serde_json::Value)>> {
+    pub fn list_windows_by_status(
+        &self,
+        status: &str,
+        limit: usize,
+    ) -> SqlResult<Vec<(String, serde_json::Value)>> {
         let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT window_id, COALESCE(sealed_summary_json, '{}')
@@ -1097,8 +1173,15 @@ impl SqliteSpooler {
     where
         F: FnOnce(&str, u64) -> Result<(Vec<u8>, bool, String), String>,
     {
-        self.freeze_wire_for_endpoint(batch_id, event_count, priority, member_window_ids,
-            state_json, true, build_wire)
+        self.freeze_wire_for_endpoint(
+            batch_id,
+            event_count,
+            priority,
+            member_window_ids,
+            state_json,
+            true,
+            build_wire,
+        )
     }
 
     pub(crate) fn freeze_wire_for_endpoint<F>(
@@ -1139,7 +1222,10 @@ impl SqliteSpooler {
         if active_count >= effective_max_rows || (used_bytes as usize) >= effective_max_bytes {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-                Some("telemetry spool capacity/reserve reached; unacknowledged records preserved".into()),
+                Some(
+                    "telemetry spool capacity/reserve reached; unacknowledged records preserved"
+                        .into(),
+                ),
             ));
         }
 
@@ -1157,9 +1243,12 @@ impl SqliteSpooler {
         let seq_end = seq_start.saturating_add(count_u64).saturating_sub(1);
         let next_seq = seq_end.saturating_add(1);
 
-        let (wire_payload, is_binary, headers_json) = build_wire(&epoch, seq_start).map_err(|msg| {
-            rusqlite::Error::InvalidParameterName(format!("freeze_batch build_wire error: {msg}"))
-        })?;
+        let (wire_payload, is_binary, headers_json) =
+            build_wire(&epoch, seq_start).map_err(|msg| {
+                rusqlite::Error::InvalidParameterName(format!(
+                    "freeze_batch build_wire error: {msg}"
+                ))
+            })?;
 
         let record_bytes = wire_payload.len() + headers_json.len();
         if active_count >= effective_max_rows
@@ -1167,7 +1256,10 @@ impl SqliteSpooler {
         {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-                Some("telemetry spool byte budget exceeded during freeze; sequence NOT burned".into()),
+                Some(
+                    "telemetry spool byte budget exceeded during freeze; sequence NOT burned"
+                        .into(),
+                ),
             ));
         }
 
@@ -1310,12 +1402,17 @@ impl SqliteSpooler {
     pub fn purge_expired_receipts(&self) -> SqlResult<usize> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let conn = self.db();
-        conn.execute("DELETE FROM ack_receipts WHERE expires_at < ?1", params![now])
+        conn.execute(
+            "DELETE FROM ack_receipts WHERE expires_at < ?1",
+            params![now],
+        )
     }
 
     /// Cleanup after each slot. Never deletes telemetry that is still waiting to be sent.
     pub fn maintain(&self) {
-        let result = self.purge_expired_receipts().and_then(|_| self.purge_finished_rows());
+        let result = self
+            .purge_expired_receipts()
+            .and_then(|_| self.purge_finished_rows());
         if let Err(e) = result {
             eprintln!("[Spool] Cleanup failed: {e}");
         }
@@ -1382,7 +1479,14 @@ impl SqliteSpooler {
         priority: i32,
         state_json: Option<&str>,
     ) -> SqlResult<()> {
-        self.enqueue_internal(payload_id, envelope_json, headers_json, priority, state_json, "legacy")
+        self.enqueue_internal(
+            payload_id,
+            envelope_json,
+            headers_json,
+            priority,
+            state_json,
+            "legacy",
+        )
     }
 
     pub fn enqueue_batch_with_state(
@@ -1393,7 +1497,14 @@ impl SqliteSpooler {
         priority: i32,
         state_json: Option<&str>,
     ) -> SqlResult<()> {
-        self.enqueue_internal(batch_id, envelope_json, headers_json, priority, state_json, "batch")
+        self.enqueue_internal(
+            batch_id,
+            envelope_json,
+            headers_json,
+            priority,
+            state_json,
+            "batch",
+        )
     }
 
     /// Stages binary Protobuf wire bytes in `telemetry_spool` with ACK-dependent state.
@@ -1405,7 +1516,15 @@ impl SqliteSpooler {
         priority: i32,
         state_json: Option<&str>,
     ) -> SqlResult<()> {
-        self.enqueue_internal_wire(payload_id, "", Some(wire_bytes), headers_json, priority, state_json, "legacy")
+        self.enqueue_internal_wire(
+            payload_id,
+            "",
+            Some(wire_bytes),
+            headers_json,
+            priority,
+            state_json,
+            "legacy",
+        )
     }
 
     fn enqueue_internal(
@@ -1470,7 +1589,8 @@ impl SqliteSpooler {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let record_bytes = wire_blob.map(|b| b.len()).unwrap_or(envelope_json.len()) + headers_json.len();
+        let record_bytes =
+            wire_blob.map(|b| b.len()).unwrap_or(envelope_json.len()) + headers_json.len();
         let (reserve_rows, reserve_bytes) = self.critical_reserve_limits();
         let max_rows = if priority < 2 {
             self.max_records.saturating_sub(reserve_rows)
@@ -1521,7 +1641,9 @@ impl SqliteSpooler {
             headers_json: row.get(3)?,
             retry_count: row.get(4)?,
             state_json: row.get(5)?,
-            endpoint_kind: row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "legacy".to_string()),
+            endpoint_kind: row
+                .get::<_, Option<String>>(6)?
+                .unwrap_or_else(|| "legacy".to_string()),
             expected_event_count: row.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
             sequence_start: row.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
             sequence_end: row.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
@@ -1551,7 +1673,11 @@ impl SqliteSpooler {
         Ok(results)
     }
 
-    pub fn peek_batch_with_min_priority(&self, limit: usize, min_priority: i32) -> SqlResult<Vec<SpooledRecord>> {
+    pub fn peek_batch_with_min_priority(
+        &self,
+        limit: usize,
+        min_priority: i32,
+    ) -> SqlResult<Vec<SpooledRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, payload_id, envelope_json, headers_json, retry_count, state_json,
@@ -1691,7 +1817,9 @@ impl SqliteSpooler {
         let (disk_bytes_used, wal_bytes_used) = if let Some(p) = db_path {
             let db_len = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
             let wal_path = PathBuf::from(format!("{}-wal", p.display()));
-            let wal_len = std::fs::metadata(wal_path).map(|m| m.len() as usize).unwrap_or(0);
+            let wal_len = std::fs::metadata(wal_path)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
             (db_len, wal_len)
         } else {
             (0, 0)
@@ -1758,7 +1886,10 @@ impl SqliteSpooler {
         }
     }
 
-    pub fn list_pending_sealed_windows(&self, limit: usize) -> SqlResult<Vec<(String, String, bool, serde_json::Value)>> {
+    pub fn list_pending_sealed_windows(
+        &self,
+        limit: usize,
+    ) -> SqlResult<Vec<(String, String, bool, serde_json::Value)>> {
         let conn = self.db();
         let mut stmt = conn.prepare(
             "SELECT window_id, COALESCE(sealed_at, updated_at), partial, COALESCE(sealed_summary_json, '{}')
@@ -1955,7 +2086,9 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let epoch_first = {
-            let spooler = SqliteSpooler::new(&path, 100).unwrap().with_byte_budget(128);
+            let spooler = SqliteSpooler::new(&path, 100)
+                .unwrap()
+                .with_byte_budget(128);
             let (e1, s1) = spooler.reserve_sequence_range(5).unwrap();
             let (e2, s2) = spooler.reserve_sequence_range(3).unwrap();
             assert_eq!(e1, e2);
@@ -2009,7 +2142,9 @@ mod tests {
             assert_eq!(boot_gen, 1);
 
             // Boundary 1: Commit encrypted observation + cursor atomically (and verify duplicate no-op)
-            let payload = serde_json::to_vec(&serde_json::json!({"device": "USB-A", "op": "insert"})).unwrap();
+            let payload =
+                serde_json::to_vec(&serde_json::json!({"device": "USB-A", "op": "insert"}))
+                    .unwrap();
             let obs = ObservationInput {
                 source_id: "usb-pnp",
                 partition_key: "USB-A",
@@ -2027,9 +2162,13 @@ mod tests {
                 cursor_value: "101",
                 last_event_time: Some("2026-11-26T00:00:05Z"),
             };
-            let first = spooler.commit_observation_with_cursor(Some(&obs), &cur, None).unwrap();
+            let first = spooler
+                .commit_observation_with_cursor(Some(&obs), &cur, None)
+                .unwrap();
             assert!(matches!(first, ObservationCommitOutcome::Committed { .. }));
-            let dup = spooler.commit_observation_with_cursor(Some(&obs), &cur, None).unwrap();
+            let dup = spooler
+                .commit_observation_with_cursor(Some(&obs), &cur, None)
+                .unwrap();
             assert_eq!(dup, ObservationCommitOutcome::Duplicate);
 
             // Confirm SQLite file does not store plaintext observation secret
@@ -2037,7 +2176,11 @@ mod tests {
                 .conn
                 .lock()
                 .unwrap()
-                .query_row("SELECT sealed_payload_b64 FROM observations LIMIT 1", [], |r| r.get(0))
+                .query_row(
+                    "SELECT sealed_payload_b64 FROM observations LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert!(!raw_cipher.contains("USB-A"));
 
@@ -2052,28 +2195,21 @@ mod tests {
             let sealed = window_state.into_sealed_record(bounds.end_unix_ms);
             let next_bounds = WindowBounds::for_timestamp_ms(bounds.end_unix_ms, 0);
             let next_win = window_state.start_successor(next_bounds, 1);
-            spooler.seal_window_atomic(&sealed, &window_state, Some(&next_win)).unwrap();
+            spooler
+                .seal_window_atomic(&sealed, &window_state, Some(&next_win))
+                .unwrap();
 
             // Boundary 3: Freeze failure does NOT burn sequence numbers
-            let full_err = spooler.freeze_batch_atomic(
-                "batch-fail",
-                3,
-                1,
-                &[wid.clone()],
-                None,
-                |_, _| Err("simulated encryption abort".to_string()),
-            );
+            let full_err =
+                spooler.freeze_batch_atomic("batch-fail", 3, 1, &[wid.clone()], None, |_, _| {
+                    Err("simulated encryption abort".to_string())
+                });
             assert!(full_err.is_err());
 
             let (_, s1, e1) = spooler
-                .freeze_batch_atomic(
-                    "batch-1",
-                    3,
-                    1,
-                    &[wid.clone()],
-                    None,
-                    |_epoch, seq| Ok((format!("{{\"seq\":{seq}}}"), "{}".to_string())),
-                )
+                .freeze_batch_atomic("batch-1", 3, 1, &[wid.clone()], None, |_epoch, seq| {
+                    Ok((format!("{{\"seq\":{seq}}}"), "{}".to_string()))
+                })
                 .unwrap();
             assert_eq!(s1, 1);
             assert_eq!(e1, 3);
@@ -2098,7 +2234,10 @@ mod tests {
                 .unwrap();
             assert_eq!(reopened.queue_depth(), 0);
             assert!(reopened.has_ack_receipt("batch-1").unwrap());
-            assert_eq!(reopened.list_windows_by_status("acked", 10).unwrap().len(), 1);
+            assert_eq!(
+                reopened.list_windows_by_status("acked", 10).unwrap().len(),
+                1
+            );
         }
 
         let _ = std::fs::remove_file(&path);
@@ -2113,7 +2252,13 @@ mod tests {
     }
 
     fn open_state() -> WindowReducerState {
-        WindowReducerState::new("ep", WindowBounds::for_timestamp_ms(1_700_000_000_000, 0), 1, "v1", 0)
+        WindowReducerState::new(
+            "ep",
+            WindowBounds::for_timestamp_ms(1_700_000_000_000, 0),
+            1,
+            "v1",
+            0,
+        )
     }
 
     #[test]
@@ -2121,10 +2266,16 @@ mod tests {
         let (path, dir) = temp_db("garbage");
         std::fs::write(&path, vec![0x41u8; 8192]).unwrap();
         let spooler = SqliteSpooler::new(&path, 10).unwrap();
-        assert_eq!(spooler.take_recovery_reasons(), ["spool_database_recovered"]);
+        assert_eq!(
+            spooler.take_recovery_reasons(),
+            ["spool_database_recovered"]
+        );
         assert!(spooler.take_recovery_reasons().is_empty());
         spooler.enqueue("after", "event", "{}", 1).unwrap();
-        assert_eq!(std::fs::read(path_with_suffix(&path, ".corrupt")).unwrap(), vec![0x41u8; 8192]);
+        assert_eq!(
+            std::fs::read(path_with_suffix(&path, ".corrupt")).unwrap(),
+            vec![0x41u8; 8192]
+        );
         drop(spooler);
         // A healthy database is left alone.
         let reopened = SqliteSpooler::new(&path, 10).unwrap();
@@ -2144,14 +2295,29 @@ mod tests {
             let sealed = state.into_sealed_record(state.bounds.end_unix_ms);
             spooler.seal_window_atomic(&sealed, &state, None).unwrap();
             let conn = spooler.db();
-            conn.execute_batch(crate::control::TASK_LEDGER_SCHEMA).unwrap();
-            conn.execute("INSERT INTO task_ledger VALUES ('t1', 'c', 'completed', 0, '', 'x', 'y')", []).unwrap();
-            // Frozen, but its batch is missing.
-            conn.execute("UPDATE window_state SET status = 'frozen', batch_id = 'gone'", []).unwrap();
-            let root: i64 = conn
-                .query_row("SELECT rootpage FROM sqlite_master WHERE name = 'coverage_gaps'", [], |r| r.get(0))
+            conn.execute_batch(crate::control::TASK_LEDGER_SCHEMA)
                 .unwrap();
-            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            conn.execute(
+                "INSERT INTO task_ledger VALUES ('t1', 'c', 'completed', 0, '', 'x', 'y')",
+                [],
+            )
+            .unwrap();
+            // Frozen, but its batch is missing.
+            conn.execute(
+                "UPDATE window_state SET status = 'frozen', batch_id = 'gone'",
+                [],
+            )
+            .unwrap();
+            let root: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'coverage_gaps'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let page_size: i64 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap();
             (root as usize, page_size as usize)
         };
         let mut bytes = std::fs::read(&path).unwrap();
@@ -2159,10 +2325,16 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let spooler = SqliteSpooler::new(&path, 10).unwrap();
-        assert_eq!(spooler.take_recovery_reasons(), ["spool_database_recovered"]);
+        assert_eq!(
+            spooler.take_recovery_reasons(),
+            ["spool_database_recovered"]
+        );
         assert_eq!(spooler.peek_batch(10).unwrap()[0].payload_id, "unsent");
         assert_eq!(spooler.count_windows_by_status("sealed"), 1);
-        let tasks: i64 = spooler.db().query_row("SELECT COUNT(*) FROM task_ledger", [], |r| r.get(0)).unwrap();
+        let tasks: i64 = spooler
+            .db()
+            .query_row("SELECT COUNT(*) FROM task_ledger", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(tasks, 1);
         drop(spooler);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2184,16 +2356,26 @@ mod tests {
         for id in ["unsent", "rejected-old", "rejected-new"] {
             spooler.enqueue(id, "event", "{}", 1).unwrap();
         }
-        spooler.record_coverage_gap("s", "p", None, "x", "old", None).unwrap();
+        spooler
+            .record_coverage_gap("s", "p", None, "x", "old", None)
+            .unwrap();
         {
             let conn = spooler.db();
-            conn.execute("UPDATE telemetry_spool SET quarantined = 1 WHERE payload_id != 'unsent'", []).unwrap();
+            conn.execute(
+                "UPDATE telemetry_spool SET quarantined = 1 WHERE payload_id != 'unsent'",
+                [],
+            )
+            .unwrap();
             conn.execute(
                 "UPDATE telemetry_spool SET created_at = ?1 WHERE payload_id != 'rejected-new'",
                 params![rfc3339_days_ago(60)],
             )
             .unwrap();
-            conn.execute("UPDATE coverage_gaps SET created_at = ?1", params![rfc3339_days_ago(8)]).unwrap();
+            conn.execute(
+                "UPDATE coverage_gaps SET created_at = ?1",
+                params![rfc3339_days_ago(8)],
+            )
+            .unwrap();
             for status in ["open", "sealed", "frozen", "acked", "unreadable"] {
                 let batch = (status == "frozen").then_some("unsent");
                 conn.execute(
@@ -2205,7 +2387,9 @@ mod tests {
                 .unwrap();
             }
         }
-        spooler.record_coverage_gap("s", "p", None, "x", "recent", None).unwrap();
+        spooler
+            .record_coverage_gap("s", "p", None, "x", "recent", None)
+            .unwrap();
         spooler.maintain();
 
         assert_eq!(spooler.peek_batch(10).unwrap()[0].payload_id, "unsent");
@@ -2213,7 +2397,13 @@ mod tests {
         let gaps = spooler.list_unreported_gaps().unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].reason, "recent");
-        for (status, kept) in [("open", 1), ("sealed", 1), ("frozen", 1), ("acked", 0), ("unreadable", 0)] {
+        for (status, kept) in [
+            ("open", 1),
+            ("sealed", 1),
+            ("frozen", 1),
+            ("acked", 0),
+            ("unreadable", 0),
+        ] {
             assert_eq!(spooler.count_windows_by_status(status), kept, "{status}");
         }
 
@@ -2226,13 +2416,14 @@ mod tests {
 
     #[test]
     fn single_writer_lock_rejects_second_concurrent_owner() {
-        let path = std::env::temp_dir().join(format!(
-            "insiedr-lock-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("insiedr-lock-{}.sqlite", uuid::Uuid::new_v4()));
         let first = SqliteSpooler::new(&path, 10).unwrap();
         let second = SqliteSpooler::new(&path, 10);
-        assert!(second.is_err(), "Second concurrent owner on same spool file must fail");
+        assert!(
+            second.is_err(),
+            "Second concurrent owner on same spool file must fail"
+        );
         drop(first);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("lock"));

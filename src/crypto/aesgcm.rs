@@ -1,5 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
-use ring::aead::{Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::aead::{
+    Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey, AES_256_GCM, NONCE_LEN,
+};
 use ring::error::Unspecified;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt;
@@ -20,9 +22,14 @@ impl std::error::Error for AesGcmError {}
 impl fmt::Display for AesGcmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidKeyLength(len) => write!(f, "Invalid AES-GCM key length: {} (expected 32)", len),
+            Self::InvalidKeyLength(len) => {
+                write!(f, "Invalid AES-GCM key length: {} (expected 32)", len)
+            }
             Self::EncryptionError => write!(f, "AES-GCM encryption failed"),
-            Self::DecryptionError => write!(f, "AES-GCM decryption failed or authentication tag mismatch"),
+            Self::DecryptionError => write!(
+                f,
+                "AES-GCM decryption failed or authentication tag mismatch"
+            ),
             Self::Base64Error(e) => write!(f, "Base64 decode error: {}", e),
         }
     }
@@ -71,8 +78,8 @@ impl AesGcmEngine {
             .fill(&mut nonce_bytes)
             .map_err(|_| AesGcmError::EncryptionError)?;
 
-        let unbound_key = UnboundKey::new(&AES_256_GCM, &self.key)
-            .map_err(|_| AesGcmError::EncryptionError)?;
+        let unbound_key =
+            UnboundKey::new(&AES_256_GCM, &self.key).map_err(|_| AesGcmError::EncryptionError)?;
         let mut sealing_key = SealingKey::new(unbound_key, SingleNonce(Some(nonce_bytes)));
 
         let mut in_out = plaintext.to_vec();
@@ -84,7 +91,11 @@ impl AesGcmEngine {
     }
 
     /// Decrypts raw `(nonce_bytes, ciphertext_with_tag)` with verification of AAD and tag.
-    pub fn decrypt_raw(&self, nonce_raw: &[u8], ciphertext_raw: &[u8]) -> Result<Vec<u8>, AesGcmError> {
+    pub fn decrypt_raw(
+        &self,
+        nonce_raw: &[u8],
+        ciphertext_raw: &[u8],
+    ) -> Result<Vec<u8>, AesGcmError> {
         if nonce_raw.len() != NONCE_LEN {
             return Err(AesGcmError::DecryptionError);
         }
@@ -92,8 +103,8 @@ impl AesGcmEngine {
         nonce_bytes.copy_from_slice(nonce_raw);
 
         let mut in_out = ciphertext_raw.to_vec();
-        let unbound_key = UnboundKey::new(&AES_256_GCM, &self.key)
-            .map_err(|_| AesGcmError::DecryptionError)?;
+        let unbound_key =
+            UnboundKey::new(&AES_256_GCM, &self.key).map_err(|_| AesGcmError::DecryptionError)?;
         let mut opening_key = OpeningKey::new(unbound_key, SingleNonce(Some(nonce_bytes)));
 
         let decrypted = opening_key
@@ -140,4 +151,3 @@ mod tests {
         assert_eq!(&decrypted[..], plaintext);
     }
 }
-

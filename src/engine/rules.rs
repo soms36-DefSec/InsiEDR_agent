@@ -86,12 +86,18 @@ pub fn evaluate_command_line(cmd: &str) -> Option<&'static DetectionRule> {
     let lower = cmd.to_lowercase();
 
     // Check IOA-001: Shadow copy deletion & recovery inhibition
-    let is_vss_kill = (lower.contains("vssadmin") && lower.contains("delete") && lower.contains("shadow"))
-        || (lower.contains("wmic") && lower.contains("shadowcopy") && lower.contains("delete"))
-        || (lower.contains("win32_shadowcopy") && (lower.contains("delete") || lower.contains("remove")))
-        || (lower.contains("wbadmin") && lower.contains("delete") && (lower.contains("catalog") || lower.contains("systemstatebackup")))
-        || (lower.contains("resize shadowstorage") && lower.contains("/maxsize="))
-        || (lower.contains("bcdedit") && lower.contains("bootstatuspolicy") && lower.contains("ignoreallfailures"));
+    let is_vss_kill =
+        (lower.contains("vssadmin") && lower.contains("delete") && lower.contains("shadow"))
+            || (lower.contains("wmic") && lower.contains("shadowcopy") && lower.contains("delete"))
+            || (lower.contains("win32_shadowcopy")
+                && (lower.contains("delete") || lower.contains("remove")))
+            || (lower.contains("wbadmin")
+                && lower.contains("delete")
+                && (lower.contains("catalog") || lower.contains("systemstatebackup")))
+            || (lower.contains("resize shadowstorage") && lower.contains("/maxsize="))
+            || (lower.contains("bcdedit")
+                && lower.contains("bootstatuspolicy")
+                && lower.contains("ignoreallfailures"));
     if is_vss_kill {
         return Some(&BUILTIN_RULES[0]);
     }
@@ -108,20 +114,36 @@ pub fn evaluate_command_line(cmd: &str) -> Option<&'static DetectionRule> {
     }
 
     // Check IOA-005: Web cradle
-    let has_download = lower.contains("downloadstring") || lower.contains("downloadfile") || lower.contains("iwr ");
-    let has_iex = lower.contains("iex ") || lower.contains("invoke-expression") || lower.contains("iex(");
+    let has_download = lower.contains("downloadstring")
+        || lower.contains("downloadfile")
+        || lower.contains("iwr ");
+    let has_iex =
+        lower.contains("iex ") || lower.contains("invoke-expression") || lower.contains("iex(");
     if has_download && has_iex {
         return Some(&BUILTIN_RULES[4]);
     }
 
     // Check IOA-006: Tunneling (harden against benign substring matches like git commits or text files)
-    let is_tunnel = lower.split_whitespace().next().map(|cmd_name| {
-        let clean = cmd_name.trim_matches('"').trim_matches('\'');
-        clean.ends_with("ngrok.exe") || clean.ends_with("\\ngrok") || clean == "ngrok"
-            || clean.ends_with("chisel.exe") || clean.ends_with("\\chisel") || clean == "chisel"
-            || clean.ends_with("frpc.exe") || clean.ends_with("\\frpc") || clean == "frpc"
-            || clean.ends_with("localtunnel.exe") || clean == "localtunnel"
-    }).unwrap_or(false) || (lower.contains("ngrok") && (lower.contains(" http ") || lower.contains(" tcp ") || lower.contains(" start ")));
+    let is_tunnel = lower
+        .split_whitespace()
+        .next()
+        .map(|cmd_name| {
+            let clean = cmd_name.trim_matches('"').trim_matches('\'');
+            clean.ends_with("ngrok.exe")
+                || clean.ends_with("\\ngrok")
+                || clean == "ngrok"
+                || clean.ends_with("chisel.exe")
+                || clean.ends_with("\\chisel")
+                || clean == "chisel"
+                || clean.ends_with("frpc.exe")
+                || clean.ends_with("\\frpc")
+                || clean == "frpc"
+                || clean.ends_with("localtunnel.exe")
+                || clean == "localtunnel"
+        })
+        .unwrap_or(false)
+        || (lower.contains("ngrok")
+            && (lower.contains(" http ") || lower.contains(" tcp ") || lower.contains(" start ")));
     if is_tunnel {
         return Some(&BUILTIN_RULES[5]);
     }
@@ -136,7 +158,9 @@ mod tests {
     #[test]
     fn test_expanded_ioa_detections() {
         assert_eq!(
-            evaluate_command_line("powershell.exe -Command (gwmi Win32_ShadowCopy).Delete()").unwrap().id,
+            evaluate_command_line("powershell.exe -Command (gwmi Win32_ShadowCopy).Delete()")
+                .unwrap()
+                .id,
             "IOA-001"
         );
         assert_eq!(
@@ -144,11 +168,15 @@ mod tests {
             "IOA-004"
         );
         assert_eq!(
-            evaluate_command_line("procdump.exe -ma lsass.exe lsass.dmp").unwrap().id,
+            evaluate_command_line("procdump.exe -ma lsass.exe lsass.dmp")
+                .unwrap()
+                .id,
             "IOA-004"
         );
         assert_eq!(
-            evaluate_command_line("wbadmin delete catalog -quiet").unwrap().id,
+            evaluate_command_line("wbadmin delete catalog -quiet")
+                .unwrap()
+                .id,
             "IOA-001"
         );
         // Real tunneling binary execution triggers IOA-006
@@ -157,11 +185,16 @@ mod tests {
             "IOA-006"
         );
         assert_eq!(
-            evaluate_command_line("\"C:\\tools\\chisel.exe\" client 10.0.0.1:8000 R:socks").unwrap().id,
+            evaluate_command_line("\"C:\\tools\\chisel.exe\" client 10.0.0.1:8000 R:socks")
+                .unwrap()
+                .id,
             "IOA-006"
         );
         // Benign substrings (git commit, notepad) must NOT trigger IOA-006
-        assert!(evaluate_command_line("git commit -m \"updated ngrok configuration documentation\"").is_none());
+        assert!(evaluate_command_line(
+            "git commit -m \"updated ngrok configuration documentation\""
+        )
+        .is_none());
         assert!(evaluate_command_line("notepad.exe C:\\docs\\chisel_notes.txt").is_none());
     }
 }

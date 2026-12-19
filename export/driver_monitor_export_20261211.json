@@ -1,0 +1,60 @@
+{
+  "dataset_metadata": {
+    "attack_id": "ATK-DRIVER-20261211-01",
+    "scenario": "BENIGN",
+    "collector": "driver-monitor",
+    "label": 0
+  },
+  "count": 1,
+  "records": [
+    {
+      "event_time": "2026-12-11 02:33:27.219",
+      "status": "success",
+      "severity": 10,
+      "raw_payload": {
+        "events": [
+          {
+            "action": "driver_loaded",
+            "event_id": "74fd5166-66bf-4d54-9bac-bfe19c89afbc",
+            "event_time": "2026-12-11T02:33:27.219Z",
+            "driver_name": "usbstor.sys",
+            "observed_at": "2026-12-11T02:33:27.219Z",
+            "collected_at": "2026-12-11T02:33:27.219Z",
+            "event_action": "driver_loaded"
+          },
+          {
+            "action": "driver_loaded",
+            "event_id": "fc794efb-189e-48d2-92fc-69d39adecc73",
+            "event_time": "2026-12-11T02:33:27.219Z",
+            "driver_name": "wpdupfltr.sys",
+            "observed_at": "2026-12-11T02:33:27.219Z",
+            "collected_at": "2026-12-11T02:33:27.219Z",
+            "event_action": "driver_loaded"
+          },
+          {
+            "action": "driver_loaded",
+            "event_id": "d8eec863-5556-4897-abe7-4eebbdeb3a6a",
+            "event_time": "2026-12-11T02:33:27.219Z",
+            "driver_name": "exfat.sys",
+            "observed_at": "2026-12-11T02:33:27.219Z",
+            "collected_at": "2026-12-11T02:33:27.219Z",
+            "event_action": "driver_loaded"
+          }
+        ],
+        "sequence": 53,
+        "user_name": "SOMS",
+        "record_seq": 53,
+        "driver_count": 270,
+        "event_action": "collected",
+        "agent_version": "2.1.0",
+        "drivers_loaded": 3,
+        "record_username": "SOMS",
+        "running_drivers": 270,
+        "drivers_unloaded": 0,
+        "record_session_id": 1,
+        "record_agent_epoch": "e1a314fb-c574-490c-a351-81a42e328cbf",
+        "record_schema_version": 2
+      }
+    }
+  ]
+}

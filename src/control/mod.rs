@@ -1,14 +1,14 @@
 pub mod isolate;
-pub mod terminate;
 pub mod lock;
 pub mod rollback;
+pub mod terminate;
 
 use crate::protocol::heartbeat::RemoteTask;
 use hmac::{Hmac, Mac};
+use rusqlite::Connection;
 use sha2::Sha256;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use rusqlite::Connection;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -67,8 +67,7 @@ pub fn set_task_ledger_db(path: &str) {
     }
 }
 
-pub(crate) const TASK_LEDGER_SCHEMA: &str =
-    "CREATE TABLE IF NOT EXISTS task_ledger (
+pub(crate) const TASK_LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS task_ledger (
             task_id TEXT PRIMARY KEY,
             command TEXT NOT NULL,
             status TEXT NOT NULL,
@@ -108,8 +107,8 @@ fn decode_hex_or_b64(sig: &str) -> Result<Vec<u8>, String> {
 pub fn sign_task(task: &RemoteTask, secret_key: &[u8]) -> Result<String, String> {
     let params_str = serde_json::to_string(&task.params).unwrap_or_default();
     let payload = format!("{}:{}:{}", task.task_id, task.command, params_str);
-    let mut mac = HmacSha256::new_from_slice(secret_key)
-        .map_err(|e| format!("Invalid HMAC key: {e}"))?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret_key).map_err(|e| format!("Invalid HMAC key: {e}"))?;
     mac.update(payload.as_bytes());
     let code = mac.finalize().into_bytes();
     Ok(code.iter().map(|b| format!("{:02x}", b)).collect())
@@ -118,17 +117,21 @@ pub fn sign_task(task: &RemoteTask, secret_key: &[u8]) -> Result<String, String>
 /// Verifies the HMAC-SHA256 signature of a RemoteTask against a shared secret key.
 /// Strictly rejects unsigned commands.
 pub fn verify_task_signature(task: &RemoteTask, secret_key: &[u8]) -> Result<(), String> {
-    let sig_str = task.signature.as_deref().ok_or_else(|| "Missing required command signature".to_string())?;
+    let sig_str = task
+        .signature
+        .as_deref()
+        .ok_or_else(|| "Missing required command signature".to_string())?;
     let params_str = serde_json::to_string(&task.params).unwrap_or_default();
     let payload = format!("{}:{}:{}", task.task_id, task.command, params_str);
 
-    let mut mac = HmacSha256::new_from_slice(secret_key)
-        .map_err(|e| format!("Invalid HMAC key: {e}"))?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret_key).map_err(|e| format!("Invalid HMAC key: {e}"))?;
     mac.update(payload.as_bytes());
 
     let expected_bytes = decode_hex_or_b64(sig_str)?;
-    mac.verify_slice(&expected_bytes)
-        .map_err(|_| "HMAC-SHA256 signature verification failed (tampered or unauthorized task)".to_string())?;
+    mac.verify_slice(&expected_bytes).map_err(|_| {
+        "HMAC-SHA256 signature verification failed (tampered or unauthorized task)".to_string()
+    })?;
     Ok(())
 }
 
@@ -137,19 +140,26 @@ pub fn verify_task_signature(task: &RemoteTask, secret_key: &[u8]) -> Result<(),
 pub fn check_task_ledger(task_id: &str) -> Option<(i32, String)> {
     // 1. Try SQLite durable ledger
     if let Some(conn) = get_db_conn() {
-        let mut stmt = conn.prepare("SELECT exit_code, message, status FROM task_ledger WHERE task_id = ?1;").ok()?;
-        let row = stmt.query_row([task_id], |r| {
-            let code: i32 = r.get(0)?;
-            let msg: String = r.get(1)?;
-            let status: String = r.get(2)?;
-            Ok((code, msg, status))
-        }).ok();
+        let mut stmt = conn
+            .prepare("SELECT exit_code, message, status FROM task_ledger WHERE task_id = ?1;")
+            .ok()?;
+        let row = stmt
+            .query_row([task_id], |r| {
+                let code: i32 = r.get(0)?;
+                let msg: String = r.get(1)?;
+                let status: String = r.get(2)?;
+                Ok((code, msg, status))
+            })
+            .ok();
 
         if let Some((code, msg, status)) = row {
             if status == "completed" || status == "failed" {
                 return Some((code, msg));
             } else if status == "in_progress" {
-                return Some((4, "Task execution currently in progress (concurrent replay detected)".to_string()));
+                return Some((
+                    4,
+                    "Task execution currently in progress (concurrent replay detected)".to_string(),
+                ));
             }
         }
     }
@@ -190,7 +200,11 @@ pub fn record_task_completed(task_id: &str, command: &str, exit_code: i32, messa
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
     let expires = (now + chrono::Duration::days(LEDGER_RETENTION_DAYS)).to_rfc3339();
-    let status = if exit_code == 0 { "completed" } else { "failed" };
+    let status = if exit_code == 0 {
+        "completed"
+    } else {
+        "failed"
+    };
 
     if let Some(conn) = get_db_conn() {
         let _ = conn.execute(
@@ -206,7 +220,10 @@ pub fn record_task_completed(task_id: &str, command: &str, exit_code: i32, messa
         );
 
         // Prune expired ledger entries
-        let _ = conn.execute("DELETE FROM task_ledger WHERE expires_at < ?1;", rusqlite::params![now_str]);
+        let _ = conn.execute(
+            "DELETE FROM task_ledger WHERE expires_at < ?1;",
+            rusqlite::params![now_str],
+        );
     }
 
     if let Ok(mut lock) = TASK_LEDGER.lock() {
@@ -228,7 +245,11 @@ pub fn reset_replay_cache() {
     }
 }
 
-pub fn execute_remote_task(task: &RemoteTask, server_target: &str, secret_key: Option<&[u8]>) -> (i32, String) {
+pub fn execute_remote_task(
+    task: &RemoteTask,
+    server_target: &str,
+    secret_key: Option<&[u8]>,
+) -> (i32, String) {
     execute_remote_task_with_context(task, server_target, secret_key, None, None)
 }
 
@@ -243,7 +264,13 @@ pub fn execute_remote_task_with_context(
     // A command MUST be signed and verified before it is considered eligible for execution or recorded in the ledger.
     let key = match secret_key {
         Some(k) if !k.is_empty() => k,
-        _ => return (5, "Remote task rejected: no secret key configured for command authentication".to_string()),
+        _ => {
+            return (
+                5,
+                "Remote task rejected: no secret key configured for command authentication"
+                    .to_string(),
+            )
+        }
     };
     if let Err(e) = verify_task_signature(task, key) {
         return (5, format!("Remote task signature rejection: {e}"));
@@ -282,22 +309,24 @@ pub fn execute_remote_task_with_context(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(server_target);
             match isolate::isolate_host(effective_server) {
-                Ok(_) => (0, "Host isolated successfully. Windows firewall containment active.".to_string()),
+                Ok(_) => (
+                    0,
+                    "Host isolated successfully. Windows firewall containment active.".to_string(),
+                ),
                 Err(e) => (1, format!("Failed to isolate host: {e}")),
             }
         }
-        "unisolate_host" => {
-            match isolate::unisolate_host() {
-                Ok(_) => (0, "Host isolation removed. Normal network connectivity restored.".to_string()),
-                Err(e) => (1, format!("Failed to unisolate host: {e}")),
-            }
-        }
-        "lock_workstation" => {
-            match lock::lock_workstation() {
-                Ok(_) => (0, "Workstation locked successfully.".to_string()),
-                Err(e) => (1, format!("Failed to lock workstation: {e}")),
-            }
-        }
+        "unisolate_host" => match isolate::unisolate_host() {
+            Ok(_) => (
+                0,
+                "Host isolation removed. Normal network connectivity restored.".to_string(),
+            ),
+            Err(e) => (1, format!("Failed to unisolate host: {e}")),
+        },
+        "lock_workstation" => match lock::lock_workstation() {
+            Ok(_) => (0, "Workstation locked successfully.".to_string()),
+            Err(e) => (1, format!("Failed to lock workstation: {e}")),
+        },
         "kill_process" => {
             if let Some(pid) = task.params.get("pid").and_then(|p| p.as_u64()) {
                 match terminate::terminate_process_by_pid(pid as u32) {
@@ -305,11 +334,18 @@ pub fn execute_remote_task_with_context(
                     Err(e) => (1, format!("Failed to terminate PID {pid}: {e}")),
                 }
             } else {
-                (2, "Missing or invalid 'pid' parameter in kill_process command".to_string())
+                (
+                    2,
+                    "Missing or invalid 'pid' parameter in kill_process command".to_string(),
+                )
             }
         }
         "create_shadow" => {
-            let volume = task.params.get("volume").and_then(|v| v.as_str()).unwrap_or("C:");
+            let volume = task
+                .params
+                .get("volume")
+                .and_then(|v| v.as_str())
+                .unwrap_or("C:");
             match rollback::create_vss_snapshot(volume) {
                 Ok(dev) => (0, format!("Volume Shadow Copy created successfully: {dev}")),
                 Err(e) => (1, format!("Failed to create shadow copy: {e}")),
@@ -325,7 +361,11 @@ pub fn execute_remote_task_with_context(
                             code,
                             format!(
                                 "Rollback {}: {} files restored ({} bytes){}",
-                                if report.success { "completed" } else { "completed with errors" },
+                                if report.success {
+                                    "completed"
+                                } else {
+                                    "completed with errors"
+                                },
                                 report.files_restored,
                                 report.bytes_restored,
                                 if report.errors.is_empty() {
@@ -339,7 +379,10 @@ pub fn execute_remote_task_with_context(
                     Err(e) => (1, format!("Rollback failed: {e}")),
                 }
             } else {
-                (2, "Missing 'path' parameter in rollback_directory command".to_string())
+                (
+                    2,
+                    "Missing 'path' parameter in rollback_directory command".to_string(),
+                )
             }
         }
         "export_diagnostics" => {
@@ -349,23 +392,35 @@ pub fn execute_remote_task_with_context(
                 .or_else(|_| crate::core::config::AgentConfig::load());
             match cfg_opt {
                 Ok(cfg) => {
-                    let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(&cfg, spooler);
+                    let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(
+                        &cfg, spooler,
+                    );
                     match serde_json::to_string(&bundle) {
                         Ok(s) => (0, s),
                         Err(e) => (1, format!("Diagnostics serialization error: {e}")),
                     }
                 }
-                Err(e) => (1, format!("Config load failed during diagnostics export: {e}")),
+                Err(e) => (
+                    1,
+                    format!("Config load failed during diagnostics export: {e}"),
+                ),
             }
         }
         "apply_signed_policy" => {
             let matrix_val = task.params.get("policy_matrix").cloned();
-            match matrix_val.and_then(|v| serde_json::from_value::<crate::engine::policy_matrix::PolicyMatrix>(v).ok()) {
+            match matrix_val.and_then(|v| {
+                serde_json::from_value::<crate::engine::policy_matrix::PolicyMatrix>(v).ok()
+            }) {
                 Some(matrix) => {
                     let ver = matrix.policy_version.clone();
-                    let persist_path = active_config
-                        .map(|c| c.policy_matrix_path.clone())
-                        .or_else(|| crate::core::config::AgentConfig::load().ok().map(|c| c.policy_matrix_path));
+                    let persist_path =
+                        active_config
+                            .map(|c| c.policy_matrix_path.clone())
+                            .or_else(|| {
+                                crate::core::config::AgentConfig::load()
+                                    .ok()
+                                    .map(|c| c.policy_matrix_path)
+                            });
                     let persisted = if let Some(ref path) = persist_path {
                         matrix.save_to_path(std::path::Path::new(path)).is_ok()
                     } else {
@@ -373,76 +428,119 @@ pub fn execute_remote_task_with_context(
                     };
                     crate::engine::policy_matrix::set_active_policy_matrix(matrix);
                     if persisted {
-                        (0, format!("Applied and persisted verified PolicyMatrix version '{ver}'"))
+                        (
+                            0,
+                            format!("Applied and persisted verified PolicyMatrix version '{ver}'"),
+                        )
                     } else {
                         (0, format!("Applied verified PolicyMatrix version '{ver}'"))
                     }
                 }
-                None => (2, "Missing or invalid 'policy_matrix' parameter".to_string()),
+                None => (
+                    2,
+                    "Missing or invalid 'policy_matrix' parameter".to_string(),
+                ),
             }
         }
         "retrieve_case_evidence" => {
-            let case_id = task.params.get("case_id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let operator_id = task.params.get("operator_id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let expires_at_str = task.params.get("expires_at").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let ev_type = task.params.get("evidence_type").and_then(|v| v.as_str()).unwrap_or("diagnostics");
+            let case_id = task
+                .params
+                .get("case_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let operator_id = task
+                .params
+                .get("operator_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let expires_at_str = task
+                .params
+                .get("expires_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let ev_type = task
+                .params
+                .get("evidence_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("diagnostics");
             if case_id.is_empty() || operator_id.is_empty() || expires_at_str.is_empty() {
-                (6, "Case evidence retrieval rejected: missing case_id, operator_id, or expires_at".to_string())
+                (
+                    6,
+                    "Case evidence retrieval rejected: missing case_id, operator_id, or expires_at"
+                        .to_string(),
+                )
             } else {
                 match chrono::DateTime::parse_from_rfc3339(expires_at_str) {
-                    Ok(exp) if exp.with_timezone(&chrono::Utc) <= chrono::Utc::now() => {
-                        (6, format!("Case '{case_id}' evidence grant expired at {expires_at_str}"))
-                    }
-                    Err(e) => (2, format!("Invalid RFC3339 expires_at '{expires_at_str}': {e}")),
-                    Ok(_) => match ev_type {
-                        "diagnostics" => {
-                            let active_cfg = active_config
-                                .cloned()
-                                .or_else(|| crate::core::config::AgentConfig::load().ok())
-                                .unwrap_or_else(crate::core::config::AgentConfig::test_default);
-                            let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(&active_cfg, spooler);
-                            let receipt = serde_json::json!({
-                                "case_id": case_id,
-                                "operator_id": operator_id,
-                                "evidence_type": "diagnostics",
-                                "retrieved_at": chrono::Utc::now().to_rfc3339(),
-                                "bundle": bundle,
-                            });
-                            (0, receipt.to_string())
-                        }
-                        "file_metadata_hash" => {
-                            if let Some(target_path) = task.params.get("target_path").and_then(|v| v.as_str()) {
-                                let p = std::path::Path::new(target_path);
-                                if !p.exists() || !p.is_file() {
-                                    (1, format!("Target file does not exist or is not regular file: {target_path}"))
-                                } else {
-                                    let hashed = crate::collectors::data_movement::sha256_file_bounded(p);
-                                    let receipt = serde_json::json!({
-                                        "case_id": case_id,
-                                        "operator_id": operator_id,
-                                        "evidence_type": "file_metadata_hash",
-                                        "target_path": target_path,
-                                        "size_bytes": hashed.as_ref().map(|(s, _)| *s),
-                                        "sha256": hashed.as_ref().map(|(_, h)| h.clone()),
-                                        "retrieved_at": chrono::Utc::now().to_rfc3339(),
-                                    });
-                                    (0, receipt.to_string())
-                                }
-                            } else {
-                                (2, "Missing 'target_path' for file_metadata_hash retrieval".to_string())
+                    Ok(exp) if exp.with_timezone(&chrono::Utc) <= chrono::Utc::now() => (
+                        6,
+                        format!("Case '{case_id}' evidence grant expired at {expires_at_str}"),
+                    ),
+                    Err(e) => (
+                        2,
+                        format!("Invalid RFC3339 expires_at '{expires_at_str}': {e}"),
+                    ),
+                    Ok(_) => {
+                        match ev_type {
+                            "diagnostics" => {
+                                let active_cfg = active_config
+                                    .cloned()
+                                    .or_else(|| crate::core::config::AgentConfig::load().ok())
+                                    .unwrap_or_else(crate::core::config::AgentConfig::test_default);
+                                let bundle = crate::core::diagnostics::collect_redacted_diagnostics_with_spool(&active_cfg, spooler);
+                                let receipt = serde_json::json!({
+                                    "case_id": case_id,
+                                    "operator_id": operator_id,
+                                    "evidence_type": "diagnostics",
+                                    "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                    "bundle": bundle,
+                                });
+                                (0, receipt.to_string())
                             }
-                        }
-                        "process_tree" => {
-                            let proc_list = crate::collectors::process_watcher::ProcessWatcherCollector::new()
+                            "file_metadata_hash" => {
+                                if let Some(target_path) =
+                                    task.params.get("target_path").and_then(|v| v.as_str())
+                                {
+                                    let p = std::path::Path::new(target_path);
+                                    if !p.exists() || !p.is_file() {
+                                        (1, format!("Target file does not exist or is not regular file: {target_path}"))
+                                    } else {
+                                        let hashed =
+                                            crate::collectors::data_movement::sha256_file_bounded(
+                                                p,
+                                            );
+                                        let receipt = serde_json::json!({
+                                            "case_id": case_id,
+                                            "operator_id": operator_id,
+                                            "evidence_type": "file_metadata_hash",
+                                            "target_path": target_path,
+                                            "size_bytes": hashed.as_ref().map(|(s, _)| *s),
+                                            "sha256": hashed.as_ref().map(|(_, h)| h.clone()),
+                                            "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                        });
+                                        (0, receipt.to_string())
+                                    }
+                                } else {
+                                    (
+                                        2,
+                                        "Missing 'target_path' for file_metadata_hash retrieval"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                            "process_tree" => {
+                                let proc_list = crate::collectors::process_watcher::ProcessWatcherCollector::new()
                                 .collect_process_tree_snapshot();
-                            let raw_procs = proc_list
-                                .metrics
-                                .get("processes")
-                                .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            let truncated = raw_procs.len() > 200;
-                            let summary: Vec<serde_json::Value> = raw_procs
+                                let raw_procs = proc_list
+                                    .metrics
+                                    .get("processes")
+                                    .and_then(|v| v.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let truncated = raw_procs.len() > 200;
+                                let summary: Vec<serde_json::Value> = raw_procs
                                 .into_iter()
                                 .take(200)
                                 .map(|p| {
@@ -465,18 +563,19 @@ pub fn execute_remote_task_with_context(
                                     })
                                 })
                                 .collect();
-                            let receipt = serde_json::json!({
-                                "case_id": case_id,
-                                "operator_id": operator_id,
-                                "evidence_type": "process_tree",
-                                "retrieved_at": chrono::Utc::now().to_rfc3339(),
-                                "process_count": proc_list.metrics.get("process_count"),
-                                "truncated": truncated,
-                                "processes": summary,
-                            });
-                            (0, receipt.to_string())
+                                let receipt = serde_json::json!({
+                                    "case_id": case_id,
+                                    "operator_id": operator_id,
+                                    "evidence_type": "process_tree",
+                                    "retrieved_at": chrono::Utc::now().to_rfc3339(),
+                                    "process_count": proc_list.metrics.get("process_count"),
+                                    "truncated": truncated,
+                                    "processes": summary,
+                                });
+                                (0, receipt.to_string())
+                            }
+                            other => (2, format!("Unsupported case evidence_type '{other}'")),
                         }
-                        other => (2, format!("Unsupported case evidence_type '{other}'")),
                     }
                 }
             }
@@ -505,16 +604,23 @@ pub fn execute_remote_task_with_context(
                         .collect::<Vec<String>>()
                 });
 
-            if autonomous.is_none() && keystroke.is_none() && redact.is_none() && usb_ids.is_none() {
-                (2, "Missing runtime config parameters in update_runtime_config".to_string())
+            if autonomous.is_none() && keystroke.is_none() && redact.is_none() && usb_ids.is_none()
+            {
+                (
+                    2,
+                    "Missing runtime config parameters in update_runtime_config".to_string(),
+                )
             } else {
                 let mut applied = Vec::new();
                 if let Some(ids) = usb_ids.clone() {
-                    crate::collectors::usb_devices::UsbDeviceMonitor::global().set_policy(ids.clone());
+                    crate::collectors::usb_devices::UsbDeviceMonitor::global()
+                        .set_policy(ids.clone());
                     applied.push(format!("approved_usb_ids({} entries)", ids.len()));
                 }
                 if let Some(k) = keystroke {
-                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(k);
+                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(
+                        k,
+                    );
                     applied.push(format!("keystroke_biometrics_enabled={k}"));
                 }
                 if let Some(r) = redact {
@@ -526,26 +632,46 @@ pub fn execute_remote_task_with_context(
                     applied.push(format!("autonomous_containment_enabled={a} (live={live})"));
                 }
 
-                let config_path_opt = active_config
-                    .and_then(|c| c.active_config_path())
-                    .or_else(|| crate::core::config::AgentConfig::load().ok().and_then(|c| c.active_config_path()));
+                let config_path_opt =
+                    active_config
+                        .and_then(|c| c.active_config_path())
+                        .or_else(|| {
+                            crate::core::config::AgentConfig::load()
+                                .ok()
+                                .and_then(|c| c.active_config_path())
+                        });
                 if let Some(path) = config_path_opt {
                     match crate::core::config::AgentConfig::update_runtime_overrides_on_disk(
-                        &path,
-                        autonomous,
-                        usb_ids,
-                        keystroke,
-                        redact,
+                        &path, autonomous, usb_ids, keystroke, redact,
                     ) {
-                        Ok(_) => (0, format!("Updated runtime config [{}] and persisted to {}", applied.join(", "), path.display())),
-                        Err(e) => (1, format!("Applied in-memory config [{}] but failed disk persistence: {e}", applied.join(", "))),
+                        Ok(_) => (
+                            0,
+                            format!(
+                                "Updated runtime config [{}] and persisted to {}",
+                                applied.join(", "),
+                                path.display()
+                            ),
+                        ),
+                        Err(e) => (
+                            1,
+                            format!(
+                                "Applied in-memory config [{}] but failed disk persistence: {e}",
+                                applied.join(", ")
+                            ),
+                        ),
                     }
                 } else {
-                    (0, format!("Applied in-memory runtime config [{}]", applied.join(", ")))
+                    (
+                        0,
+                        format!("Applied in-memory runtime config [{}]", applied.join(", ")),
+                    )
                 }
             }
         }
-        other => (3, format!("Unknown or unsupported remote command: '{other}'")),
+        other => (
+            3,
+            format!("Unknown or unsupported remote command: '{other}'"),
+        ),
     };
 
     // 4. Record result in durable task ledger
@@ -619,7 +745,9 @@ mod tests {
             impl Drop for Guard {
                 fn drop(&mut self) {
                     crate::collectors::process_watcher::set_runtime_redact_command_lines(true);
-                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(false);
+                    crate::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(
+                        false,
+                    );
                     crate::collectors::usb_devices::UsbDeviceMonitor::global().set_policy(vec![]);
                 }
             }
@@ -661,7 +789,8 @@ mod tests {
         assert!(receipt["processes"].as_array().is_some());
 
         // Test update_runtime_config live toggle + config disk persistence
-        let tmp_cfg = std::env::temp_dir().join(format!("insiedr_rt_cfg_{}.json", uuid::Uuid::new_v4()));
+        let tmp_cfg =
+            std::env::temp_dir().join(format!("insiedr_rt_cfg_{}.json", uuid::Uuid::new_v4()));
         std::fs::write(&tmp_cfg, "{}").unwrap();
         let mut cfg = crate::core::config::AgentConfig::test_default();
         cfg.loaded_config_path = Some(tmp_cfg.clone());
@@ -678,18 +807,17 @@ mod tests {
             signature: None,
         };
         rt_task.signature = Some(sign_task(&rt_task, key).unwrap());
-        let (rt_code, rt_msg) = execute_remote_task_with_context(
-            &rt_task,
-            "127.0.0.1",
-            Some(key),
-            Some(&cfg),
-            None,
-        );
+        let (rt_code, rt_msg) =
+            execute_remote_task_with_context(&rt_task, "127.0.0.1", Some(key), Some(&cfg), None);
         assert_eq!(rt_code, 0, "update_runtime_config failed: {rt_msg}");
-        assert!(crate::collectors::keystroke_biometrics::runtime_keystroke_policy_flag()
-            .load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!crate::collectors::process_watcher::runtime_redact_command_lines_flag()
-            .load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            crate::collectors::keystroke_biometrics::runtime_keystroke_policy_flag()
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(
+            !crate::collectors::process_watcher::runtime_redact_command_lines_flag()
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
         let persisted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&tmp_cfg).unwrap()).unwrap();
         assert_eq!(persisted["keystroke_biometrics_enabled"], true);

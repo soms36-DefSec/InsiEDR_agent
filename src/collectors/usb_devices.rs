@@ -18,10 +18,10 @@ use windows::Win32::Storage::FileSystem::{
     GetVolumeNameForVolumeMountPointW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -246,18 +246,32 @@ impl ApprovedUsbPolicy {
         }
     }
 
-    pub fn evaluate(&self, device_id: &str, vid: Option<&str>, pid: Option<&str>, serial: Option<&str>) -> DestinationTrust {
+    pub fn evaluate(
+        &self,
+        device_id: &str,
+        vid: Option<&str>,
+        pid: Option<&str>,
+        serial: Option<&str>,
+    ) -> DestinationTrust {
         if self.approved_patterns.is_empty() {
             return DestinationTrust::Unapproved;
         }
         let dev_up = device_id.to_ascii_uppercase();
         let ser_up = serial.unwrap_or("").to_ascii_uppercase();
         let vid_pid = match (vid, pid) {
-            (Some(v), Some(p)) => format!("VID_{}&PID_{}", v.to_ascii_uppercase(), p.to_ascii_uppercase()),
+            (Some(v), Some(p)) => format!(
+                "VID_{}&PID_{}",
+                v.to_ascii_uppercase(),
+                p.to_ascii_uppercase()
+            ),
             _ => String::new(),
         };
         for pat in &self.approved_patterns {
-            if pat == "*" || dev_up.contains(pat) || (!ser_up.is_empty() && ser_up == *pat) || (!vid_pid.is_empty() && vid_pid.contains(pat)) {
+            if pat == "*"
+                || dev_up.contains(pat)
+                || (!ser_up.is_empty() && ser_up == *pat)
+                || (!vid_pid.is_empty() && vid_pid.contains(pat))
+            {
                 return DestinationTrust::Approved;
             }
         }
@@ -282,11 +296,26 @@ pub fn canonical_physical_device_id(obs: &VolumeDiskObservation) -> String {
         );
     }
     if let Some(s) = serial {
-        let vendor = obs.vendor.as_deref().unwrap_or("USB").trim().to_ascii_uppercase();
-        let product = obs.product.as_deref().unwrap_or("STORAGE").trim().to_ascii_uppercase();
+        let vendor = obs
+            .vendor
+            .as_deref()
+            .unwrap_or("USB")
+            .trim()
+            .to_ascii_uppercase();
+        let product = obs
+            .product
+            .as_deref()
+            .unwrap_or("STORAGE")
+            .trim()
+            .to_ascii_uppercase();
         return format!("USB:{vendor}:{product}:{s}");
     }
-    if let Some(inst) = obs.pnp_instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(inst) = obs
+        .pnp_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return format!("PNP:{}", inst.to_ascii_uppercase());
     }
     if let Some(num) = obs.device_number {
@@ -408,9 +437,11 @@ impl UsbDeviceMonitor {
         if let Ok(mut guard) = self.inner.lock() {
             guard.coverage_healthy = false;
             guard.last_error = Some(reason_str.clone());
-            guard.pending_transitions.push(UsbTransition::SourceUnavailable {
-                reason: reason_str.clone(),
-            });
+            guard
+                .pending_transitions
+                .push(UsbTransition::SourceUnavailable {
+                    reason: reason_str.clone(),
+                });
             guard.pending_events.push(UsbPnpEvent {
                 event_id: Uuid::new_v4().to_string(),
                 event_time: now_rfc3339.to_string(),
@@ -458,7 +489,8 @@ impl UsbDeviceMonitor {
 
         for dev_id in removed_ids {
             if let Some(dev) = guard.devices.get_mut(&dev_id) {
-                let removed_vols: Vec<String> = dev.volumes.iter().map(|v| v.drive_letter.clone()).collect();
+                let removed_vols: Vec<String> =
+                    dev.volumes.iter().map(|v| v.drive_letter.clone()).collect();
                 for vol in &removed_vols {
                     guard.drive_to_device.remove(vol);
                 }
@@ -496,9 +528,9 @@ impl UsbDeviceMonitor {
                     correlation_id: dev.correlation_id.clone(),
                     reason: None,
                 };
-                guard.pending_transitions.push(UsbTransition::Removal {
-                    device_id: dev_id,
-                });
+                guard
+                    .pending_transitions
+                    .push(UsbTransition::Removal { device_id: dev_id });
                 guard.pending_events.push(ev);
             }
         }
@@ -535,7 +567,9 @@ impl UsbDeviceMonitor {
                         fs_map.insert(dl.clone(), fs.clone());
                     }
                     if let Some(ref nt) = obs.nt_device_path {
-                        guard.nt_to_drive.insert(nt.trim_end_matches('\\').to_ascii_lowercase(), dl.clone());
+                        guard
+                            .nt_to_drive
+                            .insert(nt.trim_end_matches('\\').to_ascii_lowercase(), dl.clone());
                     }
                     guard.drive_to_device.insert(dl.clone(), phys_id.clone());
                     bindings.push(VolumeBinding {
@@ -641,7 +675,9 @@ impl UsbDeviceMonitor {
                 for obs in &obs_list {
                     let dl = normalize_drive_root(&obs.drive_letter);
                     if let Some(ref nt) = obs.nt_device_path {
-                        guard.nt_to_drive.insert(nt.trim_end_matches('\\').to_ascii_lowercase(), dl.clone());
+                        guard
+                            .nt_to_drive
+                            .insert(nt.trim_end_matches('\\').to_ascii_lowercase(), dl.clone());
                     }
                     guard.drive_to_device.insert(dl.clone(), phys_id.clone());
                     if !existing.volumes.iter().any(|v| v.drive_letter == dl) {
@@ -820,7 +856,11 @@ impl UsbDeviceMonitor {
     /// Resolves a destination path (DOS `E:\foo.pdf` or NT `\Device\HarddiskVolumeX\foo.pdf`)
     /// to its physical USB storage device, checking currently mounted volumes first and bounded
     /// mount history second (so post-unplug events still resolve cleanly).
-    pub fn resolve_path_to_usb(&self, path: &str, at_rfc3339: Option<&str>) -> Option<ResolvedUsbDestination> {
+    pub fn resolve_path_to_usb(
+        &self,
+        path: &str,
+        at_rfc3339: Option<&str>,
+    ) -> Option<ResolvedUsbDestination> {
         let guard = self.inner.lock().ok()?;
         let normalized_drive = if let Some(prefix) = path.get(0..2) {
             if prefix.as_bytes()[1] == b':' {
@@ -892,7 +932,10 @@ impl UsbDeviceMonitor {
     }
 
     pub fn is_healthy(&self) -> bool {
-        self.inner.lock().map(|g| g.coverage_healthy).unwrap_or(false)
+        self.inner
+            .lock()
+            .map(|g| g.coverage_healthy)
+            .unwrap_or(false)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -1111,7 +1154,11 @@ fn lookup_usb_vid_pid_map() -> VidPidMap {
                     if !inst_key.is_empty() {
                         map.insert(
                             inst_key,
-                            (vid.clone(), pid.clone(), Some(format!(r"USB\{dev_name}\{inst}"))),
+                            (
+                                vid.clone(),
+                                pid.clone(),
+                                Some(format!(r"USB\{dev_name}\{inst}")),
+                            ),
                         );
                     }
                 }
@@ -1272,7 +1319,10 @@ pub fn enumerate_os_usb_volumes() -> Result<Vec<VolumeDiskObservation>, String> 
             )
             .is_ok()
             {
-                let len = guid_buf.iter().position(|c| *c == 0).unwrap_or(guid_buf.len());
+                let len = guid_buf
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(guid_buf.len());
                 let s = String::from_utf16_lossy(&guid_buf[..len]);
                 (!s.is_empty()).then_some(s)
             } else {
@@ -1293,7 +1343,8 @@ pub fn enumerate_os_usb_volumes() -> Result<Vec<VolumeDiskObservation>, String> 
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase())
                 .and_then(|s_up| {
-                    let map = vid_pid_map.get_or_insert_with(|| cached_usb_vid_pid_map(&drive_signature));
+                    let map =
+                        vid_pid_map.get_or_insert_with(|| cached_usb_vid_pid_map(&drive_signature));
                     map.get(&s_up).cloned().or_else(|| {
                         map.iter()
                             .find(|(k, _)| k.starts_with(&s_up) || s_up.starts_with(k.as_str()))
@@ -1340,7 +1391,11 @@ impl UsbDeviceCollector {
         self.collect_observations(events, true)
     }
 
-    pub fn collect_observations(&self, events: Vec<UsbPnpEvent>, inventory: bool) -> CollectorResult {
+    pub fn collect_observations(
+        &self,
+        events: Vec<UsbPnpEvent>,
+        inventory: bool,
+    ) -> CollectorResult {
         use chrono::Timelike;
         self.monitor.start_monitoring();
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1357,13 +1412,18 @@ impl UsbDeviceCollector {
             .filter(|e| e.action == UsbEventAction::Removal)
             .count();
         let unauthorized = present.iter().any(|d| !d.approved)
-            || events.iter().any(|e| e.action != UsbEventAction::SourceUnavailable && !e.approved);
+            || events
+                .iter()
+                .any(|e| e.action != UsbEventAction::SourceUnavailable && !e.approved);
         let registry_count = inventory.then(|| enumerate_usbstor_registry().len());
 
         let mut after_hours_usage = 0usize;
         let mut first_usage_hour: Option<u32> = None;
         for ev in &events {
-            if matches!(ev.action, UsbEventAction::Arrival | UsbEventAction::VolumeMount) {
+            if matches!(
+                ev.action,
+                UsbEventAction::Arrival | UsbEventAction::VolumeMount
+            ) {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ev.event_time) {
                     let h = dt.with_timezone(&chrono::Local).hour();
                     if !(7..19).contains(&h) {
@@ -1443,7 +1503,13 @@ mod tests {
     use super::*;
     use crate::core::window::{WindowBounds, WindowReducerState};
 
-    fn sample_usb(drive: &str, dev_num: u32, serial: &str, part: u32, fs: &str) -> VolumeDiskObservation {
+    fn sample_usb(
+        drive: &str,
+        dev_num: u32,
+        serial: &str,
+        part: u32,
+        fs: &str,
+    ) -> VolumeDiskObservation {
         VolumeDiskObservation {
             drive_letter: drive.to_string(),
             volume_guid_path: Some(format!(r"\\?\Volume{{{serial}-{part}}}\")),
@@ -1536,10 +1602,17 @@ mod tests {
         assert_eq!(sealed.summary_payload["usb"]["ending_connected"], 2);
 
         // Both DOS and NT device paths resolve cleanly, and F:\ maps to the same physical device as E:\
-        let res_e = mon.resolve_path_to_usb(r"E:\secret\doc.pdf", Some("2026-11-26T10:01:05Z")).unwrap();
+        let res_e = mon
+            .resolve_path_to_usb(r"E:\secret\doc.pdf", Some("2026-11-26T10:01:05Z"))
+            .unwrap();
         assert_eq!(res_e.mount_generation, 2);
         assert!(!res_e.approved);
-        let res_f_hist = mon.resolve_path_to_usb(r"\Device\HarddiskVolume32\part2.bin", Some("2026-11-26T10:00:20Z")).unwrap();
+        let res_f_hist = mon
+            .resolve_path_to_usb(
+                r"\Device\HarddiskVolume32\part2.bin",
+                Some("2026-11-26T10:00:20Z"),
+            )
+            .unwrap();
         assert_eq!(res_f_hist.physical_device_id, res_e.physical_device_id);
         assert_eq!(res_f_hist.mount_generation, 1);
         assert!(e1.iter().any(|ev| ev.action == UsbEventAction::VolumeMount));

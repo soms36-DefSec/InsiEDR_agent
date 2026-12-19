@@ -73,10 +73,16 @@ impl TelemetryStateCache {
             "feature_quality": result.feature_quality,
         });
         let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&comparison)?).into();
-        let changed = self.entries.get(&result.name).map(|(_, prior)| *prior != fingerprint).unwrap_or(true);
+        let changed = self
+            .entries
+            .get(&result.name)
+            .map(|(_, prior)| *prior != fingerprint)
+            .unwrap_or(true);
         let emit = pending.full_snapshot || bypass_suppression || changed;
         if emit {
-            pending.fingerprints.insert(result.name.clone(), fingerprint);
+            pending
+                .fingerprints
+                .insert(result.name.clone(), fingerprint);
         }
         Ok(emit)
     }
@@ -89,16 +95,26 @@ impl TelemetryStateCache {
             return;
         }
         for (name, fingerprint) in pending.fingerprints {
-            if self.entries.get(&name).map(|(generation, _)| *generation > pending.generation).unwrap_or(false) {
+            if self
+                .entries
+                .get(&name)
+                .map(|(generation, _)| *generation > pending.generation)
+                .unwrap_or(false)
+            {
                 continue;
             }
             self.entries.insert(name, (pending.generation, fingerprint));
         }
         if pending.full_snapshot
-            && self.last_snapshot.map(|(generation, _)| generation <= pending.generation).unwrap_or(true)
+            && self
+                .last_snapshot
+                .map(|(generation, _)| generation <= pending.generation)
+                .unwrap_or(true)
         {
             // Use collection time, not delayed delivery time, for the next full snapshot.
-            self.last_snapshot = self.origin.checked_add(Duration::from_millis(pending.observed_elapsed_ms))
+            self.last_snapshot = self
+                .origin
+                .checked_add(Duration::from_millis(pending.observed_elapsed_ms))
                 .map(|observed| (pending.generation, observed));
         }
     }
@@ -111,7 +127,12 @@ mod tests {
     use serde_json::json;
 
     fn result(value: serde_json::Value) -> CollectorResult {
-        CollectorResult::success("network", "2026-10-01T00:00:00Z", value, QualityFlags::default())
+        CollectorResult::success(
+            "network",
+            "2026-10-01T00:00:00Z",
+            value,
+            QualityFlags::default(),
+        )
     }
 
     #[test]
@@ -155,11 +176,15 @@ mod tests {
         let mut cache = TelemetryStateCache::new(300);
         let start = cache.origin;
         let mut full = cache.begin_batch(start);
-        cache.stage_result(&mut full, &result(json!({"count": 0})), false).unwrap();
+        cache
+            .stage_result(&mut full, &result(json!({"count": 0})), false)
+            .unwrap();
         cache.commit_transmission(full);
         let mut delta = cache.begin_batch(start + Duration::from_secs(290));
         assert!(!delta.full_snapshot);
-        cache.stage_result(&mut delta, &result(json!({"count": 1})), false).unwrap();
+        cache
+            .stage_result(&mut delta, &result(json!({"count": 1})), false)
+            .unwrap();
         cache.commit_transmission(delta);
         assert!(!cache.snapshot_due(start + Duration::from_secs(299)));
         assert!(cache.snapshot_due(start + Duration::from_secs(300)));
@@ -170,14 +195,20 @@ mod tests {
         let mut cache = TelemetryStateCache::new(300);
         let start = cache.origin;
         let mut old = cache.begin_batch(start);
-        cache.stage_result(&mut old, &result(json!({"count": 0})), false).unwrap();
+        cache
+            .stage_result(&mut old, &result(json!({"count": 0})), false)
+            .unwrap();
         let mut new = cache.begin_batch(start);
-        cache.stage_result(&mut new, &result(json!({"count": 1})), false).unwrap();
+        cache
+            .stage_result(&mut new, &result(json!({"count": 1})), false)
+            .unwrap();
         let serialized = serde_json::to_string(&new).unwrap();
         cache.commit_transmission(serde_json::from_str(&serialized).unwrap());
         cache.commit_transmission(old.clone());
         let mut next = cache.begin_batch(start);
-        assert!(!cache.stage_result(&mut next, &result(json!({"count": 1})), false).unwrap());
+        assert!(!cache
+            .stage_result(&mut next, &result(json!({"count": 1})), false)
+            .unwrap());
         let mut restarted = TelemetryStateCache::new(300);
         restarted.commit_transmission(old);
         assert!(restarted.snapshot_due(restarted.origin));

@@ -58,7 +58,10 @@ pub fn list_vss_snapshots() -> Result<Vec<VssSnapshotInfo>, String> {
         } else if trimmed.starts_with("Original Volume:") {
             current_vol = trimmed.replace("Original Volume:", "").trim().to_string();
         } else if trimmed.starts_with("Shadow Copy Volume Name:") {
-            current_device = trimmed.replace("Shadow Copy Volume Name:", "").trim().to_string();
+            current_device = trimmed
+                .replace("Shadow Copy Volume Name:", "")
+                .trim()
+                .to_string();
         } else if trimmed.starts_with("Creation Time:") {
             current_time = trimmed.replace("Creation Time:", "").trim().to_string();
         }
@@ -85,7 +88,10 @@ pub fn create_vss_snapshot(volume: &str) -> Result<String, String> {
     };
 
     let arg = format!("/for={}", target_vol);
-    info!("Creating automated Volume Shadow Copy for {}...", target_vol);
+    info!(
+        "Creating automated Volume Shadow Copy for {}...",
+        target_vol
+    );
 
     let output = Command::new("vssadmin")
         .args(["create", "shadow", &arg])
@@ -96,13 +102,20 @@ pub fn create_vss_snapshot(volume: &str) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("vssadmin error ({}): {}", stdout.trim(), stderr.trim()));
+        return Err(format!(
+            "vssadmin error ({}): {}",
+            stdout.trim(),
+            stderr.trim()
+        ));
     }
 
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("Shadow Copy Volume Name:") {
-            let device = trimmed.replace("Shadow Copy Volume Name:", "").trim().to_string();
+            let device = trimmed
+                .replace("Shadow Copy Volume Name:", "")
+                .trim()
+                .to_string();
             info!("Successfully created Volume Shadow Copy: {}", device);
             return Ok(device);
         }
@@ -122,8 +135,11 @@ pub fn rollback_file(file_path: &str, explicit_snapshot: Option<&str>) -> Result
         Some(s) => s.to_string(),
         None => {
             let snaps = list_vss_snapshots()?;
-            snaps.last()
-                .ok_or_else(|| "No Volume Shadow Copies available on this system to restore from".to_string())?
+            snaps
+                .last()
+                .ok_or_else(|| {
+                    "No Volume Shadow Copies available on this system to restore from".to_string()
+                })?
                 .device_path
                 .clone()
         }
@@ -137,11 +153,18 @@ pub fn rollback_file(file_path: &str, explicit_snapshot: Option<&str>) -> Result
         &path_str
     };
 
-    let shadow_source = format!("{}\\{}", snapshot_device.trim_end_matches('\\'), relative_part);
+    let shadow_source = format!(
+        "{}\\{}",
+        snapshot_device.trim_end_matches('\\'),
+        relative_part
+    );
     let shadow_path = PathBuf::from(&shadow_source);
 
     if !shadow_path.exists() {
-        return Err(format!("File does not exist in shadow snapshot: {}", shadow_source));
+        return Err(format!(
+            "File does not exist in shadow snapshot: {}",
+            shadow_source
+        ));
     }
 
     // Clear read-only attribute if locked by ransomware to avoid AccessDenied
@@ -159,24 +182,36 @@ pub fn rollback_file(file_path: &str, explicit_snapshot: Option<&str>) -> Result
     let bytes = std::fs::copy(&shadow_path, path)
         .map_err(|e| format!("Failed to restore file from {}: {}", shadow_source, e))?;
 
-    info!("Rollback successfully restored {} ({} bytes) from {}", file_path, bytes, snapshot_device);
+    info!(
+        "Rollback successfully restored {} ({} bytes) from {}",
+        file_path, bytes, snapshot_device
+    );
     Ok(bytes)
 }
 
 /// Recursively rolls back an entire directory of files from the latest Shadow Copy snapshot,
 /// automatically handling and cleaning up ransomware-appended extensions (.locked, .enc, etc.).
-pub fn rollback_directory(dir_path: &str, explicit_snapshot: Option<&str>) -> Result<RollbackReport, String> {
+pub fn rollback_directory(
+    dir_path: &str,
+    explicit_snapshot: Option<&str>,
+) -> Result<RollbackReport, String> {
     let path = Path::new(dir_path);
     if !path.is_dir() {
-        return Err(format!("Target path is not a valid directory: {}", dir_path));
+        return Err(format!(
+            "Target path is not a valid directory: {}",
+            dir_path
+        ));
     }
 
     let snapshot_device = match explicit_snapshot {
         Some(s) => s.to_string(),
         None => {
             let snaps = list_vss_snapshots()?;
-            snaps.last()
-                .ok_or_else(|| "No Volume Shadow Copies available on this system to restore from".to_string())?
+            snaps
+                .last()
+                .ok_or_else(|| {
+                    "No Volume Shadow Copies available on this system to restore from".to_string()
+                })?
                 .device_path
                 .clone()
         }
@@ -187,7 +222,15 @@ pub fn rollback_directory(dir_path: &str, explicit_snapshot: Option<&str>) -> Re
     let mut errors = Vec::new();
 
     let ransomware_extensions = [
-        ".locked", ".crypto", ".enc", ".crypted", ".ransom", ".lockbit", ".blackcat", ".phobos", ".wnry"
+        ".locked",
+        ".crypto",
+        ".enc",
+        ".crypted",
+        ".ransom",
+        ".lockbit",
+        ".blackcat",
+        ".phobos",
+        ".wnry",
     ];
 
     let mut stack = vec![path.to_path_buf()];
@@ -209,14 +252,19 @@ pub fn rollback_directory(dir_path: &str, explicit_snapshot: Option<&str>) -> Re
                             // Check if this file was renamed by ransomware with an extra extension (e.g. file.docx.locked)
                             let mut recovered = false;
                             let lower = path_str.to_lowercase();
-                            let is_ransom_ext = ransomware_extensions.iter().any(|&ext| lower.ends_with(ext));
+                            let is_ransom_ext = ransomware_extensions
+                                .iter()
+                                .any(|&ext| lower.ends_with(ext));
 
                             if is_ransom_ext {
                                 if let Some(parent) = entry_path.parent() {
                                     if let Some(stem) = entry_path.file_stem() {
                                         let original_candidate = parent.join(stem);
-                                        let orig_str = original_candidate.to_string_lossy().to_string();
-                                        if let Ok(b) = rollback_file(&orig_str, Some(&snapshot_device)) {
+                                        let orig_str =
+                                            original_candidate.to_string_lossy().to_string();
+                                        if let Ok(b) =
+                                            rollback_file(&orig_str, Some(&snapshot_device))
+                                        {
                                             files_restored += 1;
                                             bytes_restored += b;
                                             let _ = std::fs::remove_file(&entry_path);
@@ -285,7 +333,10 @@ Contents of shadow copy set ID: {b6d3957f-178b-4b13-9a3b-2856f6c0395d}
             } else if trimmed.starts_with("Original Volume:") {
                 current_vol = trimmed.replace("Original Volume:", "").trim().to_string();
             } else if trimmed.starts_with("Shadow Copy Volume Name:") {
-                current_device = trimmed.replace("Shadow Copy Volume Name:", "").trim().to_string();
+                current_device = trimmed
+                    .replace("Shadow Copy Volume Name:", "")
+                    .trim()
+                    .to_string();
             } else if trimmed.starts_with("Creation Time:") {
                 current_time = trimmed.replace("Creation Time:", "").trim().to_string();
             }
@@ -301,21 +352,40 @@ Contents of shadow copy set ID: {b6d3957f-178b-4b13-9a3b-2856f6c0395d}
         }
 
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].shadow_id, "{4d8b41d8-927a-45c6-a6f7-4a47e53b0b2e}");
-        assert_eq!(snapshots[0].device_path, r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1");
+        assert_eq!(
+            snapshots[0].shadow_id,
+            "{4d8b41d8-927a-45c6-a6f7-4a47e53b0b2e}"
+        );
+        assert_eq!(
+            snapshots[0].device_path,
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1"
+        );
     }
 
     #[test]
     fn test_ransomware_extension_detection() {
         let ransomware_extensions = [
-            ".locked", ".crypto", ".enc", ".crypted", ".ransom", ".lockbit", ".blackcat", ".phobos", ".wnry"
+            ".locked",
+            ".crypto",
+            ".enc",
+            ".crypted",
+            ".ransom",
+            ".lockbit",
+            ".blackcat",
+            ".phobos",
+            ".wnry",
         ];
         let test_file = "C:\\Users\\Victim\\Documents\\Financials.xlsx.locked";
-        let is_ransom = ransomware_extensions.iter().any(|&ext| test_file.to_lowercase().ends_with(ext));
+        let is_ransom = ransomware_extensions
+            .iter()
+            .any(|&ext| test_file.to_lowercase().ends_with(ext));
         assert!(is_ransom);
 
         let p = std::path::Path::new(test_file);
         let orig = p.parent().unwrap().join(p.file_stem().unwrap());
-        assert_eq!(orig.to_string_lossy(), "C:\\Users\\Victim\\Documents\\Financials.xlsx");
+        assert_eq!(
+            orig.to_string_lossy(),
+            "C:\\Users\\Victim\\Documents\\Financials.xlsx"
+        );
     }
 }

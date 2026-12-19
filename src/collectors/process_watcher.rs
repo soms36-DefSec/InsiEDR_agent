@@ -14,8 +14,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const MAX_SIGNER_CACHE: usize = 2048;
@@ -140,12 +139,8 @@ fn query_process_full_image_path(pid: u32) -> Option<String> {
         };
         let mut buf = vec![0u16; 1024];
         let mut size = buf.len() as u32;
-        let res = QueryFullProcessImageNameW(
-            h,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        );
+        let res =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size);
         let _ = CloseHandle(h);
         if res.is_ok() && size > 0 {
             Some(String::from_utf16_lossy(&buf[..size as usize]))
@@ -176,14 +171,11 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
         pg_action_id: *const Guid,
         p_wvt_data: *mut WinTrustData,
     ) -> i32;
-    type CryptCatAcquireCtxFn =
-        unsafe extern "system" fn(*mut isize, *const Guid, u32) -> i32;
-    type CryptCatCalcHashFn =
-        unsafe extern "system" fn(isize, *mut u32, *mut u8, u32) -> i32;
+    type CryptCatAcquireCtxFn = unsafe extern "system" fn(*mut isize, *const Guid, u32) -> i32;
+    type CryptCatCalcHashFn = unsafe extern "system" fn(isize, *mut u32, *mut u8, u32) -> i32;
     type CryptCatEnumCatFn =
         unsafe extern "system" fn(isize, *const u8, u32, u32, *mut isize) -> isize;
-    type CryptCatInfoFromCtxFn =
-        unsafe extern "system" fn(isize, *mut CatalogInfo, u32) -> i32;
+    type CryptCatInfoFromCtxFn = unsafe extern "system" fn(isize, *mut CatalogInfo, u32) -> i32;
     type CryptCatRelCatCtxFn = unsafe extern "system" fn(isize, isize, u32) -> i32;
     type CryptCatRelCtxFn = unsafe extern "system" fn(isize, u32) -> i32;
 
@@ -233,11 +225,16 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
                     // Check Windows Security Catalog signature (inbox OS binaries like notepad.exe)
                     let mut cat_verified = false;
                     let p_acq = GetProcAddress(h_mod, b"CryptCATAdminAcquireContext\0".as_ptr());
-                    let p_hash = GetProcAddress(h_mod, b"CryptCATAdminCalcHashFromFileHandle\0".as_ptr());
-                    let p_enum = GetProcAddress(h_mod, b"CryptCATAdminEnumCatalogFromHash\0".as_ptr());
-                    let p_info = GetProcAddress(h_mod, b"CryptCATCatalogInfoFromContext\0".as_ptr());
-                    let p_rel_cat = GetProcAddress(h_mod, b"CryptCATAdminReleaseCatalogContext\0".as_ptr());
-                    let p_rel_ctx = GetProcAddress(h_mod, b"CryptCATAdminReleaseContext\0".as_ptr());
+                    let p_hash =
+                        GetProcAddress(h_mod, b"CryptCATAdminCalcHashFromFileHandle\0".as_ptr());
+                    let p_enum =
+                        GetProcAddress(h_mod, b"CryptCATAdminEnumCatalogFromHash\0".as_ptr());
+                    let p_info =
+                        GetProcAddress(h_mod, b"CryptCATCatalogInfoFromContext\0".as_ptr());
+                    let p_rel_cat =
+                        GetProcAddress(h_mod, b"CryptCATAdminReleaseCatalogContext\0".as_ptr());
+                    let p_rel_ctx =
+                        GetProcAddress(h_mod, b"CryptCATAdminReleaseContext\0".as_ptr());
                     if !p_acq.is_null()
                         && !p_hash.is_null()
                         && !p_enum.is_null()
@@ -261,7 +258,9 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
                                 let _ = calc_hash(raw_h, &mut hash_len, std::ptr::null_mut(), 0);
                                 if hash_len > 0 && hash_len <= 128 {
                                     let mut hash_buf = vec![0u8; hash_len as usize];
-                                    if calc_hash(raw_h, &mut hash_len, hash_buf.as_mut_ptr(), 0) != 0 {
+                                    if calc_hash(raw_h, &mut hash_len, hash_buf.as_mut_ptr(), 0)
+                                        != 0
+                                    {
                                         let h_cat = enum_cat(
                                             h_admin,
                                             hash_buf.as_ptr(),
@@ -283,9 +282,13 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
                                                     .chain(Some(0))
                                                     .collect();
                                                 let wci = WinTrustCatalogInfo {
-                                                    cbStruct: std::mem::size_of::<WinTrustCatalogInfo>() as u32,
+                                                    cbStruct: std::mem::size_of::<WinTrustCatalogInfo>(
+                                                    )
+                                                        as u32,
                                                     dwCatalogVersion: 0,
-                                                    pcwszCatalogFilePath: cinfo.wszCatalogFile.as_ptr(),
+                                                    pcwszCatalogFilePath: cinfo
+                                                        .wszCatalogFile
+                                                        .as_ptr(),
                                                     pcwszMemberTag: tag_w.as_ptr(),
                                                     pcwszMemberFilePath: file_w.as_ptr(),
                                                     hMemberFile: raw_h,
@@ -295,13 +298,16 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
                                                     hCatAdmin: h_admin,
                                                 };
                                                 let mut wvt_cat = WinTrustData {
-                                                    cbStruct: std::mem::size_of::<WinTrustData>() as u32,
+                                                    cbStruct: std::mem::size_of::<WinTrustData>()
+                                                        as u32,
                                                     pPolicyCallbackData: std::ptr::null(),
                                                     pSIPClientData: std::ptr::null(),
                                                     dwUIChoice: WTD_UI_NONE,
                                                     fdwRevocationChecks: WTD_REVOKE_NONE,
                                                     dwUnionChoice: WTD_CHOICE_CATALOG,
-                                                    pFileOrCatalog: (&wci as *const WinTrustCatalogInfo) as *const c_void,
+                                                    pFileOrCatalog: (&wci
+                                                        as *const WinTrustCatalogInfo)
+                                                        as *const c_void,
                                                     dwStateAction: WTD_STATEACTION_VERIFY,
                                                     hWVTStateData: 0,
                                                     pwszURLReference: std::ptr::null(),
@@ -309,9 +315,11 @@ pub fn query_pe_signature_status(image_path: &str) -> &'static str {
                                                     dwUIContext: 0,
                                                     pSignatureSettings: std::ptr::null(),
                                                 };
-                                                let chr = win_verify_trust(0, &action_guid, &mut wvt_cat);
+                                                let chr =
+                                                    win_verify_trust(0, &action_guid, &mut wvt_cat);
                                                 wvt_cat.dwStateAction = WTD_STATEACTION_CLOSE;
-                                                let _ = win_verify_trust(0, &action_guid, &mut wvt_cat);
+                                                let _ =
+                                                    win_verify_trust(0, &action_guid, &mut wvt_cat);
                                                 cat_verified = chr == 0;
                                             }
                                             let _ = rel_cat(h_cat, 0, 0);
@@ -411,8 +419,12 @@ pub fn redact_command_line(cmd: &str) -> String {
         if let Some(eq_idx) = tok.find('=') {
             let left_low = tok[..=eq_idx].to_ascii_lowercase();
             let stripped_flag = left_low.trim_start_matches('-');
-            if kv_prefixes.iter().any(|p| left_low == *p || stripped_flag == *p)
-                || secret_flags.iter().any(|f| left_low.starts_with(&format!("{f}=")))
+            if kv_prefixes
+                .iter()
+                .any(|p| left_low == *p || stripped_flag == *p)
+                || secret_flags
+                    .iter()
+                    .any(|f| left_low.starts_with(&format!("{f}=")))
             {
                 let key_part = &tok[..=eq_idx];
                 out.push(format!("{key_part}[REDACTED]"));
@@ -572,13 +584,13 @@ fn snapshot_running_processes(
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
-                    let exe_name =
-                        String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
 
                     if tunneling_names.iter().any(|&t| exe_name.contains(t)) {
                         tunneling_count += 1;
                     }
-                    let p_inst = proc_registry.and_then(|r| r.resolve_at(entry.th32ProcessID, now_ms));
+                    let p_inst =
+                        proc_registry.and_then(|r| r.resolve_at(entry.th32ProcessID, now_ms));
                     if let Some(sid) = p_inst.as_ref().and_then(|p| p.user_sid.as_deref()) {
                         if sid.contains("S-1-5-18") || sid.contains("S-1-5-32-544") {
                             admin_process_count += 1;
@@ -632,7 +644,13 @@ fn snapshot_running_processes(
         }
     }
 
-    (processes, temp_exe_count, tunneling_count, admin_process_count, unsigned_count)
+    (
+        processes,
+        temp_exe_count,
+        tunneling_count,
+        admin_process_count,
+        unsigned_count,
+    )
 }
 
 fn query_process_command_line(pid: u32) -> Option<String> {
@@ -750,7 +768,9 @@ impl Collector for ProcessWatcherCollector {
                 }
 
                 let start_ms = start.timestamp.timestamp_millis();
-                let p_inst = proc_guard.as_deref().and_then(|r| r.resolve_at(start.pid, start_ms));
+                let p_inst = proc_guard
+                    .as_deref()
+                    .and_then(|r| r.resolve_at(start.pid, start_ms));
                 let sid_ref = start
                     .user_sid
                     .as_deref()
@@ -921,13 +941,17 @@ mod tests {
         if std::path::Path::new(notepad).exists() {
             assert_eq!(query_pe_signature_status(notepad), "signed_valid");
         }
-        let unsigned_tmp = std::env::temp_dir().join(format!("insiedr_unsigned_{}.exe", std::process::id()));
+        let unsigned_tmp =
+            std::env::temp_dir().join(format!("insiedr_unsigned_{}.exe", std::process::id()));
         let _ = std::fs::write(&unsigned_tmp, b"MZ_UNSIGNED_TEST_BINARY");
         assert_eq!(
             query_pe_signature_status(&unsigned_tmp.to_string_lossy()),
             "unsigned_or_invalid"
         );
         let _ = std::fs::remove_file(&unsigned_tmp);
-        assert_eq!(query_pe_signature_status(r"C:\nonexistent\fake_123.exe"), "unknown");
+        assert_eq!(
+            query_pe_signature_status(r"C:\nonexistent\fake_123.exe"),
+            "unknown"
+        );
     }
 }

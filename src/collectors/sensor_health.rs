@@ -28,7 +28,12 @@ impl Collector for SensorHealthCollector {
 
         let capabilities: Vec<serde_json::Value> = CollectorId::ALL
             .iter()
-            .filter(|id| !matches!(id, CollectorId::IoaAlerts | CollectorId::SensorHealth | CollectorId::WindowSummary))
+            .filter(|id| {
+                !matches!(
+                    id,
+                    CollectorId::IoaAlerts | CollectorId::SensorHealth | CollectorId::WindowSummary
+                )
+            })
             .map(|id| {
                 let decl = id.declaration();
                 json!({

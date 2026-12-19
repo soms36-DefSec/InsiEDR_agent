@@ -5,8 +5,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
 pub const CRITICAL_SYSTEM_PROCESSES: &[&str] = &[
-    "system", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
-    "lsass.exe", "winlogon.exe", "fontdrvhost.exe"
+    "system",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "fontdrvhost.exe",
 ];
 
 fn get_process_name(pid: u32) -> Option<String> {
@@ -49,8 +55,13 @@ pub fn terminate_process_by_pid(pid: u32) -> Result<(), String> {
     }
 
     if let Some(name) = get_process_name(pid) {
-        if CRITICAL_SYSTEM_PROCESSES.iter().any(|&c| name.eq_ignore_ascii_case(c)) {
-            return Err(format!("Refusing to terminate critical Windows system process '{name}' (PID {pid})"));
+        if CRITICAL_SYSTEM_PROCESSES
+            .iter()
+            .any(|&c| name.eq_ignore_ascii_case(c))
+        {
+            return Err(format!(
+                "Refusing to terminate critical Windows system process '{name}' (PID {pid})"
+            ));
         }
     }
 

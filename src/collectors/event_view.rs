@@ -52,13 +52,18 @@ fn rename(item: &mut Map<String, Value>, from: &str, to: &str) {
 }
 
 fn is_first_occurrence(item: &Map<String, Value>) -> bool {
-    item.get("occurrence_count").and_then(Value::as_u64).unwrap_or(1) <= 1
+    item.get("occurrence_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        <= 1
 }
 
 /// Splits "ip:port" into the fields the server indexes. Returns false for loopback traffic.
 fn add_socket_fields(item: &mut Map<String, Value>) -> bool {
     let parse = |item: &Map<String, Value>, key: &str| -> Option<SocketAddr> {
-        item.get(key).and_then(Value::as_str).and_then(|s| s.parse().ok())
+        item.get(key)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
     };
     if let Some(local) = parse(item, "local_addr") {
         item.insert("local_ip".into(), json!(local.ip().to_string()));
@@ -76,7 +81,8 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
         CollectorId::ProcessWatcher => {
             // Snapshot rows are inventory; only ETW rows are process starts.
             let mut items = objects(metrics, "processes");
-            items.retain(|p| p.get("source").and_then(Value::as_str) == Some("etw-kernel-realtime"));
+            items
+                .retain(|p| p.get("source").and_then(Value::as_str) == Some("etw-kernel-realtime"));
             if let Some(details) = metrics.get("lifecycle_details") {
                 for mut stop in objects(details, "stops") {
                     stop.insert("action".into(), json!("process_stop"));
@@ -103,7 +109,12 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
         }
         CollectorId::DecoyMonitor => {
             let triggered = metrics.get("threat_triggered").and_then(Value::as_bool) == Some(true);
-            metrics.as_object().filter(|_| triggered).cloned().into_iter().collect()
+            metrics
+                .as_object()
+                .filter(|_| triggered)
+                .cloned()
+                .into_iter()
+                .collect()
         }
         // The summary counts ordinary pipes; as events they would be noise.
         CollectorId::NamedPipeMonitor => {
@@ -116,7 +127,9 @@ fn raw_events(id: CollectorId, metrics: &Value) -> Vec<Map<String, Value>> {
     };
     match id {
         // An unresolved incident is reported again on every scan; send it once.
-        CollectorId::MemoryScanner | CollectorId::DecoyMonitor => events.retain(is_first_occurrence),
+        CollectorId::MemoryScanner | CollectorId::DecoyMonitor => {
+            events.retain(is_first_occurrence)
+        }
         CollectorId::Network => events.retain_mut(add_socket_fields),
         // The server reads a bare "name" as the process name.
         CollectorId::DnsMonitor => {
@@ -168,7 +181,10 @@ fn normalize(mut event: Map<String, Value>, collected_at: &str) -> Value {
         .iter()
         .filter_map(|key| event.get(*key).and_then(Value::as_str))
         .find_map(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .map(|t| t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true))
+        .map(|t| {
+            t.with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        })
         .unwrap_or_else(|| collected_at.to_string());
     event.insert("event_time".into(), json!(time));
     event.insert("collected_at".into(), json!(collected_at));
@@ -215,7 +231,8 @@ pub fn event_results(id: CollectorId, result: &CollectorResult) -> Vec<Collector
             if index == 0 {
                 if let Some(all) = result.metrics.as_object() {
                     metrics = all.clone();
-                    metrics.retain(|key, _| !BULK_KEYS.contains(&key.as_str()) && key != "event_id");
+                    metrics
+                        .retain(|key, _| !BULK_KEYS.contains(&key.as_str()) && key != "event_id");
                 }
             }
             metrics.insert("events".into(), Value::Array(chunk.to_vec()));
@@ -234,7 +251,10 @@ mod tests {
     const COLLECTED: &str = "2026-12-03T10:00:30.000Z";
 
     fn view(id: CollectorId, metrics: Value) -> Vec<CollectorResult> {
-        event_results(id, &CollectorResult::success(id.as_str(), COLLECTED, metrics, QualityFlags::default()))
+        event_results(
+            id,
+            &CollectorResult::success(id.as_str(), COLLECTED, metrics, QualityFlags::default()),
+        )
     }
 
     #[test]
@@ -257,10 +277,26 @@ mod tests {
 
     #[test]
     fn inventories_and_repeated_incidents_are_not_events() {
-        assert!(view(CollectorId::Network, json!({"connections_sample": [{"pid": 4}]})).is_empty());
-        assert!(view(CollectorId::PersistenceMonitor, json!({"persistence_entries": [{"name": "x"}]})).is_empty());
-        assert!(view(CollectorId::FileIntegrityMonitor, json!({"integrity_events": [{"op": "AUDIT"}]})).is_empty());
-        assert!(view(CollectorId::ProcessWatcher, json!({"processes": [{"source": "snapshot-baseline"}]})).is_empty());
+        assert!(view(
+            CollectorId::Network,
+            json!({"connections_sample": [{"pid": 4}]})
+        )
+        .is_empty());
+        assert!(view(
+            CollectorId::PersistenceMonitor,
+            json!({"persistence_entries": [{"name": "x"}]})
+        )
+        .is_empty());
+        assert!(view(
+            CollectorId::FileIntegrityMonitor,
+            json!({"integrity_events": [{"op": "AUDIT"}]})
+        )
+        .is_empty());
+        assert!(view(
+            CollectorId::ProcessWatcher,
+            json!({"processes": [{"source": "snapshot-baseline"}]})
+        )
+        .is_empty());
         for (count, sent) in [(1, 1), (2, 0)] {
             let memory = json!({"sample_threats": [{"occurrence_count": count}]});
             assert_eq!(view(CollectorId::MemoryScanner, memory).len(), sent);
@@ -283,11 +319,17 @@ mod tests {
         assert_eq!(events[0]["remote_ip"], "203.0.113.9");
         assert_eq!(events[0]["dest_port"], 443);
 
-        let dns = view(CollectorId::DnsMonitor, json!({"recent_queries": [{"name": "example.com"}]}));
+        let dns = view(
+            CollectorId::DnsMonitor,
+            json!({"recent_queries": [{"name": "example.com"}]}),
+        );
         assert_eq!(dns[0].metrics["events"][0]["query_name"], "example.com");
         assert!(dns[0].metrics["events"][0].get("name").is_none());
 
-        let ioa = view(CollectorId::IoaAlerts, json!({"alerts": [{"offending_pid": 77}]}));
+        let ioa = view(
+            CollectorId::IoaAlerts,
+            json!({"alerts": [{"offending_pid": 77}]}),
+        );
         assert_eq!(ioa[0].metrics["events"][0]["pid"], 77);
         assert_eq!(ioa[0].metrics["events"][0]["event_action"], "ioa_alert");
     }
@@ -295,8 +337,14 @@ mod tests {
     #[test]
     fn large_results_are_split_without_repeating_counters() {
         let queries: Vec<Value> = (0..450).map(|i| json!({"name": format!("h{i}")})).collect();
-        let out = view(CollectorId::DnsMonitor, json!({"total_queries_captured": 450, "recent_queries": queries}));
-        let sizes: Vec<usize> = out.iter().map(|r| r.metrics["events"].as_array().unwrap().len()).collect();
+        let out = view(
+            CollectorId::DnsMonitor,
+            json!({"total_queries_captured": 450, "recent_queries": queries}),
+        );
+        let sizes: Vec<usize> = out
+            .iter()
+            .map(|r| r.metrics["events"].as_array().unwrap().len())
+            .collect();
         assert_eq!(sizes, [200, 200, 50]);
         assert!(out[1].metrics.get("total_queries_captured").is_none());
     }

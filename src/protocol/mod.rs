@@ -1,6 +1,6 @@
 pub mod envelope;
-pub mod payload;
 pub mod heartbeat;
+pub mod payload;
 pub mod proto;
 
 pub const PROTOCOL_VERSION: &str = "2.0";

@@ -46,7 +46,11 @@ extern "system" {
 
 #[link(name = "userenv")]
 extern "system" {
-    fn CreateEnvironmentBlock(lp_environment: *mut *mut c_void, h_token: isize, b_inherit: i32) -> i32;
+    fn CreateEnvironmentBlock(
+        lp_environment: *mut *mut c_void,
+        h_token: isize,
+        b_inherit: i32,
+    ) -> i32;
     fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> i32;
 }
 
@@ -77,7 +81,9 @@ fn lock_session_as_user(session_id: u32) -> Result<(), String> {
         let has_env = CreateEnvironmentBlock(&mut env_block, token, 0) != 0 && !env_block.is_null();
 
         let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
-        let mut cmd: Vec<u16> = "rundll32.exe user32.dll,LockWorkStation\0".encode_utf16().collect();
+        let mut cmd: Vec<u16> = "rundll32.exe user32.dll,LockWorkStation\0"
+            .encode_utf16()
+            .collect();
         let si = StartupInfoW {
             cb: std::mem::size_of::<StartupInfoW>() as u32,
             lp_reserved: std::ptr::null_mut(),
@@ -99,7 +105,12 @@ fn lock_session_as_user(session_id: u32) -> Result<(), String> {
             h_std_error: 0,
         };
         let mut pi = ProcessInformation::default();
-        let flags = CREATE_NO_WINDOW | if has_env { CREATE_UNICODE_ENVIRONMENT } else { 0 };
+        let flags = CREATE_NO_WINDOW
+            | if has_env {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                0
+            };
         let ok = CreateProcessAsUserW(
             token,
             std::ptr::null(),
@@ -120,7 +131,9 @@ fn lock_session_as_user(session_id: u32) -> Result<(), String> {
         let _ = CloseHandle(HANDLE(token as *mut c_void));
 
         if !ok {
-            return Err(format!("CreateProcessAsUserW failed for session {session_id}"));
+            return Err(format!(
+                "CreateProcessAsUserW failed for session {session_id}"
+            ));
         }
         if pi.h_process != 0 {
             let h_proc = HANDLE(pi.h_process as *mut c_void);
@@ -185,4 +198,3 @@ mod tests {
         assert!((f as usize) != 0);
     }
 }
-

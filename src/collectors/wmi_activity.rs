@@ -19,7 +19,8 @@ const EVT_CHANNEL_CONFIG_ENABLED: u32 = 0;
 const EVT_VAR_TYPE_BOOLEAN: u32 = 13;
 const ERROR_ACCESS_DENIED: u32 = 5;
 
-type EvtOpenChannelConfigFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
+type EvtOpenChannelConfigFn =
+    unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
 type EvtGetChannelConfigPropertyFn =
     unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut EvtVariant, *mut u32) -> i32;
 type EvtSetChannelConfigPropertyFn =
@@ -27,14 +28,8 @@ type EvtSetChannelConfigPropertyFn =
 type EvtSaveChannelConfigFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type EvtQueryFn =
     unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> *mut c_void;
-type EvtNextFn = unsafe extern "system" fn(
-    *mut c_void,
-    u32,
-    *mut *mut c_void,
-    u32,
-    u32,
-    *mut u32,
-) -> i32;
+type EvtNextFn =
+    unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, u32, u32, *mut u32) -> i32;
 type EvtRenderFn = unsafe extern "system" fn(
     *mut c_void,
     *mut c_void,
@@ -205,7 +200,8 @@ pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
     let user_name = extract_tag(xml, "User").or_else(|| extract_tag(xml, "UserName"));
     let namespace = extract_tag(xml, "NamespaceName").or_else(|| extract_tag(xml, "Namespace"));
     let operation = extract_tag(xml, "Operation").or_else(|| extract_tag(xml, "Query"));
-    let client_machine = extract_tag(xml, "ClientMachine").or_else(|| extract_tag(xml, "MachineName"));
+    let client_machine =
+        extract_tag(xml, "ClientMachine").or_else(|| extract_tag(xml, "MachineName"));
     // Windows writes this field of event 5861 in capitals.
     let consumer = extract_tag(xml, "CONSUMER")
         .or_else(|| extract_tag(xml, "Consumer"))
@@ -231,7 +227,8 @@ pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
     let permanent_consumer = cons_low.contains("commandlineeventconsumer")
         || cons_low.contains("activescripteventconsumer");
 
-    let suspicious_lateral = permanent_consumer || suspicious_exec || (remote_client && win_event_id == 5858);
+    let suspicious_lateral =
+        permanent_consumer || suspicious_exec || (remote_client && win_event_id == 5858);
 
     Some(WmiActivityEvent {
         event_id: Uuid::new_v4().to_string(),
@@ -295,13 +292,17 @@ unsafe fn query_wmi_events_for_xpath(
         EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION,
     );
     if h_res.is_null() {
-        return Err(format!("EvtQuery WMI-Activity failed (Win32 {})", GetLastError()));
+        return Err(format!(
+            "EvtQuery WMI-Activity failed (Win32 {})",
+            GetLastError()
+        ));
     }
     let mut events = Vec::new();
     let mut handles = [ptr::null_mut::<c_void>(); 64];
     loop {
         let mut returned = 0u32;
-        if (api.next)(h_res, 64, handles.as_mut_ptr(), 300, 0, &mut returned) == 0 || returned == 0 {
+        if (api.next)(h_res, 64, handles.as_mut_ptr(), 300, 0, &mut returned) == 0 || returned == 0
+        {
             break;
         }
         for &h_ev in &handles[..returned as usize] {
@@ -363,15 +364,37 @@ unsafe fn query_latest_wmi_record_id(api: WevtApi, chan_w: &[u16]) -> Option<u64
     let mut handle = ptr::null_mut::<c_void>();
     let mut returned = 0u32;
     let mut latest = None;
-    if (api.next)(h_res, 1, &mut handle, 300, 0, &mut returned) != 0 && returned == 1 && !handle.is_null() {
+    if (api.next)(h_res, 1, &mut handle, 300, 0, &mut returned) != 0
+        && returned == 1
+        && !handle.is_null()
+    {
         let mut req = 0u32;
         let mut pcnt = 0u32;
-        let _ = (api.render)(ptr::null_mut(), handle, EVT_RENDER_EVENT_XML, 0, ptr::null_mut(), &mut req, &mut pcnt);
+        let _ = (api.render)(
+            ptr::null_mut(),
+            handle,
+            EVT_RENDER_EVENT_XML,
+            0,
+            ptr::null_mut(),
+            &mut req,
+            &mut pcnt,
+        );
         if req > 0 {
             let wlen = (req as usize + 1) / 2;
             let mut wbuf = vec![0u16; wlen];
-            if (api.render)(ptr::null_mut(), handle, EVT_RENDER_EVENT_XML, (wlen * 2) as u32, wbuf.as_mut_ptr(), &mut req, &mut pcnt) != 0 {
-                let xml = String::from_utf16_lossy(&wbuf).trim_end_matches('\0').to_string();
+            if (api.render)(
+                ptr::null_mut(),
+                handle,
+                EVT_RENDER_EVENT_XML,
+                (wlen * 2) as u32,
+                wbuf.as_mut_ptr(),
+                &mut req,
+                &mut pcnt,
+            ) != 0
+            {
+                let xml = String::from_utf16_lossy(&wbuf)
+                    .trim_end_matches('\0')
+                    .to_string();
                 latest = extract_tag(&xml, "EventRecordID").and_then(|s| s.parse::<u64>().ok());
             }
         }
@@ -518,14 +541,22 @@ impl Collector for WmiActivityCollector {
         self.collect_with_spool(None, "")
     }
 
-    fn collect_with_spool(&self, spooler: Option<&SqliteSpooler>, _window_id: &str) -> CollectorResult {
+    fn collect_with_spool(
+        &self,
+        spooler: Option<&SqliteSpooler>,
+        _window_id: &str,
+    ) -> CollectorResult {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         match read_wmi_operational_events_with_spool(spooler) {
             Ok((events, gap_detected, gap_reason)) => {
                 let lateral = events.iter().any(|e| e.suspicious_lateral);
                 let mut feature_quality = BTreeMap::new();
-                feature_quality.insert("total_queries_captured".to_string(), "observed".to_string());
-                feature_quality.insert("lateral_movement_suspected".to_string(), "observed".to_string());
+                feature_quality
+                    .insert("total_queries_captured".to_string(), "observed".to_string());
+                feature_quality.insert(
+                    "lateral_movement_suspected".to_string(),
+                    "observed".to_string(),
+                );
                 let mut res = CollectorResult::success(
                     self.name(),
                     now,
@@ -554,8 +585,14 @@ impl Collector for WmiActivityCollector {
             }
             Err(reason) => {
                 let mut feature_quality = BTreeMap::new();
-                feature_quality.insert("total_queries_captured".to_string(), "unavailable".to_string());
-                feature_quality.insert("lateral_movement_suspected".to_string(), "unavailable".to_string());
+                feature_quality.insert(
+                    "total_queries_captured".to_string(),
+                    "unavailable".to_string(),
+                );
+                feature_quality.insert(
+                    "lateral_movement_suspected".to_string(),
+                    "unavailable".to_string(),
+                );
 
                 CollectorResult::unsupported(
                     self.name(),

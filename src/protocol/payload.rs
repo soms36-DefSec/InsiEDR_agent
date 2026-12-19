@@ -72,9 +72,15 @@ impl CollectorResult {
             match value {
                 Value::Object(fields) => {
                     fields.retain(|_, value| !value.is_null());
-                    for value in fields.values_mut() { prune(value); }
+                    for value in fields.values_mut() {
+                        prune(value);
+                    }
                 }
-                Value::Array(values) => { for value in values { prune(value); } }
+                Value::Array(values) => {
+                    for value in values {
+                        prune(value);
+                    }
+                }
                 _ => {}
             }
         }
@@ -90,7 +96,10 @@ impl CollectorResult {
                 fields.entry(key.to_string()).or_insert(value);
             };
             put("record_username", Value::from(username));
-            put("record_session_id", session_id.map(Value::from).unwrap_or(Value::Null));
+            put(
+                "record_session_id",
+                session_id.map(Value::from).unwrap_or(Value::Null),
+            );
             put("agent_version", Value::from(env!("CARGO_PKG_VERSION")));
             put("record_schema_version", Value::from(RECORD_SCHEMA_VERSION));
         }
@@ -228,7 +237,8 @@ impl OsInfo {
             system: "Windows".to_string(),
             release: "10/11/Server".to_string(),
             version: std::env::var("OS").unwrap_or_else(|_| "Windows_NT".to_string()),
-            machine: std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_else(|_| "AMD64".to_string()),
+            machine: std::env::var("PROCESSOR_ARCHITECTURE")
+                .unwrap_or_else(|_| "AMD64".to_string()),
         }
     }
 }
@@ -249,7 +259,12 @@ pub struct TelemetryPayload {
 }
 
 impl TelemetryPayload {
-    pub fn new(agent_id: String, hostname: String, payload_id: String, collected_at: String) -> Self {
+    pub fn new(
+        agent_id: String,
+        hostname: String,
+        payload_id: String,
+        collected_at: String,
+    ) -> Self {
         let username = crate::core::session::get_active_console_username()
             .or_else(|| std::env::var("USERNAME").ok())
             .unwrap_or_else(|| "SYSTEM".to_string());
@@ -439,7 +454,11 @@ impl TelemetryBatch {
                 },
             });
         }
-        let seq_end = if events.is_empty() { start_seq } else { start_seq + events.len() as u64 - 1 };
+        let seq_end = if events.is_empty() {
+            start_seq
+        } else {
+            start_seq + events.len() as u64 - 1
+        };
         Self {
             schema_version: 1,
             batch_id,
@@ -467,9 +486,21 @@ pub fn split_priority_collectors(
     let mut normal = Vec::new();
     for item in collectors {
         let is_critical = item.status.eq_ignore_ascii_case("critical")
-            || item.metrics.get("ioa_triggered").and_then(|v| v.as_bool()).unwrap_or(false)
-            || item.metrics.get("honeytoken_hit").and_then(|v| v.as_bool()).unwrap_or(false)
-            || item.metrics.get("high_risk").and_then(|v| v.as_bool()).unwrap_or(false);
+            || item
+                .metrics
+                .get("ioa_triggered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || item
+                .metrics
+                .get("honeytoken_hit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || item
+                .metrics
+                .get("high_risk")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         if is_critical {
             critical.push(item);
         } else {
@@ -522,7 +553,10 @@ mod batch_tests {
         assert_eq!(batch.sequence_end, 100);
         assert_eq!(batch.event_count, 1);
         assert_eq!(batch.events[0].priority, BatchPriority::Critical);
-        assert_eq!(batch.events[0].process_name.as_deref(), Some("powershell.exe"));
+        assert_eq!(
+            batch.events[0].process_name.as_deref(),
+            Some("powershell.exe")
+        );
 
         let json_bytes = serde_json::to_vec(&batch).unwrap();
         let compressed = compress_zstd(&json_bytes, 3).unwrap();
@@ -546,8 +580,14 @@ mod batch_tests {
         assert_eq!(r.metrics["agent_version"], env!("CARGO_PKG_VERSION"));
 
         let batch = TelemetryBatch::from_collectors(
-            "b".into(), "e".into(), "epoch-1".into(), "h".into(), "alice".into(),
-            BatchPriority::Normal, 41, &[r.clone(), r],
+            "b".into(),
+            "e".into(),
+            "epoch-1".into(),
+            "h".into(),
+            "alice".into(),
+            BatchPriority::Normal,
+            41,
+            &[r.clone(), r],
         );
         assert_eq!(batch.events[0].payload["record_seq"], 41);
         assert_eq!(batch.events[1].payload["record_seq"], 42);

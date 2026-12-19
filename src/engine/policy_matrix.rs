@@ -19,8 +19,8 @@ pub enum OfflineFallback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyMatrixRule {
     pub id: String,
-    pub sensitivity: String,       // "*", "unclassified", "internal", "confidential", "restricted"
-    pub channel: String,           // "*", "usb", "smb_share", "cloud_sync_staging", "rdp_drive", "bluetooth_obex", "browser_upload", "print", "email"
+    pub sensitivity: String, // "*", "unclassified", "internal", "confidential", "restricted"
+    pub channel: String, // "*", "usb", "smb_share", "cloud_sync_staging", "rdp_drive", "bluetooth_obex", "browser_upload", "print", "email"
     pub destination_trust: String, // "*", "untrusted_external", "personal", "smb_network_share", "approved"
     pub user_scope: String,        // "*" or specific username
     pub action: PolicyDecisionKind,
@@ -104,7 +104,9 @@ fn norm_sensitivity(raw: &str) -> &str {
     let low = raw.trim();
     if low.eq_ignore_ascii_case("labeled_restricted") || low.eq_ignore_ascii_case("restricted") {
         "restricted"
-    } else if low.eq_ignore_ascii_case("labeled_confidential") || low.eq_ignore_ascii_case("confidential") {
+    } else if low.eq_ignore_ascii_case("labeled_confidential")
+        || low.eq_ignore_ascii_case("confidential")
+    {
         "confidential"
     } else if low.eq_ignore_ascii_case("labeled_internal") || low.eq_ignore_ascii_case("internal") {
         "internal"
@@ -117,10 +119,13 @@ fn norm_sensitivity(raw: &str) -> &str {
 
 fn rule_matches(rule: &PolicyMatrixRule, ctx: &PolicyEvalContext) -> bool {
     let sens_ok = rule.sensitivity == "*"
-        || norm_sensitivity(&rule.sensitivity).eq_ignore_ascii_case(norm_sensitivity(&ctx.sensitivity_provenance));
+        || norm_sensitivity(&rule.sensitivity)
+            .eq_ignore_ascii_case(norm_sensitivity(&ctx.sensitivity_provenance));
     let chan_ok = rule.channel == "*" || rule.channel.eq_ignore_ascii_case(&ctx.channel);
-    let trust_ok =
-        rule.destination_trust == "*" || rule.destination_trust.eq_ignore_ascii_case(&ctx.destination_trust);
+    let trust_ok = rule.destination_trust == "*"
+        || rule
+            .destination_trust
+            .eq_ignore_ascii_case(&ctx.destination_trust);
     let user_ok = rule.user_scope == "*"
         || ctx
             .user_name
@@ -381,8 +386,8 @@ pub fn verify_signed_policy_matrix_hmac(
         .collect::<Result<Vec<u8>, String>>()?;
 
     let canonical = canonical_json_compact(matrix_val);
-    let mut mac = HmacSha256::new_from_slice(secret_key)
-        .map_err(|e| format!("Invalid HMAC key: {e}"))?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret_key).map_err(|e| format!("Invalid HMAC key: {e}"))?;
     mac.update(canonical.as_bytes());
     mac.verify_slice(&sig_bytes)
         .map_err(|_| "PolicyMatrix HMAC verification failed".to_string())?;
@@ -512,7 +517,8 @@ mod tests {
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect();
-        let parsed = verify_signed_policy_matrix_hmac(&val, &hex_sig, key).expect("valid policy hmac");
+        let parsed =
+            verify_signed_policy_matrix_hmac(&val, &hex_sig, key).expect("valid policy hmac");
         assert_eq!(parsed.policy_version, "v3-signed");
         assert!(verify_signed_policy_matrix_hmac(&val, &hex_sig, b"wrong_key").is_err());
     }

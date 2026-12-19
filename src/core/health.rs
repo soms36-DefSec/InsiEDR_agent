@@ -51,7 +51,10 @@ impl HealthSignals {
 
     pub fn start(&mut self, now_ms: i64, collection_interval_secs: u64) {
         self.last_cycle_ms = now_ms;
-        self.cycle_stale_after_ms = (collection_interval_secs.saturating_mul(3).clamp(300, 86_400) * 1_000) as i64;
+        self.cycle_stale_after_ms = (collection_interval_secs
+            .saturating_mul(3)
+            .clamp(300, 86_400)
+            * 1_000) as i64;
     }
 
     pub fn collector(&mut self, name: &'static str, ok: bool) {
@@ -108,7 +111,10 @@ mod tests {
     #[test]
     fn states_follow_signals_and_clear_again() {
         let mut s = HealthSignals::new();
-        assert_eq!(s.evaluate(i64::MAX, false, false, false), HealthState::Healthy);
+        assert_eq!(
+            s.evaluate(i64::MAX, false, false, false),
+            HealthState::Healthy
+        );
         assert_eq!(s.evaluate(0, false, false, true), HealthState::Recovering);
         assert_eq!(s.evaluate(0, true, false, true), HealthState::Degraded);
         assert_eq!(s.evaluate(0, true, true, true), HealthState::Updating);
@@ -131,9 +137,18 @@ mod tests {
     fn stalled_collection_is_degraded_after_the_threshold() {
         let mut s = HealthSignals::new();
         s.start(1_000, 60);
-        assert_eq!(s.evaluate(301_000, false, false, false), HealthState::Healthy);
-        assert_eq!(s.evaluate(301_001, false, false, false), HealthState::Degraded);
+        assert_eq!(
+            s.evaluate(301_000, false, false, false),
+            HealthState::Healthy
+        );
+        assert_eq!(
+            s.evaluate(301_001, false, false, false),
+            HealthState::Degraded
+        );
         s.cycle_finished(301_001, 0);
-        assert_eq!(s.evaluate(301_002, false, false, false), HealthState::Healthy);
+        assert_eq!(
+            s.evaluate(301_002, false, false, false),
+            HealthState::Healthy
+        );
     }
 }

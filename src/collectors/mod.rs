@@ -135,7 +135,7 @@ impl CollectorId {
             Self::Network => "network",
             Self::Devices => "devices",
             Self::Http => "http",
-            Self::KeystrokeCollector => "keystroke-collector",
+            Self::KeystrokeCollector => "keystroke-biometrics",
             Self::ActivityMonitor => "activity-monitor",
             Self::ClipboardMonitor => "clipboard-monitor",
             Self::NamedPipeMonitor => "named-pipe-monitor",
@@ -165,7 +165,7 @@ impl CollectorId {
             "network" => Some(Self::Network),
             "devices" => Some(Self::Devices),
             "http" => Some(Self::Http),
-            "keystroke-collector" => Some(Self::KeystrokeCollector),
+            "keystroke-biometrics" | "keystroke-collector" => Some(Self::KeystrokeCollector),
             "activity-monitor" => Some(Self::ActivityMonitor),
             "clipboard-monitor" => Some(Self::ClipboardMonitor),
             "named-pipe-monitor" => Some(Self::NamedPipeMonitor),
@@ -541,7 +541,10 @@ pub fn should_collect_for_pressure(
     is_security_event_collector: bool,
 ) -> bool {
     if pressure == crate::spool::sqlite_spool::SpoolPressure::High
-        && matches!(id.tier(), CollectionTier::Inventory | CollectionTier::Memory)
+        && matches!(
+            id.tier(),
+            CollectionTier::Inventory | CollectionTier::Memory
+        )
         && !is_security_event_collector
     {
         return false;
@@ -577,7 +580,10 @@ mod tests {
         }
         assert_eq!(CollectorId::Devices.tier(), CollectionTier::Inventory);
         assert_eq!(CollectorId::Http.tier(), CollectionTier::Inventory);
-        assert_eq!(CollectorId::PersistenceMonitor.tier(), CollectionTier::Inventory);
+        assert_eq!(
+            CollectorId::PersistenceMonitor.tier(),
+            CollectionTier::Inventory
+        );
         assert_eq!(CollectorId::MemoryScanner.tier(), CollectionTier::Memory);
         assert_eq!(CollectorId::ProcessWatcher.tier(), CollectionTier::Routine);
     }
@@ -585,14 +591,30 @@ mod tests {
     #[test]
     fn typed_schedule_gates_inventory_and_memory_tiers_accurately() {
         // Inventory tier collectors (Devices, Http, PersistenceMonitor) wait for run_inventory
-        for inv in [CollectorId::Devices, CollectorId::Http, CollectorId::PersistenceMonitor] {
+        for inv in [
+            CollectorId::Devices,
+            CollectorId::Http,
+            CollectorId::PersistenceMonitor,
+        ] {
             assert!(!should_collect_for_cycle(inv, false, false, false, false));
             assert!(should_collect_for_cycle(inv, true, false, false, false));
         }
 
         // Memory tier collector waits for run_memory
-        assert!(!should_collect_for_cycle(CollectorId::MemoryScanner, true, false, false, false));
-        assert!(should_collect_for_cycle(CollectorId::MemoryScanner, false, true, false, false));
+        assert!(!should_collect_for_cycle(
+            CollectorId::MemoryScanner,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(should_collect_for_cycle(
+            CollectorId::MemoryScanner,
+            false,
+            true,
+            false,
+            false
+        ));
 
         // Routine collectors run even when inventory/memory are false
         for routine in [
@@ -601,12 +623,26 @@ mod tests {
             CollectorId::SensorHealth,
             CollectorId::Logon,
         ] {
-            assert!(should_collect_for_cycle(routine, false, false, false, false));
+            assert!(should_collect_for_cycle(
+                routine, false, false, false, false
+            ));
         }
 
         // Critical spool pressure skips non-security collectors while keeping security collectors
-        assert!(!should_collect_for_cycle(CollectorId::ProcessWatcher, true, true, true, false));
-        assert!(should_collect_for_cycle(CollectorId::IoaAlerts, true, true, true, true));
+        assert!(!should_collect_for_cycle(
+            CollectorId::ProcessWatcher,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(should_collect_for_cycle(
+            CollectorId::IoaAlerts,
+            true,
+            true,
+            true,
+            true
+        ));
     }
 
     #[test]

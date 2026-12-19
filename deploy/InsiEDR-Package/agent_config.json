@@ -32,7 +32,5 @@
     "spool_critical_watermark_percent":  90,
     "recovery_packing_enabled":  true,
     "recovery_pack_max_windows":  6,
-    "critical_lane_min_interval_ms":  5000,
-    "aes_key_base64":  "",
-    "enrollment_token":  ""
+    "critical_lane_min_interval_ms":  5000
 }

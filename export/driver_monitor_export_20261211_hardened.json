@@ -1,0 +1,75 @@
+{
+  "dataset_metadata": {
+    "attack_id": "ATK-DRIVER-20261211-03",
+    "scenario": "BENIGN",
+    "collector": "driver-monitor",
+    "label": 0,
+    "t_start": "2026-12-11T05:53:39Z",
+    "t_end": "2026-12-11T05:56:42Z"
+  },
+  "count": 1,
+  "records": [
+    {
+      "event_time": "2026-12-11 05:55:29.810",
+      "status": "success",
+      "severity": 10,
+      "raw_payload": {
+        "events": [
+          {
+            "action": "driver_loaded",
+            "sha256": "061ec6d392f66405229d31befa70aa14e7bc48ac9a3fa4571652433b32bcfa49",
+            "event_id": "5cffe255-628c-476f-9749-786cf8a52120",
+            "event_time": "2026-12-11T05:55:29.810Z",
+            "driver_name": "wpdupfltr.sys",
+            "driver_path": "C:\\WINDOWS\\System32\\drivers\\WpdUpFltr.sys",
+            "observed_at": "2026-12-11T05:55:29.810Z",
+            "collected_at": "2026-12-11T05:55:29.810Z",
+            "event_action": "driver_loaded",
+            "byovd_blocklist_match": false
+          },
+          {
+            "action": "driver_loaded",
+            "sha256": "e00d84f618d8bceb7ec0de15bf435b148ae352a3bd23b6f3b59fa2a3c62a758b",
+            "event_id": "45998e8a-499f-4a12-90b6-ef4bb0afaae6",
+            "event_time": "2026-12-11T05:55:29.810Z",
+            "driver_name": "winusb.sys",
+            "driver_path": "C:\\WINDOWS\\System32\\drivers\\WinUSB.SYS",
+            "observed_at": "2026-12-11T05:55:29.810Z",
+            "collected_at": "2026-12-11T05:55:29.810Z",
+            "event_action": "driver_loaded",
+            "byovd_blocklist_match": false
+          },
+          {
+            "action": "driver_loaded",
+            "sha256": "a349a4e18b022168d7add103b62d391f4007d054dda9185931c13851fc9554ba",
+            "event_id": "61d4cda9-c252-46b9-87aa-66eb6901cbdf",
+            "event_time": "2026-12-11T05:55:29.810Z",
+            "driver_name": "usbstor.sys",
+            "driver_path": "C:\\WINDOWS\\System32\\drivers\\USBSTOR.SYS",
+            "observed_at": "2026-12-11T05:55:29.810Z",
+            "collected_at": "2026-12-11T05:55:29.810Z",
+            "event_action": "driver_loaded",
+            "byovd_blocklist_match": false
+          }
+        ],
+        "sequence": 476,
+        "user_name": "SOMS",
+        "record_seq": 476,
+        "driver_count": 263,
+        "event_action": "collected",
+        "total_events": 3,
+        "agent_version": "2.1.0",
+        "drivers_loaded": 3,
+        "record_username": "SOMS",
+        "running_drivers": 263,
+        "drivers_unloaded": 0,
+        "events_truncated": false,
+        "blocklist_matches": 0,
+        "record_session_id": 1,
+        "record_agent_epoch": "e1a314fb-c574-490c-a351-81a42e328cbf",
+        "suspicious_drivers": [],
+        "record_schema_version": 2
+      }
+    }
+  ]
+}

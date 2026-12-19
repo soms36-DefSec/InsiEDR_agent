@@ -311,14 +311,16 @@ pub fn resolve_mapped_drive_unc(drive_prefix: &str) -> Option<String> {
     if drive_prefix.len() != 2 || !drive_prefix.ends_with(':') {
         return None;
     }
-    let root_w: Vec<u16> = format!(r"{drive_prefix}\").encode_utf16().chain(Some(0)).collect();
+    let root_w: Vec<u16> = format!(r"{drive_prefix}\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
     if drive_type != DRIVE_REMOTE {
         return None;
     }
 
-    type WNetGetConnectionWFn =
-        unsafe extern "system" fn(*const u16, *mut u16, *mut u32) -> u32;
+    type WNetGetConnectionWFn = unsafe extern "system" fn(*const u16, *mut u16, *mut u32) -> u32;
     static WNET_FN_ADDR: OnceLock<Option<usize>> = OnceLock::new();
     let fn_addr = *WNET_FN_ADDR.get_or_init(|| {
         let mpr_w: Vec<u16> = "mpr.dll\0".encode_utf16().collect();
@@ -443,7 +445,9 @@ where
         (r"\iclouddrive\", "icloud_drive"),
     ] {
         if let Some(pos) = low.find(needle) {
-            let root = normalized[..pos + needle.len()].trim_end_matches('\\').to_string();
+            let root = normalized[..pos + needle.len()]
+                .trim_end_matches('\\')
+                .to_string();
             return Some(NonUsbDestination {
                 destination_channel: "cloud_sync_staging".to_string(),
                 destination_volume: provider.to_string(),
@@ -586,7 +590,9 @@ impl DataMovementEngine {
         match ev.op {
             DataMovementOp::SourceRead => {
                 let path_low = ev.path.to_ascii_lowercase();
-                let (provenance_path, sha, sens) = if let Some(prov) = st.local_renames.get(&path_low) {
+                let (provenance_path, sha, sens) = if let Some(prov) =
+                    st.local_renames.get(&path_low)
+                {
                     (
                         prov.original_path.clone(),
                         ev.sha256.clone().or_else(|| prov.sha256.clone()),
@@ -635,13 +641,19 @@ impl DataMovementEngine {
                     .as_ref()
                     .map(|p| p.sensitivity_provenance.clone())
                     .filter(|s| s != "unclassified")
-                    .unwrap_or_else(|| infer_sensitivity_provenance(&orig_path, ev.sensitivity_tag.as_deref()));
+                    .unwrap_or_else(|| {
+                        infer_sensitivity_provenance(&orig_path, ev.sensitivity_tag.as_deref())
+                    });
                 st.local_renames.insert(
                     new_low,
                     SourceProvenance {
                         original_path: orig_path,
-                        sha256: ev.sha256.or_else(|| prev.as_ref().and_then(|p| p.sha256.clone())),
-                        total_bytes: ev.total_bytes.or_else(|| prev.as_ref().and_then(|p| p.total_bytes)),
+                        sha256: ev
+                            .sha256
+                            .or_else(|| prev.as_ref().and_then(|p| p.sha256.clone())),
+                        total_bytes: ev
+                            .total_bytes
+                            .or_else(|| prev.as_ref().and_then(|p| p.total_bytes)),
                         sensitivity_provenance: sens,
                     },
                 );
@@ -657,16 +669,24 @@ impl DataMovementEngine {
         // Handle explicit `CopyFileEx` lifecycle or removable-volume I/O
         let ts_rfc = format_ts_ms(ev.timestamp_ms);
         let dest_path = match ev.op {
-            DataMovementOp::DestinationRename => ev.new_path.clone().unwrap_or_else(|| ev.path.clone()),
+            DataMovementOp::DestinationRename => {
+                ev.new_path.clone().unwrap_or_else(|| ev.path.clone())
+            }
             _ => ev.path.clone(),
         };
         let proc_name_for_cls = proc_inst
             .as_ref()
             .map(|p| p.process_name.as_str())
             .or(ev.process_name_hint.as_deref());
-        let resolved_usb = self.usb_monitor.resolve_path_to_usb(&dest_path, Some(&ts_rfc));
+        let resolved_usb = self
+            .usb_monitor
+            .resolve_path_to_usb(&dest_path, Some(&ts_rfc));
         let resolved_non_usb = if resolved_usb.is_none() {
-            classify_non_usb_destination_with(&dest_path, proc_name_for_cls, resolve_mapped_drive_unc)
+            classify_non_usb_destination_with(
+                &dest_path,
+                proc_name_for_cls,
+                resolve_mapped_drive_unc,
+            )
         } else {
             None
         };
@@ -761,22 +781,28 @@ impl DataMovementEngine {
                 proc_guid.as_deref().unwrap_or("unknown"),
                 dest_vol,
                 mount_gen,
-                ev.file_key.map(|k| k.to_string()).unwrap_or_else(|| dest_path.to_ascii_lowercase())
+                ev.file_key
+                    .map(|k| k.to_string())
+                    .unwrap_or_else(|| dest_path.to_ascii_lowercase())
             )
         };
 
         let transfer_id = if let Some(tid) = ev.transfer_id.clone() {
-            st.stream_to_transfer.insert(stream_key.clone(), tid.clone());
+            st.stream_to_transfer
+                .insert(stream_key.clone(), tid.clone());
             tid
         } else if let Some(existing) = st.stream_to_transfer.get(&stream_key).cloned() {
             existing
         } else if let Some(existing) = st.rename_to_transfer.get(&old_lookup_key).cloned() {
-            st.stream_to_transfer.insert(stream_key.clone(), existing.clone());
+            st.stream_to_transfer
+                .insert(stream_key.clone(), existing.clone());
             existing
         } else {
             let tid = Uuid::new_v4().to_string();
-            st.stream_to_transfer.insert(stream_key.clone(), tid.clone());
-            st.rename_to_transfer.insert(dest_lookup_key.clone(), tid.clone());
+            st.stream_to_transfer
+                .insert(stream_key.clone(), tid.clone());
+            st.rename_to_transfer
+                .insert(dest_lookup_key.clone(), tid.clone());
             tid
         };
 
@@ -831,7 +857,10 @@ impl DataMovementEngine {
 
         // Update ActiveTransfer state cleanly inside scope before source resolution
         let (should_emit_action, count_attempt) = {
-            let tr = st.active_by_id.get_mut(&transfer_id).expect("transfer inserted");
+            let tr = st
+                .active_by_id
+                .get_mut(&transfer_id)
+                .expect("transfer inserted");
             tr.last_update_ms = ev.timestamp_ms;
             if tr.process.is_none() && proc_inst.is_some() {
                 // Keep actor bound to initiating process unless unknown initially
@@ -842,7 +871,10 @@ impl DataMovementEngine {
                 tr.bytes_delta_in_window = tr.bytes_delta_in_window.saturating_add(ev.bytes_delta);
             }
             if let Some(tot) = ev.total_bytes {
-                if tot > tr.observed_bytes && is_explicit && ev.op == DataMovementOp::ExplicitCopyComplete {
+                if tot > tr.observed_bytes
+                    && is_explicit
+                    && ev.op == DataMovementOp::ExplicitCopyComplete
+                {
                     tr.observed_bytes = tot;
                 }
                 if tr.expected_total_bytes.is_none() {
@@ -873,9 +905,7 @@ impl DataMovementEngine {
             }
 
             let action_opt = match ev.op {
-                DataMovementOp::DestinationCreate => {
-                    Some(("transfer_attempted", "in_progress"))
-                }
+                DataMovementOp::DestinationCreate => Some(("transfer_attempted", "in_progress")),
                 DataMovementOp::ExplicitCopyStart => {
                     if let Some(ref es) = ev.new_path {
                         tr.explicit_source_path = Some(es.clone());
@@ -956,7 +986,8 @@ impl DataMovementEngine {
             DataMovementOp::DestinationCreate => st.window_metrics.files_created += 1,
             DataMovementOp::DestinationRename => {
                 st.window_metrics.files_renamed += 1;
-                st.rename_to_transfer.insert(dest_lookup_key.clone(), transfer_id.clone());
+                st.rename_to_transfer
+                    .insert(dest_lookup_key.clone(), transfer_id.clone());
             }
             DataMovementOp::DestinationDelete => st.window_metrics.files_deleted += 1,
             _ => {}
@@ -978,8 +1009,9 @@ impl DataMovementEngine {
                 )
             });
             if let Some((ref ch, staged, arch)) = tr_ch_info {
-                let channel_terminal_or_closed =
-                    outcome == "completed" || outcome == "staged_for_sync" || event_action == "destination_closed";
+                let channel_terminal_or_closed = outcome == "completed"
+                    || outcome == "staged_for_sync"
+                    || event_action == "destination_closed";
                 if channel_terminal_or_closed {
                     if ch == "smb_share" {
                         st.window_metrics.smb_transfers += 1;
@@ -998,7 +1030,11 @@ impl DataMovementEngine {
             }
 
             // Correlate source provenance honestly WITHOUT guessing on identical name/hash collisions
-            let tr_snapshot = st.active_by_id.get(&transfer_id).expect("transfer present").clone();
+            let tr_snapshot = st
+                .active_by_id
+                .get(&transfer_id)
+                .expect("transfer present")
+                .clone();
             let resolved_source = Self::resolve_source_locked(&st, &tr_snapshot);
 
             if let Some(tr_mut) = st.active_by_id.get_mut(&transfer_id) {
@@ -1011,7 +1047,11 @@ impl DataMovementEngine {
                 }
             }
 
-            let tr_final = st.active_by_id.get(&transfer_id).expect("transfer present").clone();
+            let tr_final = st
+                .active_by_id
+                .get(&transfer_id)
+                .expect("transfer present")
+                .clone();
             let (actor_user, actor_sid, session_id, session_type, conf, p_guid, p_name, pid) =
                 match tr_final.process {
                     Some(ref p) => (
@@ -1036,17 +1076,18 @@ impl DataMovementEngine {
                     ),
                 };
 
-            let (emitted_action, emitted_outcome) = if tr_final.staged_for_sync && outcome == "completed" {
-                ("staged_for_sync".to_string(), "staged_for_sync".to_string())
-            } else if event_action == "transfer_completed"
-                && tr_final.source_path.is_none()
-                && tr_final.candidate_sources.is_empty()
-                && tr_final.relationship_basis == "observed"
-            {
-                ("destination_write".to_string(), outcome.to_string())
-            } else {
-                (event_action.to_string(), outcome.to_string())
-            };
+            let (emitted_action, emitted_outcome) =
+                if tr_final.staged_for_sync && outcome == "completed" {
+                    ("staged_for_sync".to_string(), "staged_for_sync".to_string())
+                } else if event_action == "transfer_completed"
+                    && tr_final.source_path.is_none()
+                    && tr_final.candidate_sources.is_empty()
+                    && tr_final.relationship_basis == "observed"
+                {
+                    ("destination_write".to_string(), outcome.to_string())
+                } else {
+                    (event_action.to_string(), outcome.to_string())
+                };
 
             st.pending_events.push(DataMovementEvent {
                 event_id: Uuid::new_v4().to_string(),
@@ -1175,8 +1216,7 @@ impl DataMovementEngine {
             .recent_sources
             .iter()
             .filter(|s| {
-                if s.timestamp_ms > tr.last_update_ms
-                    || tr.last_update_ms - s.timestamp_ms > 30_000
+                if s.timestamp_ms > tr.last_update_ms || tr.last_update_ms - s.timestamp_ms > 30_000
                 {
                     return false;
                 }
@@ -1231,7 +1271,13 @@ impl DataMovementEngine {
         }
     }
 
-    pub fn drain_events(&self) -> (Vec<DataMovementEvent>, WindowDataMovementMetrics, Vec<String>) {
+    pub fn drain_events(
+        &self,
+    ) -> (
+        Vec<DataMovementEvent>,
+        WindowDataMovementMetrics,
+        Vec<String>,
+    ) {
         if let Ok(mut st) = self.state.lock() {
             let events = std::mem::take(&mut st.pending_events);
             let metrics = std::mem::take(&mut st.window_metrics);
@@ -1291,7 +1337,9 @@ unsafe extern "system" fn copy_progress_callback(
     let ctx = &mut *(lp_data as *mut CopyProgressContext<'_>);
     let now_ms = Utc::now().timestamp_millis();
     ctx.total_bytes = total_file_size.max(0) as u64;
-    let delta = total_bytes_transferred.saturating_sub(ctx.last_reported).max(0) as u64;
+    let delta = total_bytes_transferred
+        .saturating_sub(ctx.last_reported)
+        .max(0) as u64;
     ctx.last_reported = total_bytes_transferred;
 
     if dw_callback_reason == CALLBACK_STREAM_SWITCH {
@@ -1349,8 +1397,14 @@ unsafe extern "system" fn copy_progress_callback(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackedCopyOutcome {
-    Completed { transfer_id: String, bytes: u64 },
-    Canceled { transfer_id: String, bytes_before_cancel: u64 },
+    Completed {
+        transfer_id: String,
+        bytes: u64,
+    },
+    Canceled {
+        transfer_id: String,
+        bytes_before_cancel: u64,
+    },
     Blocked {
         transfer_id: String,
         policy_version: String,
@@ -1412,9 +1466,14 @@ pub fn copy_file_ex_tracked_with_policy(
         .and_then(|reg| reg.resolve_at(pid, now_ms))
         .and_then(|p| p.user_name);
 
-    let (eval_channel, eval_trust) = if let Some(usb_res) = engine.usb_monitor.resolve_path_to_usb(&dst_str, Some(&now_rfc)) {
+    let (eval_channel, eval_trust) = if let Some(usb_res) = engine
+        .usb_monitor
+        .resolve_path_to_usb(&dst_str, Some(&now_rfc))
+    {
         ("usb".to_string(), usb_res.trust_state.as_str().to_string())
-    } else if let Some(nu) = classify_non_usb_destination_with(&dst_str, None, resolve_mapped_drive_unc) {
+    } else if let Some(nu) =
+        classify_non_usb_destination_with(&dst_str, None, resolve_mapped_drive_unc)
+    {
         (nu.destination_channel, nu.destination_trust)
     } else {
         ("explicit_local".to_string(), "unknown".to_string())
@@ -1656,7 +1715,10 @@ impl RemovableVolumeWatcherManager {
                 let _ = std::thread::Builder::new()
                     .name(format!(
                         "insiedr-rdc-{}",
-                        root.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>()
+                        root.chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(8)
+                            .collect::<String>()
                     ))
                     .spawn(move || watch_volume_loop(&root_clone, stop, win_id_ref));
             }
@@ -1764,13 +1826,11 @@ fn watch_volume_loop(
                 let name_bytes = info.FileNameLength as usize;
                 let name_words = name_bytes / 2;
                 let name_ptr = info.FileName.as_ptr();
-                let rel_name = String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_words));
+                let rel_name =
+                    String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_words));
                 let full_path = format!(r"{drive_root}\{rel_name}");
                 let now_ms = Utc::now().timestamp_millis();
-                let current_window_id = window_id_ref
-                    .read()
-                    .map(|w| w.clone())
-                    .unwrap_or_default();
+                let current_window_id = window_id_ref.read().map(|w| w.clone()).unwrap_or_default();
                 let window_id = current_window_id.as_str();
                 match info.Action {
                     FILE_ACTION_ADDED | FILE_ACTION_MODIFIED => {
@@ -1949,7 +2009,13 @@ mod tests {
         let mapped = classify_non_usb_destination_with(
             r"Z:\Finance\Q4_Secret.xlsx",
             Some("explorer.exe"),
-            |drv| if drv.eq_ignore_ascii_case("Z:") { Some(r"\\fileserver01\corp_share".to_string()) } else { None },
+            |drv| {
+                if drv.eq_ignore_ascii_case("Z:") {
+                    Some(r"\\fileserver01\corp_share".to_string())
+                } else {
+                    None
+                }
+            },
         )
         .expect("mapped SMB resolves");
         assert_eq!(mapped.destination_channel, "smb_share");
@@ -2088,11 +2154,17 @@ mod tests {
         let (events, metrics, _) = engine.drain_events();
         assert_eq!(metrics.archive_staged, 1);
         assert_eq!(metrics.cloud_sync_staged, 1);
-        let cloud_ev = events.iter().find(|e| e.destination_channel == "cloud_sync_staging").unwrap();
+        let cloud_ev = events
+            .iter()
+            .find(|e| e.destination_channel == "cloud_sync_staging")
+            .unwrap();
         assert_eq!(cloud_ev.event_action, "staged_for_sync");
         assert_eq!(cloud_ev.operation_outcome, "staged_for_sync");
         assert!(cloud_ev.staged_for_sync);
-        let arc_ev = events.iter().find(|e| e.destination_channel == "archive_staging").unwrap();
+        let arc_ev = events
+            .iter()
+            .find(|e| e.destination_channel == "archive_staging")
+            .unwrap();
         assert!(arc_ev.archive_staged);
     }
 
@@ -2134,7 +2206,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(res_ok, TrackedCopyOutcome::Completed { bytes: 262144, .. }));
+        assert!(matches!(
+            res_ok,
+            TrackedCopyOutcome::Completed { bytes: 262144, .. }
+        ));
 
         let cancel = AtomicBool::new(true);
         let res_cancel = copy_file_ex_tracked(
@@ -2153,7 +2228,9 @@ mod tests {
         assert_eq!(metrics.attempted_transfers, 2);
         assert_eq!(metrics.completed_transfers, 1);
         assert_eq!(metrics.canceled_transfers, 1);
-        assert!(events.iter().any(|e| e.operation_outcome == "completed" && e.observed_bytes == 262144 && e.user_name.as_deref() == Some("CORP\\alice")));
+        assert!(events.iter().any(|e| e.operation_outcome == "completed"
+            && e.observed_bytes == 262144
+            && e.user_name.as_deref() == Some("CORP\\alice")));
         assert!(events.iter().any(|e| e.operation_outcome == "canceled"));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -2161,7 +2238,10 @@ mod tests {
     #[test]
     fn ambiguous_same_hash_and_direct_create_never_fabricate_sources() {
         let usb = UsbDeviceMonitor::new();
-        usb.establish_baseline(vec![sample_vol("E:", 4, "USB-1", "exFAT")], "2026-11-26T10:00:00Z");
+        usb.establish_baseline(
+            vec![sample_vol("E:", 4, "USB-1", "exFAT")],
+            "2026-11-26T10:00:00Z",
+        );
         let proc_reg = Arc::new(Mutex::new(ProcessRegistry::new("boot-test")));
         {
             let mut g = proc_reg.lock().unwrap();
@@ -2358,7 +2438,10 @@ mod tests {
         assert_eq!(del_metrics.unknown_transfers, 1);
         let del_ev = del_events
             .iter()
-            .find(|e| e.destination_path == r"E:\deleted_temp.bin" && e.event_action == "destination_deleted")
+            .find(|e| {
+                e.destination_path == r"E:\deleted_temp.bin"
+                    && e.event_action == "destination_deleted"
+            })
             .unwrap();
         assert_eq!(del_ev.operation_outcome, "unknown");
     }

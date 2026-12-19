@@ -5,8 +5,8 @@ use insiedr_core::collectors::activity::ActivityCollector;
 use insiedr_core::collectors::browser_history::BrowserHistoryCollector;
 use insiedr_core::collectors::clipboard::ClipboardCollector;
 use insiedr_core::collectors::data_movement::{
-    DataMovementCollector, DataMovementEngine, DataMovementOp, FileEventChannel,
-    ObservedFileEvent, RemovableVolumeWatcherManager,
+    DataMovementCollector, DataMovementEngine, DataMovementOp, FileEventChannel, ObservedFileEvent,
+    RemovableVolumeWatcherManager,
 };
 use insiedr_core::collectors::decoy::DecoyCollector;
 use insiedr_core::collectors::dns::DnsCollector;
@@ -16,6 +16,7 @@ use insiedr_core::collectors::file_integrity::FileIntegrityCollector;
 use insiedr_core::collectors::keystroke_biometrics::KeystrokeBiometricsCollector;
 use insiedr_core::collectors::logon::LogonCollector;
 use insiedr_core::collectors::lsass::LsassCollector;
+use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
 use insiedr_core::collectors::named_pipe::NamedPipeCollector;
 use insiedr_core::collectors::network::NetworkCollector;
 use insiedr_core::collectors::persistence::PersistenceCollector;
@@ -26,20 +27,19 @@ use insiedr_core::collectors::short_term_edr::ShortTermEdrCollector;
 use insiedr_core::collectors::usb_devices::{UsbDeviceCollector, UsbDeviceMonitor};
 use insiedr_core::collectors::usn::UsnCollector;
 use insiedr_core::collectors::wmi_activity::WmiActivityCollector;
-use insiedr_core::collectors::memory_scanner::MemoryScannerCollector;
 use insiedr_core::collectors::{CollectionTier, Collector, CollectorId};
 use insiedr_core::core::config::{AgentConfig, EgressProfile};
-use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::core::governor::set_cpu_rate_cap;
 use insiedr_core::core::health;
 use insiedr_core::core::state_cache::TelemetryStateCache;
 use insiedr_core::core::supervisor::{Late, Outcome, TaskSupervisor};
+use insiedr_core::core::window::{WindowBounds, WindowReducerState, WINDOW_DURATION_MS};
 use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    execute_scheduled_slot, freeze_event_batches, resolve_local_ip, run_unified_sender_loop, HostStatusProvider, SenderCommand,
-    SenderRuntimeState,
+    execute_scheduled_slot, freeze_event_batches, resolve_local_ip, run_unified_sender_loop,
+    HostStatusProvider, SenderCommand, SenderRuntimeState,
 };
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -56,10 +56,9 @@ use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEM
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
     SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
@@ -188,7 +187,9 @@ struct CpuTracker {
 
 impl CpuTracker {
     fn new() -> Self {
-        let num_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let num_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         let last_process_cpu_time = Self::read_process_cpu_time();
         Self {
             last_sample: Instant::now(),
@@ -203,8 +204,14 @@ impl CpuTracker {
             let mut exit = FILETIME::default();
             let mut kernel = FILETIME::default();
             let mut user = FILETIME::default();
-            if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user)
-                .is_ok()
+            if GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .is_ok()
             {
                 Some(filetime_to_u64(kernel) + filetime_to_u64(user))
             } else {
@@ -319,7 +326,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         .build()
     {
         Ok(rt) => {
-            let result = rt.block_on(run_sensor_runtime(true, false, rx)).map_err(|e| e.to_string());
+            let result = rt
+                .block_on(run_sensor_runtime(true, false, rx))
+                .map_err(|e| e.to_string());
             // Dropping the runtime would wait forever for a hung blocking task.
             rt.shutdown_timeout(STOP_RUNTIME_WAIT);
             match result {
@@ -352,25 +361,16 @@ fn print_version() {
 #[allow(clippy::type_complexity)]
 fn init_spooler_and_window(
     config: &AgentConfig,
-) -> Result<
-    (
-        Arc<SqliteSpooler>,
-        String,
-        u64,
-        u64,
-        WindowReducerState,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<(Arc<SqliteSpooler>, String, u64, u64, WindowReducerState), Box<dyn std::error::Error>>
+{
     insiedr_core::control::set_task_ledger_db(&config.spool_db_path);
     let max_spool_bytes = config.spool_max_size_mb.saturating_mul(1024 * 1024);
     let spooler = Arc::new(
         SqliteSpooler::new(&config.spool_db_path, 50_000)?.with_byte_budget(max_spool_bytes),
     );
     let epoch = spooler.ensure_epoch()?;
-    let boot_generation = spooler.init_boot_generation(
-        insiedr_core::core::window::current_boot_time_unix_secs(),
-    )?;
+    let boot_generation =
+        spooler.init_boot_generation(insiedr_core::core::window::current_boot_time_unix_secs())?;
     let phase_offset_secs =
         insiedr_core::core::window::enrollment_phase_offset_secs(&config.agent_id);
     let open_window = {
@@ -410,7 +410,8 @@ fn init_spooler_and_window(
 }
 
 fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
-    let (enabled_privs, failed_privs) = insiedr_core::core::privileges::enable_core_edr_privileges();
+    let (enabled_privs, failed_privs) =
+        insiedr_core::core::privileges::enable_core_edr_privileges();
     if !enabled_privs.is_empty() {
         println!("[Privileges] Enabled: {}", enabled_privs.join(", "));
     }
@@ -439,7 +440,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // at once instead of 10 minutes after the service starts.
         let path = std::path::Path::new(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
         match AgentConfig::convert_secrets_on_disk(path, seal) {
-            Ok(changed) if seal => println!("[Config] Encrypted {changed} secret(s) in the configuration file"),
+            Ok(changed) if seal => {
+                println!("[Config] Encrypted {changed} secret(s) in the configuration file")
+            }
             Ok(changed) => println!("[Config] {changed} secret(s) are stored in plain text again"),
             Err(e) => {
                 eprintln!("[Config] {e}");
@@ -541,8 +544,13 @@ impl ServiceWindow {
             next.add_gap_reason("skipped_window_interval_after_sleep");
         }
         let sealed = self.open.into_sealed_record(end.min(now));
-        self.spooler.seal_window_atomic(&sealed, &self.open, Some(&next))?;
-        self.accounted_until_ms = if now < end || missed_boundary { now } else { end };
+        self.spooler
+            .seal_window_atomic(&sealed, &self.open, Some(&next))?;
+        self.accounted_until_ms = if now < end || missed_boundary {
+            now
+        } else {
+            end
+        };
         self.open = next;
         RemovableVolumeWatcherManager::global().set_window_id(&self.open.window_id);
         // A full channel already has a pending slot. SQLite owns every sealed record.
@@ -585,14 +593,21 @@ fn format_once_collector_summary(result: &CollectorResult) -> String {
     let mut details = Vec::new();
     if result.name == "usn-monitor" {
         if let Some(volumes_read) = result.metrics.get("volumes_read").filter(|v| !v.is_null()) {
-            details.push(format!("volumes_read={}", sanitize(&volumes_read.to_string())));
+            details.push(format!(
+                "volumes_read={}",
+                sanitize(&volumes_read.to_string())
+            ));
         }
         if let Some(errors) = result.metrics.get("errors").filter(|v| !v.is_null()) {
             details.push(format!("errors={}", sanitize(&errors.to_string())));
         }
     }
     if is_logon {
-        if let Some(err) = result.metrics.get("security_log_error").filter(|v| !v.is_null()) {
+        if let Some(err) = result
+            .metrics
+            .get("security_log_error")
+            .filter(|v| !v.is_null())
+        {
             let text = err
                 .as_str()
                 .map(|s| s.to_string())
@@ -600,7 +615,11 @@ fn format_once_collector_summary(result: &CollectorResult) -> String {
             details.push(format!("security_log_error={}", sanitize(&text)));
         }
     }
-    if let Some(reason) = result.metrics.get("availability_reason").filter(|v| !v.is_null()) {
+    if let Some(reason) = result
+        .metrics
+        .get("availability_reason")
+        .filter(|v| !v.is_null())
+    {
         let text = reason
             .as_str()
             .map(|s| s.to_string())
@@ -650,7 +669,13 @@ fn ingest_collector_outcome(
     let result = outcome.unwrap_or_else(|message| {
         eprintln!("[Collector] {} failed: {message}", id.as_str());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        CollectorResult::failed(id.as_str(), now, "CollectorPanic", message, QualityFlags::default())
+        CollectorResult::failed(
+            id.as_str(),
+            now,
+            "CollectorPanic",
+            message,
+            QualityFlags::default(),
+        )
     });
     if ctx.once_mode {
         if id == CollectorId::LsassMonitor {
@@ -673,7 +698,11 @@ fn ingest_collector_outcome(
             let suspicious_events: Vec<&serde_json::Value> = events
                 .map(|arr| {
                     arr.iter()
-                        .filter(|ev| ev.get("suspicious").and_then(|v| v.as_bool()).unwrap_or(false))
+                        .filter(|ev| {
+                            ev.get("suspicious")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -729,15 +758,16 @@ fn ingest_collector_outcome(
 
 /// Folds a result into the window summary and queues its individual events for sending.
 fn ingest_result(ctx: &CycleContext, id: CollectorId, result: &CollectorResult) {
-    lock_window(&ctx.window).active_mut().ingest_collector_result(id, result);
+    lock_window(&ctx.window)
+        .active_mut()
+        .ingest_collector_result(id, result);
     // Strict sends one request per slot: there only critical events go out besides the summary.
     let wanted = ctx.config.event_telemetry_enabled
         && (ctx.config.egress_profile != EgressProfile::Strict || result.status == "critical");
     if wanted {
-        ctx.outbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(insiedr_core::collectors::event_view::event_results(id, result));
+        ctx.outbox.lock().unwrap_or_else(|e| e.into_inner()).extend(
+            insiedr_core::collectors::event_view::event_results(id, result),
+        );
     }
     // These sources remember how far they were read, so a crash before storing would skip the
     // events for good. Alerts must not wait for slower collectors either.
@@ -795,7 +825,9 @@ fn flush_events(ctx: &CycleContext) {
         Ok(false) => SenderCommand::WakeRoutine,
         Err(e) => {
             eprintln!("[Events] {e}");
-            lock_window(&ctx.window).active_mut().add_gap_reason("event_storage_failed");
+            lock_window(&ctx.window)
+                .active_mut()
+                .add_gap_reason("event_storage_failed");
             SenderCommand::WakeRoutine
         }
     };
@@ -830,7 +862,9 @@ fn settle_cycle(
         Ok(()) => 0,
         Err(e) => {
             eprintln!("[Collector] Collection cycle failed: {e}");
-            lock_window(window).open.add_gap_reason("collection_cycle_failed");
+            lock_window(window)
+                .open
+                .add_gap_reason("collection_cycle_failed");
             failures + 1
         }
     };
@@ -865,15 +899,25 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
     // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
     for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
         let ts_ms = fio.timestamp.timestamp_millis();
-        let ts_iso = fio.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts_iso = fio
+            .timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         // A removable drive or a network share.
         let leaves_pc = fio.file_path.starts_with(r"\\")
-            || usb_monitor.resolve_path_to_usb(&fio.file_path, Some(&ts_iso)).is_some();
+            || usb_monitor
+                .resolve_path_to_usb(&fio.file_path, Some(&ts_iso))
+                .is_some();
         let op_mapped = match (leaves_pc, fio.op) {
-            (true, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::DestinationCreate,
+            (true, insiedr_core::etw::types::EtwFileOp::Create) => {
+                DataMovementOp::DestinationCreate
+            }
             (true, insiedr_core::etw::types::EtwFileOp::Write) => DataMovementOp::DestinationWrite,
-            (true, insiedr_core::etw::types::EtwFileOp::Rename) => DataMovementOp::DestinationRename,
-            (true, insiedr_core::etw::types::EtwFileOp::Delete) => DataMovementOp::DestinationDelete,
+            (true, insiedr_core::etw::types::EtwFileOp::Rename) => {
+                DataMovementOp::DestinationRename
+            }
+            (true, insiedr_core::etw::types::EtwFileOp::Delete) => {
+                DataMovementOp::DestinationDelete
+            }
             (true, insiedr_core::etw::types::EtwFileOp::Close) => DataMovementOp::DestinationClose,
             (false, insiedr_core::etw::types::EtwFileOp::Read)
             | (false, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::SourceRead,
@@ -913,7 +957,8 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             }
             active.window_id.clone()
         };
-        RemovableVolumeWatcherManager::global().sync_watchers(&usb_monitor.mounted_usb_volumes(), &id);
+        RemovableVolumeWatcherManager::global()
+            .sync_watchers(&usb_monitor.mounted_usb_volumes(), &id);
     }
 
     for c in &ctx.collectors {
@@ -937,12 +982,14 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             let active = guard.active_mut();
             let due = match id.tier() {
                 CollectionTier::Routine => true,
-                CollectionTier::Inventory | CollectionTier::Memory => {
-                    !active.window_collectors_seen.iter().any(|name| name == id.as_str())
-                        || inv_mem_due
-                        || (id == CollectorId::Http
-                            && insiedr_core::collectors::browser_history::has_pending_extension_events())
-                }
+                CollectionTier::Inventory | CollectionTier::Memory => !active
+                    .window_collectors_seen
+                    .iter()
+                    .any(|name| name == id.as_str())
+                    || inv_mem_due
+                    || (id == CollectorId::Http
+                        && insiedr_core::collectors::browser_history::has_pending_extension_events(
+                        )),
             };
             (active.window_id.clone(), due)
         };
@@ -970,7 +1017,11 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             Outcome::Failed(message) => ingest_collector_outcome(ctx, id, Err(message)),
             Outcome::TimedOut => {
                 health::signals().collector(id.as_str(), false);
-                eprintln!("[Collector] {} still running after {}s", id.as_str(), timeout.as_secs());
+                eprintln!(
+                    "[Collector] {} still running after {}s",
+                    id.as_str(),
+                    timeout.as_secs()
+                );
                 lock_window(window)
                     .active_mut()
                     .add_gap_reason(format!("{}_collector_timeout", id.as_str()));
@@ -1066,13 +1117,13 @@ fn ensure_event_log_channel_enabled(channel_name: &str) -> Result<bool, String> 
         let evt_save: EvtSaveChannelConfigFn = std::mem::transmute(p_save);
         let evt_close: EvtCloseFn = std::mem::transmute(p_close);
 
-        let channel_w: Vec<u16> = channel_name
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let channel_w: Vec<u16> = channel_name.encode_utf16().chain(Some(0)).collect();
         let h_cfg = evt_open(ptr::null_mut(), channel_w.as_ptr(), 0);
         if h_cfg.is_null() {
-            return Err(format!("EvtOpenChannelConfig failed (err={})", GetLastError()));
+            return Err(format!(
+                "EvtOpenChannelConfig failed (err={})",
+                GetLastError()
+            ));
         }
         let _cfg = EvtHandleGuard(h_cfg, evt_close);
 
@@ -1113,7 +1164,10 @@ fn ensure_event_log_channel_enabled(channel_name: &str) -> Result<bool, String> 
             ));
         }
         if evt_save(h_cfg, 0) == 0 {
-            return Err(format!("EvtSaveChannelConfig failed (err={})", GetLastError()));
+            return Err(format!(
+                "EvtSaveChannelConfig failed (err={})",
+                GetLastError()
+            ));
         }
 
         Ok(true)
@@ -1126,10 +1180,19 @@ async fn run_sensor_runtime(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     SERVICE_READY.store(false, AtomicOrdering::SeqCst);
-    println!("=== InsiEDR Enterprise Agent v{} ({}) ===", AGENT_VERSION, if scm_managed { "SCM Service" } else { "Console" });
+    println!(
+        "=== InsiEDR Enterprise Agent v{} ({}) ===",
+        AGENT_VERSION,
+        if scm_managed {
+            "SCM Service"
+        } else {
+            "Console"
+        }
+    );
 
     // 0. Enable Windows Enterprise EDR Privileges (SeDebugPrivilege, SeSecurityPrivilege, SeBackupPrivilege, etc.)
-    let (enabled_privs, failed_privs) = insiedr_core::core::privileges::enable_core_edr_privileges();
+    let (enabled_privs, failed_privs) =
+        insiedr_core::core::privileges::enable_core_edr_privileges();
     if !enabled_privs.is_empty() {
         println!("[Privileges] Enabled: {}", enabled_privs.join(", "));
     }
@@ -1173,7 +1236,8 @@ async fn run_sensor_runtime(
     insiedr_core::collectors::keystroke_biometrics::set_runtime_keystroke_policy_enabled(
         config.keystroke_biometrics_enabled,
     );
-    let production_config = std::path::PathBuf::from(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
+    let production_config =
+        std::path::PathBuf::from(insiedr_core::core::config::PRODUCTION_CONFIG_PATH);
     if !once_mode && config.active_config_path().as_ref() == Some(&production_config) {
         tokio::spawn(async move {
             // An update that fails is rolled back within minutes to a version that may not be
@@ -1181,7 +1245,9 @@ async fn run_sensor_runtime(
             tokio::time::sleep(CONFIG_SEAL_DELAY).await;
             match AgentConfig::convert_secrets_on_disk(&production_config, true) {
                 Ok(0) => {}
-                Ok(changed) => println!("[Config] Encrypted {changed} secret(s) in the configuration file"),
+                Ok(changed) => {
+                    println!("[Config] Encrypted {changed} secret(s) in the configuration file")
+                }
                 Err(e) => eprintln!("[Config] Secrets stay in plain text: {e}"),
             }
         });
@@ -1192,7 +1258,14 @@ async fn run_sensor_runtime(
     println!("[Config] Crypto    : {}", config.crypto_scheme);
     println!("[Config] Heartbeat : {}s", config.heartbeat_interval_secs);
     println!("[Config] Collection: {}s", config.collection_interval_secs);
-    println!("[Config] Autonomous: {}", if config.autonomous_containment_enabled { "ACTIVE (Containment Enabled)" } else { "AUDIT ONLY (Dry-Run Mode)" });
+    println!(
+        "[Config] Autonomous: {}",
+        if config.autonomous_containment_enabled {
+            "ACTIVE (Containment Enabled)"
+        } else {
+            "AUDIT ONLY (Dry-Run Mode)"
+        }
+    );
 
     // Enforce Service DACL anti-tamper protection only when running as an SCM-managed Windows Service
     if scm_managed {
@@ -1278,10 +1351,11 @@ async fn run_sensor_runtime(
     let keystrokes_policy_flag =
         insiedr_core::collectors::keystroke_biometrics::runtime_keystroke_policy_flag().clone();
     // Another program holding the name must not stop collection, so the accept loop keeps trying.
-    let initial_pipe_server =
-        insiedr_core::core::ipc::NamedPipeServer::create_first(insiedr_core::core::ipc::IPC_PIPE_NAME)
-            .map_err(|e| eprintln!("[IPC] Pipe not available yet, possibly held by another program: {e}"))
-            .ok();
+    let initial_pipe_server = insiedr_core::core::ipc::NamedPipeServer::create_first(
+        insiedr_core::core::ipc::IPC_PIPE_NAME,
+    )
+    .map_err(|e| eprintln!("[IPC] Pipe not available yet, possibly held by another program: {e}"))
+    .ok();
     let initial_pipe_active = initial_pipe_server.is_some();
     let pipe_shutdown_rx = shutdown_rx.clone();
     std::thread::Builder::new()
@@ -1478,7 +1552,10 @@ async fn run_sensor_runtime(
         }
     })
     .map_err(|e| format!("Failed spawning Session 0 IPC listener thread: {e}"))?;
-    println!("[AMSI-IPC] Named Pipe Server active ({})", insiedr_core::core::ipc::IPC_PIPE_NAME);
+    println!(
+        "[AMSI-IPC] Named Pipe Server active ({})",
+        insiedr_core::core::ipc::IPC_PIPE_NAME
+    );
 
     let loaded_matrix = insiedr_core::engine::policy_matrix::PolicyMatrix::load_or_default(
         std::path::Path::new(&config.policy_matrix_path),
@@ -1487,13 +1564,8 @@ async fn run_sensor_runtime(
     insiedr_core::engine::policy_matrix::set_active_policy_matrix(loaded_matrix);
 
     // 4. Initialize SQLite WAL Spooler & Durable Command Ledger
-    let (
-        spooler,
-        epoch,
-        boot_generation,
-        phase_offset_secs,
-        mut open_window,
-    ) = init_spooler_and_window(&config)?;
+    let (spooler, epoch, boot_generation, phase_offset_secs, mut open_window) =
+        init_spooler_and_window(&config)?;
     println!(
         "[Spool] SQLite WAL queue & task ledger initialized ({}, epoch={}, boot_gen={}, phase={}s, budget={}MB)",
         config.spool_db_path, epoch, boot_generation, phase_offset_secs, config.spool_max_size_mb
@@ -1516,32 +1588,8 @@ async fn run_sensor_runtime(
             .sync_watchers(&usb_monitor.mounted_usb_volumes(), &open_window.window_id);
     }
 
-    // 5. Initialize Transport Client (+ optional first-boot enrollment)
+    // 5. Initialize Transport Client (encryption-only mode; enrollment disabled)
     let transport = Arc::new(InsiTransportClient::from_config(&config));
-    if config.agent_token.is_none() {
-        if let Some(ref enroll_tok) = config.enrollment_token {
-            match transport
-                .register_agent(&config.agent_id, &config.hostname, &epoch, enroll_tok)
-                .await
-            {
-                Ok(Some(new_token)) => {
-                    if let Some(cfg_path) = config.active_config_path() {
-                        if let Err(e) = AgentConfig::rotate_credentials_on_disk(
-                            &cfg_path,
-                            Some(&new_token),
-                            None,
-                            None,
-                        ) {
-                            eprintln!("[Auth] Failed persisting enrolled token to disk: {e}");
-                        }
-                    }
-                    println!("[Auth] Enrolled endpoint '{}' with per-agent bearer credential", config.agent_id);
-                }
-                Ok(None) => println!("[Auth] Endpoint '{}' registered without new token", config.agent_id),
-                Err(e) => eprintln!("[Auth] Deferred endpoint enrollment (offline/non-fatal): {e}"),
-            }
-        }
-    }
 
     // 6. Initialize all telemetry collectors + sensor health reporter
     let collectors: Vec<Arc<dyn Collector>> = vec![
@@ -1572,7 +1620,9 @@ async fn run_sensor_runtime(
         Arc::new(SensorHealthCollector::new()),
     ];
 
-    let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(config.snapshot_interval_secs)));
+    let state_cache = Arc::new(AsyncMutex::new(TelemetryStateCache::new(
+        config.snapshot_interval_secs,
+    )));
     let (sender_tx, sender_rx) = mpsc::channel::<SenderCommand>(4);
     let window = Arc::new(Mutex::new(ServiceWindow {
         open: open_window,
@@ -1581,16 +1631,27 @@ async fn run_sensor_runtime(
         spooler: spooler.clone(),
         sender: sender_tx.clone(),
     }));
-    health::signals().start(chrono::Utc::now().timestamp_millis(), config.collection_interval_secs);
-    let status_provider = HostStatusProvider { local_ip, config_version: active_policy_version };
+    health::signals().start(
+        chrono::Utc::now().timestamp_millis(),
+        config.collection_interval_secs,
+    );
+    let status_provider = HostStatusProvider {
+        local_ip,
+        config_version: active_policy_version,
+    };
     let mut cpu_tracker = CpuTracker::new();
     let sender_handle = if once_mode {
         drop(sender_rx);
         None
     } else {
         Some(tokio::spawn(run_unified_sender_loop(
-            Arc::new(config.clone()), spooler.clone(), transport.clone(), state_cache.clone(),
-            status_provider.clone(), None, sender_rx,
+            Arc::new(config.clone()),
+            spooler.clone(),
+            transport.clone(),
+            state_cache.clone(),
+            status_provider.clone(),
+            None,
+            sender_rx,
             move || (cpu_tracker.get_cpu_percent(), get_process_memory_mb()),
         )))
     };
@@ -1627,7 +1688,8 @@ async fn run_sensor_runtime(
     let sample_secs = config.collection_interval_secs.max(1);
     let mut sample = tokio::time::interval(Duration::from_secs(sample_secs));
     sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut checkpoint = tokio::time::interval(Duration::from_secs(config.checkpoint_interval_secs.max(1)));
+    let mut checkpoint =
+        tokio::time::interval(Duration::from_secs(config.checkpoint_interval_secs.max(1)));
     checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut broker_supervisor_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(10),
@@ -1647,14 +1709,18 @@ async fn run_sensor_runtime(
             break;
         }
         if cycle_failures >= MAX_CONSECUTIVE_FAILURES {
-            fatal = Some(format!("{cycle_failures} consecutive collection cycles failed"));
+            fatal = Some(format!(
+                "{cycle_failures} consecutive collection cycles failed"
+            ));
             break;
         }
         let bounds = lock_window(&window).active_mut().bounds;
         let now_ms = chrono::Utc::now().timestamp_millis();
         if now_ms >= bounds.end_unix_ms {
             if !cycles.is_empty() {
-                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window).await {
+                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window)
+                    .await
+                {
                     break;
                 }
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
@@ -1671,7 +1737,9 @@ async fn run_sensor_runtime(
                 }
                 let ctx = cycle_ctx.clone();
                 cycles.spawn_blocking(move || collect_cycle(&ctx, inv_mem_due));
-                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window).await {
+                if !wait_for_cycles(&mut cycles, &mut shutdown_rx, &mut cycle_failures, &window)
+                    .await
+                {
                     break;
                 }
                 last_cycle_done_ms = chrono::Utc::now().timestamp_millis();
@@ -1753,7 +1821,9 @@ async fn run_sensor_runtime(
     .await;
     if drained.is_err() {
         eprintln!("[Collector] Collection still running at shutdown; saving the window without it");
-        lock_window(&window).open.add_gap_reason("shutdown_during_collection");
+        lock_window(&window)
+            .open
+            .add_gap_reason("shutdown_during_collection");
     }
     store_ioa_alerts(&cycle_ctx);
     flush_events(&cycle_ctx);
@@ -1780,9 +1850,16 @@ async fn run_sensor_runtime(
         .await;
     } else {
         let mut cpu = CpuTracker::new();
-        execute_scheduled_slot(&config, &spooler, &transport, &state_cache,
-            &mut SenderRuntimeState::new(), &status_provider,
-            || (cpu.get_cpu_percent(), get_process_memory_mb())).await;
+        execute_scheduled_slot(
+            &config,
+            &spooler,
+            &transport,
+            &state_cache,
+            &mut SenderRuntimeState::new(),
+            &status_provider,
+            || (cpu.get_cpu_percent(), get_process_memory_mb()),
+        )
+        .await;
     }
     if once_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1832,15 +1909,36 @@ mod tests {
         assert!(resp.get("scm_managed").and_then(|v| v.as_bool()).is_some());
         assert!(resp.get("health").and_then(|v| v.as_str()).is_some());
         assert!(resp.get("etw_active").and_then(|v| v.as_bool()).is_some());
-        assert_eq!(resp["keystroke_biometrics_enabled"], serde_json::json!(true));
+        assert_eq!(
+            resp["keystroke_biometrics_enabled"],
+            serde_json::json!(true)
+        );
 
         // Additive broker supervision keys
-        assert!(resp.get("service_session_id").and_then(|v| v.as_u64()).is_some());
-        assert!(resp.get("active_interactive_sessions").and_then(|v| v.as_array()).is_some());
-        assert!(resp.get("running_broker_sessions").and_then(|v| v.as_array()).is_some());
-        assert!(resp.get("connected_broker_sessions").and_then(|v| v.as_array()).is_some());
-        assert!(resp.get("session_zero_broker_pids").and_then(|v| v.as_array()).is_some());
-        assert!(resp.get("supervisor_privilege_unavailable").and_then(|v| v.as_bool()).is_some());
+        assert!(resp
+            .get("service_session_id")
+            .and_then(|v| v.as_u64())
+            .is_some());
+        assert!(resp
+            .get("active_interactive_sessions")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert!(resp
+            .get("running_broker_sessions")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert!(resp
+            .get("connected_broker_sessions")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert!(resp
+            .get("session_zero_broker_pids")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert!(resp
+            .get("supervisor_privilege_unavailable")
+            .and_then(|v| v.as_bool())
+            .is_some());
         assert!(resp.get("broker_supervisor_error").is_some());
     }
 
@@ -1903,7 +2001,9 @@ mod tests {
         let summary = format_once_collector_summary(&result);
         assert!(summary.starts_with("print-monitor: status=unsupported success=false exact=false partial=false elevated=false coverage=unsupported"));
         assert!(summary.contains("reason=PrintService/Operational channel disabled"));
-        assert!(summary.contains("error=UnsupportedSource:PrintService/Operational channel disabled"));
+        assert!(
+            summary.contains("error=UnsupportedSource:PrintService/Operational channel disabled")
+        );
     }
 
     #[test]
@@ -1947,7 +2047,8 @@ mod tests {
         );
         let summary = format_once_collector_summary(&result);
         assert!(summary.contains("print-monitor: status=success success=true exact=false partial=true elevated=false coverage=unavailable"));
-        assert!(summary.contains("availability_reason=Microsoft-Windows-PrintService/Operational disabled"));
+        assert!(summary
+            .contains("availability_reason=Microsoft-Windows-PrintService/Operational disabled"));
     }
 
     #[test]

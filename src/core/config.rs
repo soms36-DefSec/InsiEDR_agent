@@ -1,9 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, RwLock};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,7 +161,8 @@ const SECRET_FIELDS: [&str; 3] = ["aes_key_base64", "agent_token", "enrollment_t
 const SEALED_PREFIX: &str = "dpapi:";
 
 fn seal_secret(plain: &str) -> Result<String, String> {
-    let sealed = crate::crypto::dpapi::dpapi_protect(plain.as_bytes()).map_err(|e| e.to_string())?;
+    let sealed =
+        crate::crypto::dpapi::dpapi_protect(plain.as_bytes()).map_err(|e| e.to_string())?;
     Ok(format!("{SEALED_PREFIX}{}", STANDARD.encode(sealed)))
 }
 
@@ -178,7 +179,10 @@ fn unseal_secret(value: &str) -> Result<String, String> {
 /// True for a base64 value that decodes to a 32-byte key.
 pub fn is_valid_aes_key(b64: &str) -> bool {
     let b64 = b64.trim();
-    URL_SAFE.decode(b64).or_else(|_| STANDARD.decode(b64)).is_ok_and(|key| key.len() == 32)
+    URL_SAFE
+        .decode(b64)
+        .or_else(|_| STANDARD.decode(b64))
+        .is_ok_and(|key| key.len() == 32)
 }
 
 impl AgentConfig {
@@ -218,7 +222,9 @@ impl AgentConfig {
                 env::var("INSIEDR_CONFIG_PATH").ok().map(PathBuf::from),
                 Some(PathBuf::from(r"C:\ProgramData\InsiEDR\agent_config.json")),
                 Some(PathBuf::from("agent_config.json")),
-                env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("agent_config.json"))),
+                env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("agent_config.json"))),
                 Some(PathBuf::from(r"C:\Program Files\InsiEDR\agent_config.json")),
             ]
         };
@@ -255,116 +261,201 @@ impl AgentConfig {
         let is_test = allow_test_fallback
             || cfg!(test)
             || (cfg!(debug_assertions)
-                && env::var("INSIEDR_TEST_MODE").map(|v| {
-                    let v_trim = v.trim().to_lowercase();
-                    v_trim == "1" || v_trim == "true" || v_trim == "yes"
-                }).unwrap_or(false));
+                && env::var("INSIEDR_TEST_MODE")
+                    .map(|v| {
+                        let v_trim = v.trim().to_lowercase();
+                        v_trim == "1" || v_trim == "true" || v_trim == "yes"
+                    })
+                    .unwrap_or(false));
 
         let agent_id = resolve_agent_id(file_cfg.agent_id.as_deref(), &hostname);
 
-        let server_url = file_cfg.server_url
+        let server_url = file_cfg
+            .server_url
             .or_else(|| env::var("INSIEDR_SERVER_URL").ok())
             .unwrap_or_else(|| "http://127.0.0.1:5000".to_string());
 
-        let crypto_scheme = file_cfg.crypto_scheme
+        let crypto_scheme = file_cfg
+            .crypto_scheme
             .or_else(|| env::var("INSIEDR_CRYPTO_SCHEME").ok())
             .unwrap_or_else(|| "aes-256-gcm".to_string());
 
-        let key_id = file_cfg.key_id
+        let key_id = file_cfg
+            .key_id
             .or_else(|| env::var("INSIEDR_KEY_ID").ok())
             .unwrap_or_else(|| "default".to_string());
 
-        let heartbeat_interval_secs = file_cfg.heartbeat_interval_secs
-            .or_else(|| env::var("INSIEDR_HEARTBEAT_SECS").ok().and_then(|s| s.parse().ok()))
+        let heartbeat_interval_secs = file_cfg
+            .heartbeat_interval_secs
+            .or_else(|| {
+                env::var("INSIEDR_HEARTBEAT_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(60);
 
-        let collection_interval_secs = file_cfg.collection_interval_secs
-            .or_else(|| env::var("INSIEDR_COLLECTION_SECS").ok().and_then(|s| s.parse().ok()))
+        let collection_interval_secs = file_cfg
+            .collection_interval_secs
+            .or_else(|| {
+                env::var("INSIEDR_COLLECTION_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .or(file_cfg.heartbeat_interval_secs)
             .unwrap_or(60);
 
-        let spool_db_path = file_cfg.spool_db_path
+        let spool_db_path = file_cfg
+            .spool_db_path
             .or_else(|| env::var("INSIEDR_SPOOL_DB_PATH").ok())
             .unwrap_or_else(|| "spool.db".to_string());
 
-        let snapshot_interval_secs = file_cfg.snapshot_interval_secs
-            .or_else(|| env::var("INSIEDR_SNAPSHOT_SECS").ok().and_then(|s| s.parse().ok()))
+        let snapshot_interval_secs = file_cfg
+            .snapshot_interval_secs
+            .or_else(|| {
+                env::var("INSIEDR_SNAPSHOT_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .filter(|seconds| *seconds > 0)
             .unwrap_or(crate::core::state_cache::DEFAULT_SNAPSHOT_INTERVAL_SECS);
 
-        let telemetry_optimization_enabled = file_cfg.telemetry_optimization_enabled
-            .or_else(|| env::var("INSIEDR_TELEMETRY_OPTIMIZATION").ok().and_then(|s| s.parse().ok()))
+        let telemetry_optimization_enabled = file_cfg
+            .telemetry_optimization_enabled
+            .or_else(|| {
+                env::var("INSIEDR_TELEMETRY_OPTIMIZATION")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(true);
 
         // Autonomous containment defaults to false (Audit / Dry-Run Mode) to prevent false-positive lockouts
-        let autonomous_containment_enabled = file_cfg.autonomous_containment_enabled
-            .or_else(|| env::var("INSIEDR_AUTONOMOUS_CONTAINMENT").ok().and_then(|s| s.parse().ok()))
+        let autonomous_containment_enabled = file_cfg
+            .autonomous_containment_enabled
+            .or_else(|| {
+                env::var("INSIEDR_AUTONOMOUS_CONTAINMENT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(false);
 
-        let agent_token = file_cfg.agent_token
+        let agent_token = file_cfg
+            .agent_token
             .or_else(|| env::var("INSIEDR_AGENT_TOKEN").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let enrollment_token = file_cfg.enrollment_token
+        let enrollment_token = file_cfg
+            .enrollment_token
             .or_else(|| env::var("INSIEDR_ENROLLMENT_TOKEN").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let use_batch_ingest = file_cfg.use_batch_ingest
-            .or_else(|| env::var("INSIEDR_USE_BATCH_INGEST").ok().map(|s| {
-                let low = s.trim().to_ascii_lowercase();
-                low == "1" || low == "true" || low == "yes"
-            }))
+        let use_batch_ingest = file_cfg
+            .use_batch_ingest
+            .or_else(|| {
+                env::var("INSIEDR_USE_BATCH_INGEST").ok().map(|s| {
+                    let low = s.trim().to_ascii_lowercase();
+                    low == "1" || low == "true" || low == "yes"
+                })
+            })
             .unwrap_or(true);
 
-        let batch_max_events = file_cfg.batch_max_events
-            .or_else(|| env::var("INSIEDR_BATCH_MAX_EVENTS").ok().and_then(|s| s.parse().ok()))
+        let batch_max_events = file_cfg
+            .batch_max_events
+            .or_else(|| {
+                env::var("INSIEDR_BATCH_MAX_EVENTS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(500)
             .clamp(1, 1000);
 
-        let batch_max_uncompressed_bytes = file_cfg.batch_max_uncompressed_bytes
-            .or_else(|| env::var("INSIEDR_BATCH_MAX_BYTES").ok().and_then(|s| s.parse().ok()))
+        let batch_max_uncompressed_bytes = file_cfg
+            .batch_max_uncompressed_bytes
+            .or_else(|| {
+                env::var("INSIEDR_BATCH_MAX_BYTES")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(1_048_576)
             .clamp(4096, 8 * 1024 * 1024);
 
-        let batch_flush_interval_ms = file_cfg.batch_flush_interval_ms
-            .or_else(|| env::var("INSIEDR_BATCH_FLUSH_MS").ok().and_then(|s| s.parse().ok()))
+        let batch_flush_interval_ms = file_cfg
+            .batch_flush_interval_ms
+            .or_else(|| {
+                env::var("INSIEDR_BATCH_FLUSH_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(5000)
             .clamp(100, 300_000);
 
-        let batch_flush_jitter_ms = file_cfg.batch_flush_jitter_ms
-            .or_else(|| env::var("INSIEDR_BATCH_JITTER_MS").ok().and_then(|s| s.parse().ok()))
+        let batch_flush_jitter_ms = file_cfg
+            .batch_flush_jitter_ms
+            .or_else(|| {
+                env::var("INSIEDR_BATCH_JITTER_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(2000)
             .min(30_000);
 
-        let compression_level = file_cfg.compression_level
-            .or_else(|| env::var("INSIEDR_ZSTD_LEVEL").ok().and_then(|s| s.parse().ok()))
+        let compression_level = file_cfg
+            .compression_level
+            .or_else(|| {
+                env::var("INSIEDR_ZSTD_LEVEL")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(3)
             .clamp(1, 19);
 
-        let spool_max_size_mb = file_cfg.spool_max_size_mb
-            .or_else(|| env::var("INSIEDR_SPOOL_MAX_MB").ok().and_then(|s| s.parse().ok()))
+        let spool_max_size_mb = file_cfg
+            .spool_max_size_mb
+            .or_else(|| {
+                env::var("INSIEDR_SPOOL_MAX_MB")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(512)
             .max(1);
 
-        let spool_high_watermark_percent = file_cfg.spool_high_watermark_percent.unwrap_or(75).clamp(10, 95);
-        let spool_critical_watermark_percent = file_cfg.spool_critical_watermark_percent
+        let spool_high_watermark_percent = file_cfg
+            .spool_high_watermark_percent
+            .unwrap_or(75)
+            .clamp(10, 95);
+        let spool_critical_watermark_percent = file_cfg
+            .spool_critical_watermark_percent
             .unwrap_or(90)
             .clamp(spool_high_watermark_percent, 99);
 
-        let window_interval_secs = file_cfg.window_interval_secs
-            .or_else(|| env::var("INSIEDR_WINDOW_SECS").ok().and_then(|s| s.parse().ok()))
+        let window_interval_secs = file_cfg
+            .window_interval_secs
+            .or_else(|| {
+                env::var("INSIEDR_WINDOW_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(crate::core::window::WINDOW_DURATION_SECS as u64)
             .clamp(60, 3600);
 
-        let checkpoint_interval_secs = file_cfg.checkpoint_interval_secs
-            .or_else(|| env::var("INSIEDR_CHECKPOINT_SECS").ok().and_then(|s| s.parse().ok()))
+        let checkpoint_interval_secs = file_cfg
+            .checkpoint_interval_secs
+            .or_else(|| {
+                env::var("INSIEDR_CHECKPOINT_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(crate::core::window::DEFAULT_CHECKPOINT_INTERVAL_SECS)
             .clamp(1, 60);
 
-        let receipt_retention_hours = file_cfg.receipt_retention_hours
-            .or_else(|| env::var("INSIEDR_RECEIPT_RETENTION_HOURS").ok().and_then(|s| s.parse().ok()))
+        let receipt_retention_hours = file_cfg
+            .receipt_retention_hours
+            .or_else(|| {
+                env::var("INSIEDR_RECEIPT_RETENTION_HOURS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(48)
             .clamp(24, 720);
 
@@ -398,13 +489,21 @@ impl AgentConfig {
 
         let recovery_pack_max_windows = file_cfg
             .recovery_pack_max_windows
-            .or_else(|| env::var("INSIEDR_RECOVERY_MAX_WINDOWS").ok().and_then(|s| s.parse().ok()))
+            .or_else(|| {
+                env::var("INSIEDR_RECOVERY_MAX_WINDOWS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(9)
             .clamp(1, 9);
 
         let critical_lane_min_interval_ms = file_cfg
             .critical_lane_min_interval_ms
-            .or_else(|| env::var("INSIEDR_CRITICAL_MIN_INTERVAL_MS").ok().and_then(|s| s.parse().ok()))
+            .or_else(|| {
+                env::var("INSIEDR_CRITICAL_MIN_INTERVAL_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(5000)
             .clamp(100, 60_000);
 
@@ -493,17 +592,22 @@ impl AgentConfig {
             .filter(|s| !s.is_empty());
 
         // Parse AES Key: strictly required in production
-        let b64_candidate = file_cfg.aes_key_base64
+        let b64_candidate = file_cfg
+            .aes_key_base64
             .or_else(|| env::var("INSIEDR_AES_KEY_BASE64").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
         let aes_key_bytes = if let Some(b64_str) = b64_candidate {
-            let decoded = URL_SAFE.decode(b64_str.trim())
+            let decoded = URL_SAFE
+                .decode(b64_str.trim())
                 .or_else(|_| STANDARD.decode(b64_str.trim()))
                 .map_err(|e| format!("Invalid base64 encoding in aes_key_base64: {e}"))?;
             if decoded.len() != 32 {
-                return Err(format!("Invalid AES-256 key length: expected 32 bytes, got {}", decoded.len()));
+                return Err(format!(
+                    "Invalid AES-256 key length: expected 32 bytes, got {}",
+                    decoded.len()
+                ));
             }
             decoded
         } else if is_test {
@@ -513,21 +617,28 @@ impl AgentConfig {
         };
 
         // Parse HPKE Server Public Key
-        let hpke_b64_candidate = file_cfg.hpke_server_pub_base64
+        let hpke_b64_candidate = file_cfg
+            .hpke_server_pub_base64
             .or_else(|| env::var("INSIEDR_HPKE_SERVER_PUB_BASE64").ok());
 
         let hpke_server_pub_bytes = if let Some(b64_str) = hpke_b64_candidate {
-            let decoded = URL_SAFE.decode(b64_str.trim())
+            let decoded = URL_SAFE
+                .decode(b64_str.trim())
                 .or_else(|_| STANDARD.decode(b64_str.trim()))
                 .map_err(|e| format!("Invalid base64 encoding in hpke_server_pub_base64: {e}"))?;
             if decoded.len() != 32 {
-                return Err(format!("Invalid HPKE public key length: expected 32 bytes, got {}", decoded.len()));
+                return Err(format!(
+                    "Invalid HPKE public key length: expected 32 bytes, got {}",
+                    decoded.len()
+                ));
             }
             decoded
         } else if is_test || crypto_scheme != "hpke" {
             vec![0x42; 32]
         } else {
-            return Err("Missing required 'hpke_server_pub_base64' for HPKE crypto scheme.".to_string());
+            return Err(
+                "Missing required 'hpke_server_pub_base64' for HPKE crypto scheme.".to_string(),
+            );
         };
 
         Ok(Self {
@@ -591,9 +702,13 @@ impl AgentConfig {
     }
 
     /// Encrypts (`seal`) or decrypts the secrets in a configuration file. Returns how many changed.
-    pub fn convert_secrets_on_disk(config_path: &std::path::Path, seal: bool) -> Result<usize, String> {
+    pub fn convert_secrets_on_disk(
+        config_path: &std::path::Path,
+        seal: bool,
+    ) -> Result<usize, String> {
         let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        let raw = fs::read_to_string(config_path).map_err(|e| format!("Cannot read configuration: {e}"))?;
+        let raw = fs::read_to_string(config_path)
+            .map_err(|e| format!("Cannot read configuration: {e}"))?;
         // A generic value keeps settings this version does not know.
         let mut json: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("Cannot parse configuration: {e}"))?;
@@ -605,7 +720,11 @@ impl AgentConfig {
             if value.trim().is_empty() || value.trim().starts_with(SEALED_PREFIX) == seal {
                 continue;
             }
-            json[field] = serde_json::Value::String(if seal { seal_secret(&value)? } else { unseal_secret(&value)? });
+            json[field] = serde_json::Value::String(if seal {
+                seal_secret(&value)?
+            } else {
+                unseal_secret(&value)?
+            });
             changed += 1;
         }
         if changed > 0 {
@@ -618,7 +737,8 @@ impl AgentConfig {
             // Left by an earlier credential rotation, with the same secrets in plain text.
             let backup = config_path.with_extension("json.lkg.bak");
             if fs::read_to_string(&backup).is_ok_and(|text| !text.contains(SEALED_PREFIX)) {
-                fs::remove_file(&backup).map_err(|e| format!("Cannot remove the old plain-text backup: {e}"))?;
+                fs::remove_file(&backup)
+                    .map_err(|e| format!("Cannot remove the old plain-text backup: {e}"))?;
             }
         }
         Ok(changed)
@@ -671,11 +791,21 @@ impl AgentConfig {
     ) -> Result<(), String> {
         Self::mutate_config_file_atomically(config_path, "json.rot_tmp", |cfg_obj| {
             // New secrets are stored the way the file already stores them.
-            let sealed = [&cfg_obj.aes_key_base64, &cfg_obj.agent_token, &cfg_obj.enrollment_token]
-                .into_iter()
-                .flatten()
-                .any(|value| value.starts_with(SEALED_PREFIX));
-            let store = |plain: &str| if sealed { seal_secret(plain) } else { Ok(plain.to_string()) };
+            let sealed = [
+                &cfg_obj.aes_key_base64,
+                &cfg_obj.agent_token,
+                &cfg_obj.enrollment_token,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| value.starts_with(SEALED_PREFIX));
+            let store = |plain: &str| {
+                if sealed {
+                    seal_secret(plain)
+                } else {
+                    Ok(plain.to_string())
+                }
+            };
             if let Some(tok) = new_agent_token {
                 cfg_obj.agent_token = Some(store(tok)?);
             }
@@ -722,13 +852,17 @@ impl AgentConfig {
 pub fn resolve_agent_id(config_agent_id: Option<&str>, hostname: &str) -> String {
     match config_agent_id.map(str::trim) {
         None | Some("") | Some("AUTO") | Some("auto") | Some("AGENT-DEFAULT") => {
-            env::var("INSIEDR_AGENT_ID").ok().unwrap_or_else(|| format!("AGENT-{hostname}"))
+            env::var("INSIEDR_AGENT_ID")
+                .ok()
+                .unwrap_or_else(|| format!("AGENT-{hostname}"))
         }
-        Some(id) if id.contains("{hostname}") || id.contains("{computername}") => {
-            id.replace("{hostname}", hostname)
-              .replace("{computername}", hostname)
-        }
-        Some(stale) if stale.eq_ignore_ascii_case("AGENT-SANDY") && !hostname.eq_ignore_ascii_case("SANDY") => {
+        Some(id) if id.contains("{hostname}") || id.contains("{computername}") => id
+            .replace("{hostname}", hostname)
+            .replace("{computername}", hostname),
+        Some(stale)
+            if stale.eq_ignore_ascii_case("AGENT-SANDY")
+                && !hostname.eq_ignore_ascii_case("SANDY") =>
+        {
             println!("[Config] Notice: Overriding stale template agent_id '{stale}' with actual machine 'AGENT-{hostname}'");
             format!("AGENT-{hostname}")
         }
@@ -761,7 +895,9 @@ mod tests {
             ..Default::default()
         };
         // Decoding invalid base64 or length != 32 must return error
-        let decoded = URL_SAFE.decode("invalid-short-key").or_else(|_| STANDARD.decode("invalid-short-key"));
+        let decoded = URL_SAFE
+            .decode("invalid-short-key")
+            .or_else(|_| STANDARD.decode("invalid-short-key"));
         assert!(decoded.is_err() || decoded.unwrap().len() != 32);
     }
 
@@ -775,16 +911,31 @@ mod tests {
         assert_eq!(resolve_agent_id(None, hostname), "AGENT-DATASL-173");
 
         // Template replacement resolves
-        assert_eq!(resolve_agent_id(Some("SEC-{hostname}"), hostname), "SEC-DATASL-173");
-        assert_eq!(resolve_agent_id(Some("EDR-{computername}-NODE"), hostname), "EDR-DATASL-173-NODE");
+        assert_eq!(
+            resolve_agent_id(Some("SEC-{hostname}"), hostname),
+            "SEC-DATASL-173"
+        );
+        assert_eq!(
+            resolve_agent_id(Some("EDR-{computername}-NODE"), hostname),
+            "EDR-DATASL-173-NODE"
+        );
 
         // Stale AGENT-SANDY template on a non-SANDY host is auto-corrected
-        assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "DATASL-173"), "AGENT-DATASL-173");
+        assert_eq!(
+            resolve_agent_id(Some("AGENT-SANDY"), "DATASL-173"),
+            "AGENT-DATASL-173"
+        );
         // But on the actual SANDY host, AGENT-SANDY is preserved
-        assert_eq!(resolve_agent_id(Some("AGENT-SANDY"), "SANDY"), "AGENT-SANDY");
+        assert_eq!(
+            resolve_agent_id(Some("AGENT-SANDY"), "SANDY"),
+            "AGENT-SANDY"
+        );
 
         // Explicit custom id is preserved
-        assert_eq!(resolve_agent_id(Some("CUSTOM-ID-42"), hostname), "CUSTOM-ID-42");
+        assert_eq!(
+            resolve_agent_id(Some("CUSTOM-ID-42"), hostname),
+            "CUSTOM-ID-42"
+        );
     }
 
     #[test]
@@ -797,15 +948,22 @@ mod tests {
     #[test]
     fn test_autonomous_containment_default_false() {
         let cfg = AgentConfig::test_default();
-        assert!(!cfg.autonomous_containment_enabled, "Autonomous containment must default to false (Audit mode)");
+        assert!(
+            !cfg.autonomous_containment_enabled,
+            "Autonomous containment must default to false (Audit mode)"
+        );
     }
 
     #[test]
     fn test_keystroke_biometrics_default_true_and_explicit_false_override() {
         let cfg = AgentConfig::test_default();
-        assert!(cfg.keystroke_biometrics_enabled, "Keystroke biometrics must default to true");
+        assert!(
+            cfg.keystroke_biometrics_enabled,
+            "Keystroke biometrics must default to true"
+        );
 
-        let parsed: ConfigFile = serde_json::from_str(r#"{"keystroke_biometrics_enabled": false}"#).unwrap();
+        let parsed: ConfigFile =
+            serde_json::from_str(r#"{"keystroke_biometrics_enabled": false}"#).unwrap();
         assert_eq!(parsed.keystroke_biometrics_enabled, Some(false));
     }
 
@@ -818,4 +976,3 @@ mod tests {
         assert_eq!(cfg.critical_lane_min_interval_ms, 5000);
     }
 }
-

@@ -6,9 +6,29 @@ use insiedr_core::collectors::keystroke_biometrics::{
 };
 use insiedr_core::core::ipc::{NamedPipeClient, IPC_PIPE_NAME};
 use insiedr_core::core::session::{get_current_process_session_id, get_session_username};
+use std::fs::{create_dir_all, OpenOptions};
+use std::io::Write;
 use std::mem;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn broker_log(msg: &str) {
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let line = format!("[{ts}] {msg}\n");
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("InsiEDR");
+        let _ = create_dir_all(&dir);
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("broker.log"))
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    println!("{msg}");
+}
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -73,10 +93,10 @@ fn refresh_keystroke_policy_and_hook(
 ) {
     if let Some(pol) = query_keystroke_policy_once() {
         if pol != *keystrokes_enabled {
-            println!(
+            broker_log(&format!(
                 "[Broker] Keystroke biometrics policy updated: {} -> {}",
                 *keystrokes_enabled, pol
-            );
+            ));
             *keystrokes_enabled = pol;
             set_runtime_keystroke_policy_enabled(*keystrokes_enabled);
             if !*keystrokes_enabled {
@@ -92,10 +112,10 @@ fn refresh_keystroke_policy_and_hook(
     }
     if *keystrokes_enabled && !*hook_started {
         *hook_started = start_keystroke_hook();
-        println!(
+        broker_log(&format!(
             "[Broker] Low-level keyboard hook installation status: {}",
             *hook_started
-        );
+        ));
     }
 }
 
@@ -169,16 +189,18 @@ fn main() {
     let mut hook_started = false;
     set_runtime_keystroke_policy_enabled(keystrokes_enabled);
 
-    println!(
+    broker_log(&format!(
         "[Broker] Running in interactive session {} for user: {} (keystroke_biometrics={})",
         session_id, username, keystrokes_enabled
-    );
+    ));
 
     if keystrokes_enabled {
         hook_started = start_keystroke_hook();
-        println!("[Broker] Low-level keyboard hook installation status: {hook_started}");
+        broker_log(&format!(
+            "[Broker] Low-level keyboard hook installation status: {hook_started}"
+        ));
     } else {
-        println!("[Broker] Keystroke biometrics awaiting service policy or disabled");
+        broker_log("[Broker] Keystroke biometrics awaiting service policy or disabled");
     }
 
     let state_arc = get_or_init_state();
@@ -191,7 +213,9 @@ fn main() {
 
         match NamedPipeClient::connect(IPC_PIPE_NAME) {
             Ok(client) => {
-                println!("[Broker] Connected to InsiEDR Service IPC Pipe: {IPC_PIPE_NAME}");
+                broker_log(&format!(
+                    "[Broker] Connected to InsiEDR Service IPC Pipe: {IPC_PIPE_NAME}"
+                ));
 
                 loop {
                     policy_check_ticks = policy_check_ticks.wrapping_add(1);
@@ -276,6 +300,7 @@ fn main() {
                             }
                         };
                         if !pairs.is_empty() {
+                            let pair_count = pairs.len();
                             let payload = serde_json::json!({
                                 "source": "insiedr-broker-keystrokes",
                                 "session_id": session_id,
@@ -284,11 +309,20 @@ fn main() {
                                 "backspace_count": backspace_count,
                                 "total_keys": total_keys,
                             });
-                            if client
+                            match client
                                 .send_message(&serde_json::to_vec(&payload).unwrap_or_default())
-                                .is_err()
                             {
-                                break;
+                                Ok(()) => {
+                                    broker_log(&format!(
+                                        "[Broker] Sent {pair_count} keystroke pairs (backspaces={backspace_count}, total_keys={total_keys})"
+                                    ));
+                                }
+                                Err(e) => {
+                                    broker_log(&format!(
+                                        "[Broker] Failed to send {pair_count} keystroke pairs: {e}"
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -296,7 +330,10 @@ fn main() {
                     thread::sleep(Duration::from_secs(2));
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                broker_log(&format!(
+                    "[Broker] Named pipe connect failed: {e}"
+                ));
                 thread::sleep(Duration::from_secs(5));
             }
         }
@@ -310,7 +347,10 @@ mod tests {
 
     #[test]
     fn classify_mutex_result_handles_success_already_exists_and_access_denied() {
-        assert_eq!(classify_mutex_result(true, 0), MutexAcquireOutcome::Acquired);
+        assert_eq!(
+            classify_mutex_result(true, 0),
+            MutexAcquireOutcome::Acquired
+        );
         assert_eq!(
             classify_mutex_result(true, ERROR_ALREADY_EXISTS.0),
             MutexAcquireOutcome::AlreadyExists

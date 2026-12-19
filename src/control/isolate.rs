@@ -76,7 +76,13 @@ pub fn schedule_auto_rollback(timeout_secs: u64) {
 /// which would leave the PC cut off for good.
 pub fn resume_after_restart() {
     let isolated = Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=InsiEDR_Isolation_AllowServer"])
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=InsiEDR_Isolation_AllowServer",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|out| out.status.success());
@@ -103,7 +109,9 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
             .ok()
             .and_then(|mut addrs| addrs.next())
             .map(|sa| sa.ip().to_string())
-            .ok_or_else(|| format!("Cannot resolve server '{target_ip}'; isolating now would cut it off too"))?
+            .ok_or_else(|| {
+                format!("Cannot resolve server '{target_ip}'; isolating now would cut it off too")
+            })?
     };
 
     // 1. Delete prior isolation rules if present
@@ -119,40 +127,117 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
     ];
     for rule in rules {
         let _ = Command::new("netsh")
-            .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule}"),
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
 
     // 2. Add Allow Rules for InsiEDR C2 server (Outbound + Inbound)
     run_netsh(&[
-        "advfirewall", "firewall", "add", "rule",
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
         "name=InsiEDR_Isolation_AllowServer",
-        "dir=out", "action=allow", "enable=yes",
+        "dir=out",
+        "action=allow",
+        "enable=yes",
         &format!("remoteip={resolved_ip}"),
-    ]).map_err(|e| format!("Failed adding outbound server allow rule: {e}"))?;
+    ])
+    .map_err(|e| format!("Failed adding outbound server allow rule: {e}"))?;
 
     run_netsh(&[
-        "advfirewall", "firewall", "add", "rule",
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
         "name=InsiEDR_Isolation_AllowServer_In",
-        "dir=in", "action=allow", "enable=yes",
+        "dir=in",
+        "action=allow",
+        "enable=yes",
         &format!("remoteip={resolved_ip}"),
-    ]).map_err(|e| format!("Failed adding inbound server allow rule: {e}"))?;
+    ])
+    .map_err(|e| format!("Failed adding inbound server allow rule: {e}"))?;
 
     // 3. Add Essential Network Rules (DHCP lease preservation + DNS resolution)
     for args in [
-        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDHCP_Out", "dir=out", "action=allow", "protocol=UDP", "remoteport=67,68", "enable=yes"][..],
-        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDHCP_In", "dir=in", "action=allow", "protocol=UDP", "localport=67,68", "enable=yes"][..],
-        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowDNS_Out", "dir=out", "action=allow", "protocol=UDP", "remoteport=53", "enable=yes"][..],
-        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowLoopback_Out", "dir=out", "action=allow", "remoteip=127.0.0.1", "enable=yes"][..],
-        &["advfirewall", "firewall", "add", "rule", "name=InsiEDR_Isolation_AllowLoopback_In", "dir=in", "action=allow", "remoteip=127.0.0.1", "enable=yes"][..],
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=InsiEDR_Isolation_AllowDHCP_Out",
+            "dir=out",
+            "action=allow",
+            "protocol=UDP",
+            "remoteport=67,68",
+            "enable=yes",
+        ][..],
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=InsiEDR_Isolation_AllowDHCP_In",
+            "dir=in",
+            "action=allow",
+            "protocol=UDP",
+            "localport=67,68",
+            "enable=yes",
+        ][..],
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=InsiEDR_Isolation_AllowDNS_Out",
+            "dir=out",
+            "action=allow",
+            "protocol=UDP",
+            "remoteport=53",
+            "enable=yes",
+        ][..],
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=InsiEDR_Isolation_AllowLoopback_Out",
+            "dir=out",
+            "action=allow",
+            "remoteip=127.0.0.1",
+            "enable=yes",
+        ][..],
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=InsiEDR_Isolation_AllowLoopback_In",
+            "dir=in",
+            "action=allow",
+            "remoteip=127.0.0.1",
+            "enable=yes",
+        ][..],
     ] {
         run_netsh(args).map_err(|e| format!("Failed adding essential isolation rule: {e}"))?;
     }
 
     // 4. Set outbound policy to Block (default drop) across all firewall profiles
-    run_netsh(&["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"])
-        .map_err(|e| format!("Failed to set isolation firewall policy: {e}"))?;
+    run_netsh(&[
+        "advfirewall",
+        "set",
+        "allprofiles",
+        "firewallpolicy",
+        "blockinbound,blockoutbound",
+    ])
+    .map_err(|e| format!("Failed to set isolation firewall policy: {e}"))?;
 
     ISOLATION_ACTIVE.store(true, Ordering::SeqCst);
     // Schedule 10-minute (600s) fail-safe rollback to prevent permanent lockout
@@ -164,8 +249,14 @@ pub fn isolate_host(server_target: &str) -> Result<(), String> {
 /// Restores normal network connectivity by removing isolation rules and restoring default outbound policy.
 pub fn unisolate_host() -> Result<(), String> {
     // 1. Restore standard Windows firewall policy (block inbound, allow outbound)
-    run_netsh(&["advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"])
-        .map_err(|e| format!("Failed restoring default firewall policy: {e}"))?;
+    run_netsh(&[
+        "advfirewall",
+        "set",
+        "allprofiles",
+        "firewallpolicy",
+        "blockinbound,allowoutbound",
+    ])
+    .map_err(|e| format!("Failed restoring default firewall policy: {e}"))?;
     ISOLATION_ACTIVE.store(false, Ordering::SeqCst);
 
     // 2. Remove temporary isolation rules
@@ -180,7 +271,13 @@ pub fn unisolate_host() -> Result<(), String> {
         "InsiEDR_Isolation_BlockAll",
     ];
     for rule in rules {
-        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")]);
+        let _ = run_netsh(&[
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule}"),
+        ]);
     }
 
     Ok(())
@@ -192,8 +289,14 @@ mod tests {
 
     #[test]
     fn test_extract_ip_or_host() {
-        assert_eq!(extract_ip_or_host("http://192.168.1.50:8080/api"), "192.168.1.50");
-        assert_eq!(extract_ip_or_host("https://edr.corp.internal:443"), "edr.corp.internal");
+        assert_eq!(
+            extract_ip_or_host("http://192.168.1.50:8080/api"),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            extract_ip_or_host("https://edr.corp.internal:443"),
+            "edr.corp.internal"
+        );
         assert_eq!(extract_ip_or_host("http://[::1]:5000/api"), "::1");
         assert_eq!(extract_ip_or_host("10.0.0.1"), "10.0.0.1");
         assert_eq!(extract_ip_or_host("127.0.0.1:9000"), "127.0.0.1");

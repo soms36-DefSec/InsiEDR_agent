@@ -108,7 +108,11 @@ impl Collector for ShortTermEdrCollector {
                     .filter(|s| !s.is_empty() && *s != "-")
                     .cloned();
                 // Field positions differ between 4624 (success) and 4625 (failure).
-                let type_index = if ev.event_id == EVENT_LOGON_SUCCESS { 8 } else { 10 };
+                let type_index = if ev.event_id == EVENT_LOGON_SUCCESS {
+                    8
+                } else {
+                    10
+                };
                 let logon_type = ev.strings.get(type_index).cloned();
                 ring.push_back(AuthSample {
                     time_unix: ev.time_generated,
@@ -131,7 +135,8 @@ impl Collector for ShortTermEdrCollector {
                     }
                     if age <= WINDOW_300S {
                         auth_300 += 1;
-                        unique_ws_300.insert(s.workstation.clone().unwrap_or_else(|| "local".to_string()));
+                        unique_ws_300
+                            .insert(s.workstation.clone().unwrap_or_else(|| "local".to_string()));
                     }
                     let hour = chrono::DateTime::from_timestamp(s.time_unix, 0)
                         .map(|d| d.with_timezone(&chrono::Local).hour() as i64)
@@ -200,7 +205,10 @@ mod tests {
         let res = collector.collect();
         assert_eq!(res.name, "short-Term_EDR_Feature");
         assert!(res.success);
-        assert!(res.metrics.get("edr_auth_events_per_minute_window").is_some());
+        assert!(res
+            .metrics
+            .get("edr_auth_events_per_minute_window")
+            .is_some());
         if res.metrics["security_log_status"] == "unavailable" {
             assert!(res.metrics["edr_auth_event_count_window"].is_null());
         }

@@ -47,7 +47,10 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             "hpke_server_pub",
             "Authorization:",
         ] {
-            if let Some(idx) = scrubbed.to_ascii_lowercase().find(&key_marker.to_ascii_lowercase()) {
+            if let Some(idx) = scrubbed
+                .to_ascii_lowercase()
+                .find(&key_marker.to_ascii_lowercase())
+            {
                 let prefix = &scrubbed[..idx + key_marker.len()];
                 scrubbed = format!("{prefix}: [REDACTED]");
             }
@@ -97,10 +100,7 @@ pub fn collect_redacted_diagnostics_with_spool(
         json!({"status": "unavailable"})
     };
 
-    let collector_manifest = CollectorId::ALL
-        .iter()
-        .map(|id| id.declaration())
-        .collect();
+    let collector_manifest = CollectorId::ALL.iter().map(|id| id.declaration()).collect();
 
     RedactedDiagnosticsBundle {
         generated_at: now,

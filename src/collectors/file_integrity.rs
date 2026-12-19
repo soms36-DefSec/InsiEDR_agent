@@ -17,7 +17,11 @@ const MAX_TRACKED_FILES: usize = 500;
 static PREV_FIM_HASHES: OnceLock<Mutex<FimBaseline>> = OnceLock::new();
 
 /// A file's own time if it falls between two scans, otherwise the scan time.
-fn change_time(time: std::io::Result<std::time::SystemTime>, previous_ms: i64, now: &str) -> String {
+fn change_time(
+    time: std::io::Result<std::time::SystemTime>,
+    previous_ms: i64,
+    now: &str,
+) -> String {
     time.ok()
         .map(chrono::DateTime::<chrono::Utc>::from)
         .filter(|t| t.timestamp_millis() >= previous_ms - 1_000 && *t <= chrono::Utc::now())
@@ -146,7 +150,8 @@ impl Collector for FileIntegrityCollector {
                         && curr_hashes.len() < MAX_TRACKED_FILES
                         && Path::new(path).exists()
                     {
-                        let hash = Self::hash_file(&PathBuf::from(path)).unwrap_or_else(|| old_hash.clone());
+                        let hash = Self::hash_file(&PathBuf::from(path))
+                            .unwrap_or_else(|| old_hash.clone());
                         curr_hashes.insert(path.clone(), hash);
                     }
                 }
@@ -156,7 +161,8 @@ impl Collector for FileIntegrityCollector {
                             let created = fs::metadata(path).and_then(|m| m.created());
                             // An older file that only now entered the listing is not new.
                             if created.as_ref().is_ok_and(|t| {
-                                chrono::DateTime::<chrono::Utc>::from(*t).timestamp_millis() < previous_ms - 1_000
+                                chrono::DateTime::<chrono::Utc>::from(*t).timestamp_millis()
+                                    < previous_ms - 1_000
                             }) {
                                 continue;
                             }

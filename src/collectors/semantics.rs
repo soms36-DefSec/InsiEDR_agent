@@ -61,7 +61,9 @@ pub fn has_security_events_id(id: Option<CollectorId>, result: &CollectorResult)
             active(metrics, "clipboard_changes") || active(metrics, "clipboard_copy_count")
         }
         Some(CollectorId::UsnMonitor) => active(metrics, "usn_records_captured"),
-        Some(CollectorId::Devices) => active(metrics, "transitions_count") || nonempty(metrics, "events"),
+        Some(CollectorId::Devices) => {
+            active(metrics, "transitions_count") || nonempty(metrics, "events")
+        }
         Some(CollectorId::DataMovement) => {
             active(metrics, "events_count")
                 || active(metrics, "attempted_transfers")

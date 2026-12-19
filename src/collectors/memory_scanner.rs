@@ -13,8 +13,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
-    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
 };
 use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
@@ -60,7 +60,8 @@ impl MemoryScannerCollector {
                 0x7FFEFFFF // Top of 32-bit/WOW64 user address space
             };
 
-            let exec_flags = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            let exec_flags =
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
             let mut scanned_regions = 0;
             // Cap scanning at 2000 regions per process to guarantee zero latency spike
@@ -96,13 +97,25 @@ impl MemoryScannerCollector {
                                 Some(&mut bytes_read),
                             );
 
-                            let has_mz = bytes_read >= 2 && peek_buf[0] == 0x4D && peek_buf[1] == 0x5A; // "MZ"
+                            let has_mz =
+                                bytes_read >= 2 && peek_buf[0] == 0x4D && peek_buf[1] == 0x5A; // "MZ"
                             let is_rwx = (mbi.Protect.0 & PAGE_EXECUTE_READWRITE.0) != 0;
 
                             // Suppress benign JIT compilation pages (e.g., .NET CLR in PowerShell, V8, Shell/Explorer)
                             let is_jit_host = [
-                                "powershell", "dotnet", "w3wp", "node", "electron", "teams", "slack", "chrome", "msedge", "explorer"
-                            ].iter().any(|&j| process_name.contains(j));
+                                "powershell",
+                                "dotnet",
+                                "w3wp",
+                                "node",
+                                "electron",
+                                "teams",
+                                "slack",
+                                "chrome",
+                                "msedge",
+                                "explorer",
+                            ]
+                            .iter()
+                            .any(|&j| process_name.contains(j));
 
                             // Suppress benign CLR/V8 JIT RX pages and small JIT RWX thunks (<= 128 KB) lacking MZ headers.
                             // Confirmed Reflective PE injections (has_mz) and large unbacked RWX (> 128 KB) are still flagged.
@@ -148,11 +161,8 @@ impl MemoryScannerCollector {
                         } else if mbi.Type == MEM_IMAGE {
                             // 2. Check for Process Hollowing / Phantom DLL Mappings
                             let mut mapped_name = [0u16; 512];
-                            let name_len = GetMappedFileNameW(
-                                handle,
-                                mbi.BaseAddress,
-                                &mut mapped_name,
-                            );
+                            let name_len =
+                                GetMappedFileNameW(handle, mbi.BaseAddress, &mut mapped_name);
 
                             if name_len == 0 {
                                 threats.push(MemoryThreat {
@@ -224,8 +234,18 @@ impl Collector for MemoryScannerCollector {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
         let high_risk_targets = [
-            "powershell", "cmd.exe", "wscript", "cscript", "mshta", "rundll32",
-            "regsvr32", "explorer", "winword", "excel", "svchost", "spoolsv",
+            "powershell",
+            "cmd.exe",
+            "wscript",
+            "cscript",
+            "mshta",
+            "rundll32",
+            "regsvr32",
+            "explorer",
+            "winword",
+            "excel",
+            "svchost",
+            "spoolsv",
         ];
 
         let my_pid = std::process::id();
@@ -244,10 +264,13 @@ impl Collector for MemoryScannerCollector {
                             .iter()
                             .position(|&c| c == 0)
                             .unwrap_or(entry.szExeFile.len());
-                        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                        let exe_name =
+                            String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
 
                         if entry.th32ProcessID > 4 && entry.th32ProcessID != my_pid {
-                            if let Some(idx) = high_risk_targets.iter().position(|&t| exe_name.contains(t)) {
+                            if let Some(idx) =
+                                high_risk_targets.iter().position(|&t| exe_name.contains(t))
+                            {
                                 let tier = if idx < 10 { 0u8 } else { 1u8 };
                                 candidates.push((tier, entry.th32ProcessID, exe_name));
                             }
@@ -310,7 +333,9 @@ impl Collector for MemoryScannerCollector {
 
         if let Ok(mut inc_map) = mem_incidents().lock() {
             for t in &all_threats {
-                let p_info = proc_guard.as_deref().and_then(|r| r.resolve_at(t.pid, now_ms));
+                let p_info = proc_guard
+                    .as_deref()
+                    .and_then(|r| r.resolve_at(t.pid, now_ms));
                 let proc_key = p_info
                     .as_ref()
                     .map(|p| p.process_guid.clone())

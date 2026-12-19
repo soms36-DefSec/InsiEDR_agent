@@ -1,6 +1,6 @@
 pub mod aesgcm;
-pub mod hpke;
 pub mod dpapi;
+pub mod hpke;
 
 use zeroize::Zeroize;
 

@@ -103,7 +103,8 @@ impl WireEnvelope {
     }
 
     pub fn from_proto(proto: &WireEnvelopeProto) -> Result<(Self, String), String> {
-        let encapped_key = (!proto.encapped_key.is_empty()).then(|| URL_SAFE.encode(&proto.encapped_key));
+        let encapped_key =
+            (!proto.encapped_key.is_empty()).then(|| URL_SAFE.encode(&proto.encapped_key));
         let compression = (!proto.compression.is_empty()).then(|| proto.compression.clone());
         let env = Self {
             protocol_version: proto.protocol_version.clone(),

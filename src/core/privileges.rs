@@ -1,5 +1,5 @@
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, LUID, ERROR_NOT_ALL_ASSIGNED};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, LUID};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -28,7 +28,10 @@ pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
 
         if lookup_ok.is_err() {
             let _ = CloseHandle(token);
-            return Err(format!("LookupPrivilegeValueW failed for {privilege_name}: {:?}", GetLastError()));
+            return Err(format!(
+                "LookupPrivilegeValueW failed for {privilege_name}: {:?}",
+                GetLastError()
+            ));
         }
 
         let tp = TOKEN_PRIVILEGES {
@@ -39,21 +42,17 @@ pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
             }],
         };
 
-        let adjust_res = AdjustTokenPrivileges(
-            token,
-            false,
-            Some(&tp),
-            0,
-            None,
-            None,
-        );
+        let adjust_res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
 
         let last_err = GetLastError();
         let _ = CloseHandle(token);
 
-        adjust_res.map_err(|e| format!("AdjustTokenPrivileges failed for {privilege_name}: {e}"))?;
+        adjust_res
+            .map_err(|e| format!("AdjustTokenPrivileges failed for {privilege_name}: {e}"))?;
         if last_err == ERROR_NOT_ALL_ASSIGNED {
-            return Err(format!("Privilege {privilege_name} not assigned to calling process token"));
+            return Err(format!(
+                "Privilege {privilege_name} not assigned to calling process token"
+            ));
         }
         Ok(())
     }
@@ -87,11 +86,9 @@ pub const AUDIT_SUBCATEGORY_KERNEL_OBJECT: GUID =
 pub const AUDIT_SUBCATEGORY_HANDLE_MANIPULATION: GUID =
     GUID::from_u128(0x0cce9223_69ae_11d9_bed3_505054503030);
 /// Windows Audit Policy Subcategory GUID: Logon/Logoff -> Logon (4624, 4625)
-pub const AUDIT_SUBCATEGORY_LOGON: GUID =
-    GUID::from_u128(0x0cce9215_69ae_11d9_bed3_505054503030);
+pub const AUDIT_SUBCATEGORY_LOGON: GUID = GUID::from_u128(0x0cce9215_69ae_11d9_bed3_505054503030);
 /// Windows Audit Policy Subcategory GUID: Logon/Logoff -> Logoff (4634, 4647)
-pub const AUDIT_SUBCATEGORY_LOGOFF: GUID =
-    GUID::from_u128(0x0cce9216_69ae_11d9_bed3_505054503030);
+pub const AUDIT_SUBCATEGORY_LOGOFF: GUID = GUID::from_u128(0x0cce9216_69ae_11d9_bed3_505054503030);
 /// Windows Audit Policy Subcategory GUID: Logon/Logoff -> Account Lockout (4740)
 pub const AUDIT_SUBCATEGORY_ACCOUNT_LOCKOUT: GUID =
     GUID::from_u128(0x0cce9217_69ae_11d9_bed3_505054503030);
@@ -122,10 +119,7 @@ extern "system" {
         policy_count: u32,
         audit_policy: *mut *mut AuditPolicyInformation,
     ) -> u8;
-    fn AuditSetSystemPolicy(
-        audit_policy: *const AuditPolicyInformation,
-        policy_count: u32,
-    ) -> u8;
+    fn AuditSetSystemPolicy(audit_policy: *const AuditPolicyInformation, policy_count: u32) -> u8;
     fn AuditFree(buffer: *const std::ffi::c_void);
 }
 
@@ -136,11 +130,7 @@ fn query_object_access_policies() -> Option<[u32; 2]> {
     ];
     unsafe {
         let mut policy_ptr: *mut AuditPolicyInformation = std::ptr::null_mut();
-        let ok = AuditQuerySystemPolicy(
-            subcats.as_ptr(),
-            subcats.len() as u32,
-            &mut policy_ptr,
-        );
+        let ok = AuditQuerySystemPolicy(subcats.as_ptr(), subcats.len() as u32, &mut policy_ptr);
         if ok == 0 || policy_ptr.is_null() {
             return None;
         }
@@ -208,7 +198,10 @@ pub fn ensure_security_log_auditing_enabled() -> Result<(), String> {
         (AUDIT_SUBCATEGORY_ACCOUNT_LOCKOUT, both),
         (AUDIT_SUBCATEGORY_OTHER_LOGON_LOGOFF, both),
         (AUDIT_SUBCATEGORY_CREDENTIAL_VALIDATION, both),
-        (AUDIT_SUBCATEGORY_PROCESS_CREATION, POLICY_AUDIT_EVENT_SUCCESS),
+        (
+            AUDIT_SUBCATEGORY_PROCESS_CREATION,
+            POLICY_AUDIT_EVENT_SUCCESS,
+        ),
     ];
     let guids: Vec<GUID> = targets.iter().map(|(g, _)| *g).collect();
     let mut to_set: Vec<AuditPolicyInformation> = Vec::new();

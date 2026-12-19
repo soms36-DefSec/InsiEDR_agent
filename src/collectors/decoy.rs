@@ -165,7 +165,10 @@ impl Collector for DecoyCollector {
         let event_time = path
             .metadata()
             .and_then(|m| m.modified())
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .map(|t| {
+                chrono::DateTime::<chrono::Utc>::from(t)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            })
             .unwrap_or_else(|_| now.clone());
         let decoy_path_str = self.decoy_path.to_string_lossy().into_owned();
         let mut res = CollectorResult::success(
@@ -223,7 +226,8 @@ mod tests {
 
     #[test]
     fn decoy_post_baseline_deletion_triggers_critical_before_recreation() {
-        let tmp_decoy = std::env::temp_dir().join(format!("insiedr_decoy_test_{}.xlsx", Uuid::new_v4()));
+        let tmp_decoy =
+            std::env::temp_dir().join(format!("insiedr_decoy_test_{}.xlsx", Uuid::new_v4()));
         let _ = fs::remove_file(&tmp_decoy);
         let collector = DecoyCollector::with_path(&tmp_decoy);
 
@@ -240,7 +244,10 @@ mod tests {
         assert_eq!(r2.metrics["trigger_reason"], "deleted_tamper");
         assert_eq!(r2.metrics["decoy_access_count"], 1);
         assert_eq!(r2.metrics["incident_state"], "open");
-        assert!(tmp_decoy.exists(), "decoy must be recreated cleanly after triggering");
+        assert!(
+            tmp_decoy.exists(),
+            "decoy must be recreated cleanly after triggering"
+        );
 
         let r3 = collector.collect();
         assert_eq!(r3.status, "success");

@@ -1,0 +1,8 @@
+{
+    "t_start":  "2026-12-10T13:26:04.8970593Z",
+    "baseline_end":  "2026-12-10T13:26:04.8960456Z",
+    "attack_id":  "LSASS-POS-001",
+    "status":  "waiting_180s_for_delivery",
+    "baseline_start":  "2026-12-10T13:23:04.8629328Z",
+    "t_end":  "2026-12-10T13:27:28.7821939Z"
+}

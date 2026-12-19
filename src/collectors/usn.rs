@@ -16,11 +16,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE,
     USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
 // From Windows' own definitions: a hand-typed QUERY code (0x900e4 instead of 0x900f4) made every
 // volume fail with "Incorrect function".
@@ -203,7 +203,8 @@ pub fn parse_records_with_events(
                     let name_len = u16le(data, offset + fn_len_off) as usize;
                     let name_off = u16le(data, offset + fn_off_off) as usize;
                     if name_len > 0 && name_off >= minimum && name_off + name_len <= len {
-                        let utf16_units: Vec<u16> = data[offset + name_off..offset + name_off + name_len]
+                        let utf16_units: Vec<u16> = data
+                            [offset + name_off..offset + name_off + name_len]
                             .chunks_exact(2)
                             .map(|c| u16::from_le_bytes([c[0], c[1]]))
                             .collect();
@@ -423,7 +424,11 @@ impl UsnCollector {
 
     /// Collects USN journal changes using SQLite-backed atomic cursors so a bookmark
     /// never advances ahead of its committed observation record.
-    pub fn collect_with_spool(&self, spool: Option<&SqliteSpooler>, window_id: &str) -> CollectorResult {
+    pub fn collect_with_spool(
+        &self,
+        spool: Option<&SqliteSpooler>,
+        window_id: &str,
+    ) -> CollectorResult {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let legacy_bookmarks = Self::load_legacy_bookmarks();
 
@@ -501,7 +506,8 @@ impl UsnCollector {
                             });
 
                             if let Some(s) = spool {
-                                let payload_bytes = serde_json::to_vec(&vol_payload).unwrap_or_default();
+                                let payload_bytes =
+                                    serde_json::to_vec(&vol_payload).unwrap_or_default();
                                 let source_rec_id = format!(
                                     "{}:{}",
                                     delta.bookmark.journal_id, delta.bookmark.next_usn
@@ -515,7 +521,11 @@ impl UsnCollector {
                                     occurred_at: &now,
                                     observed_at: &now,
                                     window_id,
-                                    coverage_status: if volume_gap { "partial" } else { "observed" },
+                                    coverage_status: if volume_gap {
+                                        "partial"
+                                    } else {
+                                        "observed"
+                                    },
                                     payload_bytes: &payload_bytes,
                                 };
                                 let cur_up = CursorUpdate {
@@ -539,7 +549,9 @@ impl UsnCollector {
                                     gap_ref,
                                 ) {
                                     gap = true;
-                                    errors.push(format!("{volume}: SQLite cursor commit failed: {e}"));
+                                    errors.push(format!(
+                                        "{volume}: SQLite cursor commit failed: {e}"
+                                    ));
                                 }
                             }
 
@@ -556,10 +568,18 @@ impl UsnCollector {
                                 let _ = s.record_coverage_gap(
                                     "usn-monitor",
                                     &volume,
-                                    old_cursor.and_then(|b| {
-                                        DateTime::from_timestamp(b.last_collected_unix, 0)
-                                            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                                    }).as_deref(),
+                                    old_cursor
+                                        .and_then(|b| {
+                                            DateTime::from_timestamp(b.last_collected_unix, 0).map(
+                                                |d| {
+                                                    d.to_rfc3339_opts(
+                                                        chrono::SecondsFormat::Millis,
+                                                        true,
+                                                    )
+                                                },
+                                            )
+                                        })
+                                        .as_deref(),
                                     &now,
                                     &reason,
                                     Some(window_id),
@@ -573,14 +593,8 @@ impl UsnCollector {
                 gap = true;
                 errors.push(e.clone());
                 if let Some(s) = spool {
-                    let _ = s.record_coverage_gap(
-                        "usn-monitor",
-                        "*",
-                        None,
-                        &now,
-                        &e,
-                        Some(window_id),
-                    );
+                    let _ =
+                        s.record_coverage_gap("usn-monitor", "*", None, &now, &e, Some(window_id));
                 }
             }
         }

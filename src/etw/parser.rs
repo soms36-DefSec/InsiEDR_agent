@@ -1,12 +1,16 @@
+use crate::etw::types::{
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
+    EtwProcessStart, EtwProcessStop,
+};
+use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use chrono::Utc;
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_RECORD, TRACE_EVENT_INFO, PROPERTY_DATA_DESCRIPTOR,
-    TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize,
+    TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize, EVENT_RECORD,
+    PROPERTY_DATA_DESCRIPTOR, TRACE_EVENT_INFO,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -14,15 +18,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use crate::etw::types::{
-    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
-    EtwProcessStart, EtwProcessStop,
-};
 
 pub const KERNEL_PROCESS_GUID: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 pub const DNS_CLIENT_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
-pub const KERNEL_AUDIT_API_CALLS_GUID: GUID = GUID::from_u128(0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
+pub const KERNEL_AUDIT_API_CALLS_GUID: GUID =
+    GUID::from_u128(0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
 pub const KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID: u16 = 5;
 
 static LSASS_PID_CACHE: OnceLock<Mutex<(u32, Instant)>> = OnceLock::new();
@@ -39,7 +40,11 @@ fn find_lsass_pid() -> u32 {
         let mut pid = 0u32;
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if name.eq_ignore_ascii_case("lsass.exe") {
                     pid = entry.th32ProcessID;
@@ -56,7 +61,8 @@ fn find_lsass_pid() -> u32 {
 }
 
 pub fn get_lsass_pid_cached() -> u32 {
-    let cache = LSASS_PID_CACHE.get_or_init(|| Mutex::new((0, Instant::now() - Duration::from_secs(60))));
+    let cache =
+        LSASS_PID_CACHE.get_or_init(|| Mutex::new((0, Instant::now() - Duration::from_secs(60))));
     if let Ok(mut guard) = cache.lock() {
         if guard.0 != 0 && guard.1.elapsed() < Duration::from_secs(30) {
             return guard.0;
@@ -178,7 +184,10 @@ fn network_path_to_unc(path: &str) -> String {
     const MUP: &str = r"\Device\Mup\";
     match path.get(..MUP.len()) {
         Some(prefix) if prefix.eq_ignore_ascii_case(MUP) => {
-            let parts: Vec<&str> = path[MUP.len()..].split('\\').filter(|p| !p.starts_with(';')).collect();
+            let parts: Vec<&str> = path[MUP.len()..]
+                .split('\\')
+                .filter(|p| !p.starts_with(';'))
+                .collect();
             format!(r"\\{}", parts.join(r"\"))
         }
         _ => path.to_string(),
@@ -209,7 +218,8 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             return None;
         }
         let raw_target = std::slice::from_raw_parts(rec.UserData as *const u8, 4);
-        let target_pid_hint = u32::from_ne_bytes([raw_target[0], raw_target[1], raw_target[2], raw_target[3]]);
+        let target_pid_hint =
+            u32::from_ne_bytes([raw_target[0], raw_target[1], raw_target[2], raw_target[3]]);
         let lsass_pid = get_lsass_pid_cached();
         if lsass_pid == 0 || target_pid_hint != lsass_pid {
             return None;
@@ -361,22 +371,27 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         match event_id {
             1 => {
                 // Process Start
-                let pid = map.get("ProcessID")
+                let pid = map
+                    .get("ProcessID")
                     .or_else(|| map.get("ProcessId"))
                     .map(|v| v.as_u32())
                     .unwrap_or(rec.EventHeader.ProcessId);
-                let parent_pid = map.get("ParentProcessID")
+                let parent_pid = map
+                    .get("ParentProcessID")
                     .or_else(|| map.get("ParentProcessId"))
                     .map(|v| v.as_u32())
                     .unwrap_or(0);
-                let image_name = map.get("ImageFileName")
+                let image_name = map
+                    .get("ImageFileName")
                     .or_else(|| map.get("ImageName"))
                     .map(|v| v.as_string())
                     .unwrap_or_default();
-                let command_line = map.get("CommandLine")
+                let command_line = map
+                    .get("CommandLine")
                     .map(|v| v.as_string())
                     .unwrap_or_default();
-                let user_sid = map.get("UserSID")
+                let user_sid = map
+                    .get("UserSID")
                     .or_else(|| map.get("UserSid"))
                     .map(|v| v.as_string());
 
@@ -391,13 +406,12 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             }
             2 => {
                 // Process Stop
-                let pid = map.get("ProcessID")
+                let pid = map
+                    .get("ProcessID")
                     .or_else(|| map.get("ProcessId"))
                     .map(|v| v.as_u32())
                     .unwrap_or(rec.EventHeader.ProcessId);
-                let exit_code = map.get("ExitCode")
-                    .map(|v| v.as_u32())
-                    .unwrap_or(0);
+                let exit_code = map.get("ExitCode").map(|v| v.as_u32()).unwrap_or(0);
 
                 Some(EtwEvent::ProcessStop(EtwProcessStop {
                     pid,
@@ -407,20 +421,18 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             }
             5 => {
                 // Image Load
-                let pid = map.get("ProcessID")
+                let pid = map
+                    .get("ProcessID")
                     .or_else(|| map.get("ProcessId"))
                     .map(|v| v.as_u32())
                     .unwrap_or(rec.EventHeader.ProcessId);
-                let file_name = map.get("FileName")
+                let file_name = map
+                    .get("FileName")
                     .or_else(|| map.get("ImageName"))
                     .map(|v| v.as_string())
                     .unwrap_or_default();
-                let image_base = map.get("ImageBase")
-                    .map(|v| v.as_u64())
-                    .unwrap_or(0);
-                let image_size = map.get("ImageSize")
-                    .map(|v| v.as_u64())
-                    .unwrap_or(0);
+                let image_base = map.get("ImageBase").map(|v| v.as_u64()).unwrap_or(0);
+                let image_size = map.get("ImageSize").map(|v| v.as_u64()).unwrap_or(0);
 
                 Some(EtwEvent::ImageLoad(EtwImageLoad {
                     pid,
@@ -435,16 +447,17 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
     } else if provider_id == DNS_CLIENT_GUID {
         // DNS Client Events
         let pid = rec.EventHeader.ProcessId;
-        let query_name = map.get("QueryName")
+        let query_name = map
+            .get("QueryName")
             .map(|v| v.as_string())
             .unwrap_or_default();
-        let query_type = map.get("QueryType")
-            .map(|v| v.as_u32())
-            .unwrap_or(0);
-        let query_results = map.get("QueryResults")
+        let query_type = map.get("QueryType").map(|v| v.as_u32()).unwrap_or(0);
+        let query_results = map
+            .get("QueryResults")
             .map(|v| v.as_string())
             .unwrap_or_default();
-        let status = map.get("QueryStatus")
+        let status = map
+            .get("QueryStatus")
             .or_else(|| map.get("Status"))
             .map(|v| v.as_u32())
             .unwrap_or(0);
@@ -499,11 +512,10 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             io_size,
             timestamp,
         }))
-    } else if provider_id == KERNEL_AUDIT_API_CALLS_GUID && event_id == KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID {
-        let target_pid = map
-            .get("TargetProcessId")
-            .map(|v| v.as_u32())
-            .unwrap_or(0);
+    } else if provider_id == KERNEL_AUDIT_API_CALLS_GUID
+        && event_id == KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID
+    {
+        let target_pid = map.get("TargetProcessId").map(|v| v.as_u32()).unwrap_or(0);
         let lsass_pid = get_lsass_pid_cached();
         if lsass_pid == 0 || target_pid != lsass_pid {
             return None;
@@ -512,24 +524,19 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         if source_pid == target_pid {
             return None;
         }
-        let desired_access = map
-            .get("DesiredAccess")
-            .map(|v| v.as_u32())
-            .unwrap_or(0);
-        let return_code = map
-            .get("ReturnCode")
-            .map(|v| v.as_u32())
-            .unwrap_or(0);
+        let desired_access = map.get("DesiredAccess").map(|v| v.as_u32()).unwrap_or(0);
+        let return_code = map.get("ReturnCode").map(|v| v.as_u32()).unwrap_or(0);
 
-        let (reg_proc, reg_sid) = if let Ok(reg) = crate::core::session::ProcessRegistry::global().lock() {
-            if let Some(inst) = reg.resolve_at(source_pid, timestamp.timestamp_millis()) {
-                (Some(inst.image_path.to_lowercase()), inst.user_sid.clone())
+        let (reg_proc, reg_sid) =
+            if let Ok(reg) = crate::core::session::ProcessRegistry::global().lock() {
+                if let Some(inst) = reg.resolve_at(source_pid, timestamp.timestamp_millis()) {
+                    (Some(inst.image_path.to_lowercase()), inst.user_sid.clone())
+                } else {
+                    (None, None)
+                }
             } else {
                 (None, None)
-            }
-        } else {
-            (None, None)
-        };
+            };
         let source_process = reg_proc
             .or_else(|| query_process_image_path(source_pid))
             .unwrap_or_else(|| format!("pid:{source_pid}"));
@@ -555,24 +562,40 @@ mod tests {
     /// Windows accepts an unknown provider ID without an error and then sends nothing.
     #[test]
     fn provider_ids_are_registered_in_windows() {
-        let out = std::process::Command::new("logman").args(["query", "providers"]).output().unwrap();
+        let out = std::process::Command::new("logman")
+            .args(["query", "providers"])
+            .output()
+            .unwrap();
         let listed = String::from_utf8_lossy(&out.stdout).to_lowercase();
         for (name, id) in [
             ("microsoft-windows-kernel-process", KERNEL_PROCESS_GUID),
             ("microsoft-windows-dns-client", DNS_CLIENT_GUID),
             ("microsoft-windows-kernel-file", KERNEL_FILE_GUID),
-            ("microsoft-windows-kernel-audit-api-calls", KERNEL_AUDIT_API_CALLS_GUID),
+            (
+                "microsoft-windows-kernel-audit-api-calls",
+                KERNEL_AUDIT_API_CALLS_GUID,
+            ),
         ] {
             let id = format!("{id:?}").to_lowercase();
-            assert!(listed.lines().any(|l| l.starts_with(name) && l.contains(&id)), "{name} is not {id}");
+            assert!(
+                listed
+                    .lines()
+                    .any(|l| l.starts_with(name) && l.contains(&id)),
+                "{name} is not {id}"
+            );
         }
     }
 
     #[test]
     fn network_paths_become_unc_paths() {
-        assert_eq!(network_path_to_unc(r"\Device\Mup\srv\share\a.txt"), r"\\srv\share\a.txt");
         assert_eq!(
-            network_path_to_unc(r"\Device\Mup\;LanmanRedirector\;Z:0000000000012345\srv\share\a.txt"),
+            network_path_to_unc(r"\Device\Mup\srv\share\a.txt"),
+            r"\\srv\share\a.txt"
+        );
+        assert_eq!(
+            network_path_to_unc(
+                r"\Device\Mup\;LanmanRedirector\;Z:0000000000012345\srv\share\a.txt"
+            ),
             r"\\srv\share\a.txt"
         );
         let local = r"\Device\HarddiskVolume3\a.txt";
@@ -583,11 +606,17 @@ mod tests {
     fn test_binary_sid_decoding() {
         // S-1-5-18 (NT AUTHORITY\SYSTEM)
         let system_sid_bytes = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-        assert_eq!(parse_sid_bytes(&system_sid_bytes), Some("S-1-5-18".to_string()));
+        assert_eq!(
+            parse_sid_bytes(&system_sid_bytes),
+            Some("S-1-5-18".to_string())
+        );
 
         // S-1-5-32-544 (BUILTIN\Administrators)
         let admin_sid_bytes = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0x00, 0x00];
-        assert_eq!(parse_sid_bytes(&admin_sid_bytes), Some("S-1-5-32-544".to_string()));
+        assert_eq!(
+            parse_sid_bytes(&admin_sid_bytes),
+            Some("S-1-5-32-544".to_string())
+        );
 
         // Corrupted / too short
         assert_eq!(parse_sid_bytes(&[1, 1, 0, 0]), None);
@@ -595,10 +624,21 @@ mod tests {
 
     #[test]
     fn etw_provider_guids_match_windows_manifests() {
-        assert_eq!(KERNEL_PROCESS_GUID.to_u128(), 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
-        assert_eq!(DNS_CLIENT_GUID.to_u128(), 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
-        assert_eq!(KERNEL_FILE_GUID.to_u128(), 0xedd08927_9cc4_4e65_b970_c2560fb5c289);
-        assert_eq!(KERNEL_AUDIT_API_CALLS_GUID.to_u128(), 0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
+        assert_eq!(
+            KERNEL_PROCESS_GUID.to_u128(),
+            0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716
+        );
+        assert_eq!(
+            DNS_CLIENT_GUID.to_u128(),
+            0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d
+        );
+        assert_eq!(
+            KERNEL_FILE_GUID.to_u128(),
+            0xedd08927_9cc4_4e65_b970_c2560fb5c289
+        );
+        assert_eq!(
+            KERNEL_AUDIT_API_CALLS_GUID.to_u128(),
+            0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23
+        );
     }
 }
-

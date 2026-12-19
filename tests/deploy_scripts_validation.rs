@@ -179,7 +179,8 @@ fn deploy_batch_files_use_crlf_with_zero_lf_only_lines() {
 }
 
 #[test]
-fn validate_delayed_expansion_line_handles_escaped_double_caret_bangs_and_rejects_unintended_bangs() {
+fn validate_delayed_expansion_line_handles_escaped_double_caret_bangs_and_rejects_unintended_bangs()
+{
     assert!(
         validate_delayed_expansion_line(
             "echo [^^!] WARNING: sc delete InsiEDR returned code !SC_DEL_ERR! ^(service may be marked for deletion on reboot^)."
@@ -188,12 +189,10 @@ fn validate_delayed_expansion_line_handles_escaped_double_caret_bangs_and_reject
         "^^! must be treated as an escaped literal '!' alongside valid !VAR! expansions"
     );
 
-    assert!(
-        validate_delayed_expansion_line(
-            "echo [-] ERROR: Administrator privileges required^^!"
-        )
-        .is_ok()
-    );
+    assert!(validate_delayed_expansion_line(
+        "echo [-] ERROR: Administrator privileges required^^!"
+    )
+    .is_ok());
 
     assert!(
         validate_delayed_expansion_line("echo !oops invalid!").is_err(),
@@ -333,7 +332,9 @@ fn embedded_powershell_blocks_parse_cleanly_with_powershell_ast() {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .unwrap_or_else(|e| panic!("Failed to spawn powershell.exe for {name}:{line_no}: {e}"));
+                .unwrap_or_else(|e| {
+                    panic!("Failed to spawn powershell.exe for {name}:{line_no}: {e}")
+                });
 
             child
                 .stdin
@@ -441,7 +442,12 @@ fn install_bat_enforces_lifecycle_order_task_settings_and_sastra_invariants() {
     assert_eq!(cfg["enrollment_token"].as_str(), Some(""));
 
     // Confirm install.bat still auto-loads site.key / tokens and merges egress_profile
-    for key_token in ["site.key", "agent.token", "enrollment.token", "egress_profile"] {
+    for key_token in [
+        "site.key",
+        "agent.token",
+        "enrollment.token",
+        "egress_profile",
+    ] {
         assert!(
             install.contains(key_token),
             "install.bat must preserve sastraserver {key_token} handling"
@@ -733,7 +739,9 @@ fn broker_black_box_exits_cleanly_on_session_zero_or_mutex_contention() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    let st = status.expect("insiedr-broker must exit promptly in Session 0 or under mutex contention (not hang)");
+    let st = status.expect(
+        "insiedr-broker must exit promptly in Session 0 or under mutex contention (not hang)",
+    );
     if sid == 0 {
         assert_eq!(
             st.code(),

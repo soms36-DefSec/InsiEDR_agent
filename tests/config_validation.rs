@@ -262,7 +262,10 @@ fn example_config_json_deserializes_with_safe_placeholders_and_collector_setting
     assert_eq!(cfg.corporate_domains, Some(Vec::new()));
     assert_eq!(cfg.approved_usb_ids, Some(Vec::new()));
     assert_eq!(cfg.spool_db_path.as_deref(), Some("spool.db"));
-    assert_eq!(cfg.policy_matrix_path.as_deref(), Some("policy_matrix.json"));
+    assert_eq!(
+        cfg.policy_matrix_path.as_deref(),
+        Some("policy_matrix.json")
+    );
     assert_eq!(cfg.spool_max_size_mb, Some(512));
     assert_eq!(cfg.spool_high_watermark_percent, Some(75));
     assert_eq!(cfg.spool_critical_watermark_percent, Some(90));
@@ -305,8 +308,9 @@ fn agent_config_loads_package_json_with_generated_aes_key_without_test_mode() {
         TempConfigFile::from_template_with_generated_aes_key(&package_config_path(), "package");
     env_guard.set_path("INSIEDR_CONFIG_PATH", temp_cfg.path());
 
-    let cfg = AgentConfig::load()
-        .expect("AgentConfig::load() should succeed in production key mode without INSIEDR_TEST_MODE");
+    let cfg = AgentConfig::load().expect(
+        "AgentConfig::load() should succeed in production key mode without INSIEDR_TEST_MODE",
+    );
 
     assert_eq!(cfg.loaded_config_path.as_deref(), Some(temp_cfg.path()));
     assert_eq!(cfg.server_url, "http://172.16.22.198:80");
@@ -329,8 +333,9 @@ fn agent_config_loads_example_json_with_generated_aes_key_without_test_mode() {
         TempConfigFile::from_template_with_generated_aes_key(&example_config_path(), "example");
     env_guard.set_path("INSIEDR_CONFIG_PATH", temp_cfg.path());
 
-    let cfg = AgentConfig::load()
-        .expect("AgentConfig::load() should load example config when valid aes_key_base64 is populated");
+    let cfg = AgentConfig::load().expect(
+        "AgentConfig::load() should load example config when valid aes_key_base64 is populated",
+    );
 
     assert_eq!(cfg.loaded_config_path.as_deref(), Some(temp_cfg.path()));
     assert_eq!(cfg.server_url, "http://127.0.0.1:5000");

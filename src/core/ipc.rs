@@ -1,14 +1,16 @@
 use std::ptr;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, LocalFree, BOOL, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE,
 };
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    CreateFileW, ReadFile, WriteFile, FILE_CREATE_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
@@ -26,7 +28,8 @@ pub struct NamedPipeServer {
 
 /// Read and write without FILE_CREATE_PIPE_INSTANCE, which the generic write right contains.
 /// Whoever holds that right can add an instance and pose as the service.
-const PIPE_CLIENT_ACCESS: u32 = (FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0) & !FILE_CREATE_PIPE_INSTANCE.0;
+const PIPE_CLIENT_ACCESS: u32 =
+    (FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0) & !FILE_CREATE_PIPE_INSTANCE.0;
 const MAX_PIPE_INSTANCES: u32 = 64;
 
 impl NamedPipeServer {
@@ -46,10 +49,16 @@ impl NamedPipeServer {
             // Signed-in users may connect (0x12019b = PIPE_CLIENT_ACCESS). Only the account that runs
             // the service (OW), administrators and SYSTEM may add instances.
             let mut p_sd = PSECURITY_DESCRIPTOR::default();
-            let sddl = windows::core::w!("D:(A;;0x12019b;;;AU)(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)");
+            let sddl =
+                windows::core::w!("D:(A;;0x12019b;;;AU)(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)");
             // Never fall back to the default permissions.
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut p_sd, None)
-                .map_err(|e| format!("Failed to build pipe permissions: {e}"))?;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                &mut p_sd,
+                None,
+            )
+            .map_err(|e| format!("Failed to build pipe permissions: {e}"))?;
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd.0,
@@ -79,7 +88,9 @@ impl NamedPipeServer {
                 return Err(format!("Failed to create Named Pipe: {error}"));
             }
 
-            Ok(Self { pipe_handle: handle })
+            Ok(Self {
+                pipe_handle: handle,
+            })
         }
     }
 
@@ -112,7 +123,10 @@ impl NamedPipeServer {
             if crate::core::session::get_process_session_id(client_pid, &mut client_session_id) {
                 Ok((client_pid, client_session_id))
             } else {
-                Err(format!("ProcessIdToSessionId failed for client PID {}", client_pid))
+                Err(format!(
+                    "ProcessIdToSessionId failed for client PID {}",
+                    client_pid
+                ))
             }
         }
     }
@@ -134,7 +148,9 @@ impl NamedPipeServer {
 
                 if bytes_read > 0 {
                     if message.len() + (bytes_read as usize) > MAX_IPC_MESSAGE_SIZE {
-                        return Err("IPC message exceeds maximum allowed buffer size of 10 MB".into());
+                        return Err(
+                            "IPC message exceeds maximum allowed buffer size of 10 MB".into()
+                        );
                     }
                     message.extend_from_slice(&chunk[..bytes_read as usize]);
                 }
@@ -171,13 +187,8 @@ impl NamedPipeServer {
     pub fn write_message(&self, data: &[u8]) -> Result<(), String> {
         unsafe {
             let mut bytes_written = 0u32;
-            WriteFile(
-                self.pipe_handle,
-                Some(data),
-                Some(&mut bytes_written),
-                None,
-            )
-            .map_err(|e| format!("Failed to write to named pipe server: {e}"))?;
+            WriteFile(self.pipe_handle, Some(data), Some(&mut bytes_written), None)
+                .map_err(|e| format!("Failed to write to named pipe server: {e}"))?;
             Ok(())
         }
     }
@@ -246,13 +257,8 @@ impl NamedPipeClient {
     pub fn send_message(&self, data: &[u8]) -> Result<(), String> {
         unsafe {
             let mut bytes_written = 0u32;
-            WriteFile(
-                self.handle,
-                Some(data),
-                Some(&mut bytes_written),
-                None,
-            )
-            .map_err(|e| format!("Failed to write to named pipe: {e}"))?;
+            WriteFile(self.handle, Some(data), Some(&mut bytes_written), None)
+                .map_err(|e| format!("Failed to write to named pipe: {e}"))?;
 
             Ok(())
         }
@@ -265,12 +271,7 @@ impl NamedPipeClient {
             let mut chunk = vec![0u8; 8192];
             loop {
                 let mut bytes_read = 0u32;
-                let res = ReadFile(
-                    self.handle,
-                    Some(&mut chunk),
-                    Some(&mut bytes_read),
-                    None,
-                );
+                let res = ReadFile(self.handle, Some(&mut chunk), Some(&mut bytes_read), None);
                 if bytes_read > 0 {
                     if message.len() + (bytes_read as usize) > MAX_IPC_RESPONSE {
                         return Err("IPC response exceeds 1 MiB limit".into());
@@ -313,6 +314,9 @@ mod tests {
     fn test_named_pipe_creation_with_sddl() {
         let test_pipe_name = format!(r"\\.\pipe\InsiEDR-Test-Pipe-{}", uuid::Uuid::new_v4());
         let server = NamedPipeServer::create(&test_pipe_name);
-        assert!(server.is_ok(), "NamedPipeServer should be successfully created with SDDL");
+        assert!(
+            server.is_ok(),
+            "NamedPipeServer should be successfully created with SDDL"
+        );
     }
 }

@@ -1,6 +1,4 @@
-use super::logon::{
-    SecurityEventRecord, EVENT_OBJECT_ACCESS, EVENT_OBJECT_HANDLE,
-};
+use super::logon::{SecurityEventRecord, EVENT_OBJECT_ACCESS, EVENT_OBJECT_HANDLE};
 use super::{Collector, CollectorId};
 use crate::etw::types::EtwLsassOpenProcess;
 use crate::etw::EtwCollectorHub;
@@ -197,7 +195,7 @@ impl LsassCollector {
         self.collect_with_sources(hub, sec, audit_policy_active)
     }
 
-    pub(crate) fn collect_with_sources(
+    pub fn collect_with_sources(
         &self,
         hub: &EtwCollectorHub,
         sec: super::logon::SecurityLogReadResult,
@@ -230,7 +228,10 @@ impl LsassCollector {
         if !has_coverage {
             let mut feature_quality = BTreeMap::new();
             feature_quality.insert("event_count".to_string(), "unavailable".to_string());
-            feature_quality.insert("credential_dumping_suspected".to_string(), "unavailable".to_string());
+            feature_quality.insert(
+                "credential_dumping_suspected".to_string(),
+                "unavailable".to_string(),
+            );
 
             return CollectorResult::unsupported(
                 self.name(),
@@ -256,7 +257,10 @@ impl LsassCollector {
         let suspected = findings.iter().any(|f| f.suspicious);
         let mut feature_quality = BTreeMap::new();
         feature_quality.insert("event_count".to_string(), "observed".to_string());
-        feature_quality.insert("credential_dumping_suspected".to_string(), "observed".to_string());
+        feature_quality.insert(
+            "credential_dumping_suspected".to_string(),
+            "observed".to_string(),
+        );
 
         let mut res = CollectorResult::success(
             self.name(),
@@ -419,7 +423,10 @@ mod tests {
         let findings = parse_etw_lsass_events(&events);
         assert_eq!(findings.len(), 6);
         assert!(findings[0].suspicious);
-        assert_eq!(findings[0].incident_id, r"lsass-c:\temp\procdump64.exe-4242");
+        assert_eq!(
+            findings[0].incident_id,
+            r"lsass-c:\temp\procdump64.exe-4242"
+        );
         assert!(findings[1].suspicious);
         assert!(!findings[2].suspicious);
         assert!(!findings[3].suspicious);
@@ -700,7 +707,7 @@ mod tests {
         let events = vec![EtwLsassOpenProcess {
             source_pid: 4444,
             target_pid: 700,
-            desired_access: 0x0010, // PROCESS_VM_READ
+            desired_access: 0x0010,     // PROCESS_VM_READ
             return_code: 0xC0000022u32, // STATUS_ACCESS_DENIED (PPL-blocked)
             source_process: r"C:\Users\Public\dump_attempt.exe".to_string(),
             user_sid: Some("S-1-5-21-1001".to_string()),
@@ -753,18 +760,23 @@ mod tests {
         for (pid, proc_path) in [
             (1101, r"C:\WINDOWS\System32\SVCHOST.EXE"),
             (1102, r"C:\Windows\System32\csrss.exe"),
-            (1103, r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe"),
+            (
+                1103,
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe",
+            ),
             (1104, r"C:\Program Files\InsiEDR\insiedr-service.exe"),
         ] {
-            hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(EtwLsassOpenProcess {
-                source_pid: pid,
-                target_pid: 700,
-                desired_access: 0x1f0fff,
-                return_code: 0,
-                source_process: proc_path.to_string(),
-                user_sid: Some("S-1-5-18".to_string()),
-                timestamp: now,
-            }));
+            hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+                EtwLsassOpenProcess {
+                    source_pid: pid,
+                    target_pid: 700,
+                    desired_access: 0x1f0fff,
+                    return_code: 0,
+                    source_process: proc_path.to_string(),
+                    user_sid: Some("S-1-5-18".to_string()),
+                    timestamp: now,
+                },
+            ));
         }
         let benign_only = collector.collect_with_sources(&hub, isolated_sec(), false);
         assert!(benign_only.success);
@@ -778,15 +790,17 @@ mod tests {
         assert!(benign_events.iter().all(|e| e["suspicious"] == false));
 
         // Suspicious OpenProcess targeting lsass.exe
-        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(EtwLsassOpenProcess {
-            source_pid: 7777,
-            target_pid: 700,
-            desired_access: 0x1fffff,
-            return_code: 0,
-            source_process: r"c:\users\public\mimikatz.exe".to_string(),
-            user_sid: Some("S-1-5-21-1001".to_string()),
-            timestamp: chrono::Utc::now(),
-        }));
+        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+            EtwLsassOpenProcess {
+                source_pid: 7777,
+                target_pid: 700,
+                desired_access: 0x1fffff,
+                return_code: 0,
+                source_process: r"c:\users\public\mimikatz.exe".to_string(),
+                user_sid: Some("S-1-5-21-1001".to_string()),
+                timestamp: chrono::Utc::now(),
+            },
+        ));
         let alert = collector.collect_with_sources(&hub, isolated_sec(), false);
         assert!(alert.success);
         assert_eq!(alert.status, "critical");
@@ -809,24 +823,29 @@ mod tests {
         );
 
         // Non-allowlisted powershell.exe and spoofed svchost.exe.evil.exe also trigger critical
-        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(EtwLsassOpenProcess {
-            source_pid: 8888,
-            target_pid: 700,
-            desired_access: 0x0010,
-            return_code: 0,
-            source_process: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
-            user_sid: Some("S-1-5-21-1001".to_string()),
-            timestamp: chrono::Utc::now(),
-        }));
-        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(EtwLsassOpenProcess {
-            source_pid: 8889,
-            target_pid: 700,
-            desired_access: 0x0040,
-            return_code: 0,
-            source_process: r"C:\Temp\svchost.exe.evil.exe".to_string(),
-            user_sid: None,
-            timestamp: chrono::Utc::now(),
-        }));
+        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+            EtwLsassOpenProcess {
+                source_pid: 8888,
+                target_pid: 700,
+                desired_access: 0x0010,
+                return_code: 0,
+                source_process: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+                    .to_string(),
+                user_sid: Some("S-1-5-21-1001".to_string()),
+                timestamp: chrono::Utc::now(),
+            },
+        ));
+        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+            EtwLsassOpenProcess {
+                source_pid: 8889,
+                target_pid: 700,
+                desired_access: 0x0040,
+                return_code: 0,
+                source_process: r"C:\Temp\svchost.exe.evil.exe".to_string(),
+                user_sid: None,
+                timestamp: chrono::Utc::now(),
+            },
+        ));
         let spoof_alert = collector.collect_with_sources(&hub, isolated_sec(), false);
         assert!(spoof_alert.success);
         assert_eq!(spoof_alert.status, "critical");
@@ -858,5 +877,201 @@ mod tests {
             spoof_events[1]["incident_id"],
             r"lsass-C:\Temp\svchost.exe.evil.exe-8889"
         );
+    }
+
+    #[test]
+    fn pos_01_through_pos_11_validation_matrix() {
+        let isolated_sec = || super::super::logon::SecurityLogReadResult {
+            available: false,
+            events: Vec::new(),
+            gap_detected: false,
+            gap_reason: None,
+            new_cursor: None,
+            error: None,
+        };
+        let collector = LsassCollector::new();
+        let hub = EtwCollectorHub::new();
+        let (_tx, rx) = tokio::sync::broadcast::channel(64);
+        hub.start_consumer(rx);
+        hub.set_kernel_audit_api_active(true);
+
+        // POS-01 through POS-06: source process attribution & critical classification
+        let etw_cases = [
+            (
+                "POS-01",
+                r"C:\Tools\mimikatz.exe",
+                0x1FFFFFu32,
+                0u32,
+                1001u32,
+            ),
+            ("POS-02", r"C:\Tools\procdump64.exe", 0x0010, 0, 1002),
+            (
+                "POS-03",
+                r"C:\Windows\System32\rundll32.exe",
+                0x0010,
+                0,
+                1003,
+            ),
+            (
+                "POS-04",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                0x0010,
+                0,
+                1004,
+            ),
+            ("POS-05", r"C:\Temp\CustomDumper.exe", 0x0008, 0, 1005),
+            ("POS-06", r"C:\Python312\python.exe", 0x0040, 0, 1006),
+            // POS-07: PPL-blocked / access-denied (non-zero return_code)
+            (
+                "POS-07",
+                r"C:\Temp\blocked_dumper.exe",
+                0x0010,
+                0xC0000022,
+                1007,
+            ),
+        ];
+
+        for (_id, proc_path, mask, ret_code, pid) in etw_cases {
+            hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+                EtwLsassOpenProcess {
+                    source_pid: pid,
+                    target_pid: 700,
+                    desired_access: mask,
+                    return_code: ret_code,
+                    source_process: proc_path.to_string(),
+                    user_sid: Some("S-1-5-21-1001".to_string()),
+                    timestamp: chrono::Utc::now(),
+                },
+            ));
+            let res = collector.collect_with_sources(&hub, isolated_sec(), false);
+            assert_eq!(res.status, "critical");
+            assert_eq!(res.metrics["severity"], 95);
+            assert_eq!(res.metrics["coverage_status"], "available");
+            assert_eq!(res.metrics["credential_dumping_suspected"], true);
+            assert_eq!(
+                res.feature_quality
+                    .get("credential_dumping_suspected")
+                    .map(String::as_str),
+                Some("observed")
+            );
+            let events = res.metrics["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["source_process"], proc_path);
+            assert_eq!(events[0]["suspicious"], true);
+        }
+
+        // POS-08: Repeated suspicious events (event count accuracy)
+        for i in 0..3u32 {
+            hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+                EtwLsassOpenProcess {
+                    source_pid: 2000 + i,
+                    target_pid: 700,
+                    desired_access: 0x0010,
+                    return_code: 0,
+                    source_process: r"C:\Temp\repeat.exe".to_string(),
+                    user_sid: Some("S-1-5-21-1001".to_string()),
+                    timestamp: chrono::Utc::now(),
+                },
+            ));
+        }
+        let repeat_res = collector.collect_with_sources(&hub, isolated_sec(), false);
+        assert_eq!(repeat_res.status, "critical");
+        assert_eq!(repeat_res.metrics["event_count"], 3);
+
+        // POS-09: ETW-only event (already verified above, confirm with isolated_sec)
+        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+            EtwLsassOpenProcess {
+                source_pid: 3001,
+                target_pid: 700,
+                desired_access: 0x0010,
+                return_code: 0,
+                source_process: r"C:\Temp\etw_only.exe".to_string(),
+                user_sid: None,
+                timestamp: chrono::Utc::now(),
+            },
+        ));
+        let etw_only_res = collector.collect_with_sources(&hub, isolated_sec(), false);
+        assert_eq!(etw_only_res.status, "critical");
+        assert_eq!(etw_only_res.metrics["event_count"], 1);
+
+        // POS-10: Security 4656-only event
+        let sec_4656 = super::super::logon::SecurityLogReadResult {
+            available: true,
+            events: vec![SecurityEventRecord {
+                record_number: 5001,
+                event_id: EVENT_OBJECT_HANDLE,
+                time_generated: 1_700_000_000,
+                strings: vec![
+                    "S-1-5-21-1001".to_string(),
+                    "SOMS".to_string(),
+                    "SANDY".to_string(),
+                    "0x1234".to_string(),
+                    "Security".to_string(),
+                    "Process".to_string(),
+                    r"C:\Windows\System32\lsass.exe".to_string(),
+                    "0x1".to_string(),
+                    "0x0".to_string(),
+                    "0x0010".to_string(),
+                    "0x0".to_string(),
+                    "0x999".to_string(),
+                    r"C:\Temp\sec_only.exe".to_string(),
+                ],
+            }],
+            gap_detected: false,
+            gap_reason: None,
+            new_cursor: None,
+            error: None,
+        };
+        let sec_only_res = collector.collect_with_sources(&hub, sec_4656, true);
+        assert_eq!(sec_only_res.status, "critical");
+        assert_eq!(sec_only_res.metrics["event_count"], 1);
+        assert_eq!(
+            sec_only_res.metrics["events"][0]["source_process"],
+            r"C:\Temp\sec_only.exe"
+        );
+
+        // POS-11: Dual-source ETW + Security 4656 events
+        hub.push_event(crate::etw::EtwEvent::LsassOpenProcess(
+            EtwLsassOpenProcess {
+                source_pid: 5002,
+                target_pid: 700,
+                desired_access: 0x0010,
+                return_code: 0,
+                source_process: r"C:\Temp\dual.exe".to_string(),
+                user_sid: Some("S-1-5-21-1001".to_string()),
+                timestamp: chrono::Utc::now(),
+            },
+        ));
+        let sec_dual = super::super::logon::SecurityLogReadResult {
+            available: true,
+            events: vec![SecurityEventRecord {
+                record_number: 5002,
+                event_id: EVENT_OBJECT_HANDLE,
+                time_generated: 1_700_000_001,
+                strings: vec![
+                    "S-1-5-21-1001".to_string(),
+                    "SOMS".to_string(),
+                    "SANDY".to_string(),
+                    "0x1234".to_string(),
+                    "Security".to_string(),
+                    "Process".to_string(),
+                    r"C:\Windows\System32\lsass.exe".to_string(),
+                    "0x1".to_string(),
+                    "0x0".to_string(),
+                    "0x0010".to_string(),
+                    "0x0".to_string(),
+                    "0x999".to_string(),
+                    r"C:\Temp\dual.exe".to_string(),
+                ],
+            }],
+            gap_detected: false,
+            gap_reason: None,
+            new_cursor: None,
+            error: None,
+        };
+        let dual_res = collector.collect_with_sources(&hub, sec_dual, true);
+        assert_eq!(dual_res.status, "critical");
+        // Note: LsassCollector::collect_with_sources currently appends both ETW and Security findings without cross-source deduplication.
+        assert_eq!(dual_res.metrics["event_count"], 2);
     }
 }

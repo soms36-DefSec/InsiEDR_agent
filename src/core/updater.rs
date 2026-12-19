@@ -111,7 +111,10 @@ pub fn canonical_manifest_message(m: &SignedUpdateManifest) -> Vec<u8> {
 pub fn decode_ed25519_pubkey_hex(raw: &str) -> Result<Vec<u8>, String> {
     let bytes = decode_hex(raw)?;
     if bytes.len() != 32 {
-        return Err(format!("Expected 32-byte Ed25519 public key, got {} bytes", bytes.len()));
+        return Err(format!(
+            "Expected 32-byte Ed25519 public key, got {} bytes",
+            bytes.len()
+        ));
     }
     Ok(bytes)
 }
@@ -165,8 +168,12 @@ pub fn verify_signed_artifact(
         }
     }
 
-    let bytes = fs::read(staged_payload_path)
-        .map_err(|e| format!("Failed to read staged payload {:?}: {e}", staged_payload_path))?;
+    let bytes = fs::read(staged_payload_path).map_err(|e| {
+        format!(
+            "Failed to read staged payload {:?}: {e}",
+            staged_payload_path
+        )
+    })?;
     if bytes.len() as u64 != manifest.size_bytes {
         return Err(format!(
             "Size mismatch: manifest {} != staged {} bytes",
@@ -184,7 +191,12 @@ pub fn verify_signed_artifact(
 
     let msg = canonical_manifest_message(manifest);
     let sig_bytes = decode_hex(&manifest.signature_hex)?;
-    match manifest.signature_scheme.trim().to_ascii_lowercase().as_str() {
+    match manifest
+        .signature_scheme
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "ed25519" => {
             let pk = ed25519_pub_bytes
                 .ok_or_else(|| "Missing Ed25519 publisher public key".to_string())?;
@@ -218,8 +230,8 @@ pub fn verify_signed_artifact(
 
 fn write_staged_file_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let mut f = fs::File::create(path)
-        .map_err(|e| format!("Create file {:?} failed: {e}", path))?;
+    let mut f =
+        fs::File::create(path).map_err(|e| format!("Create file {:?} failed: {e}", path))?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("Write/sync {:?} failed: {e}", path))
@@ -233,11 +245,18 @@ pub fn replace_file_atomically(
     backup_path: Option<&Path>,
 ) -> Result<(), String> {
     if target.exists() {
-        let target_w: Vec<u16> = target.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-        let staged_w: Vec<u16> = staged.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-        let backup_w: Option<Vec<u16>> = backup_path.map(|b| {
-            b.to_string_lossy().encode_utf16().chain(Some(0)).collect()
-        });
+        let target_w: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let staged_w: Vec<u16> = staged
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let backup_w: Option<Vec<u16>> =
+            backup_path.map(|b| b.to_string_lossy().encode_utf16().chain(Some(0)).collect());
         let backup_ptr = backup_w
             .as_ref()
             .map(|v| PCWSTR(v.as_ptr()))
@@ -270,12 +289,18 @@ pub fn replace_file_atomically(
             fs::remove_file(&prev_tmp)
                 .map_err(|e| format!("Clear stale prev backup {:?} failed: {e}", prev_tmp))?;
         }
-        fs::rename(target, &prev_tmp)
-            .map_err(|e| format!("Rename existing target {:?} to {:?} failed: {e}", target, prev_tmp))?;
+        fs::rename(target, &prev_tmp).map_err(|e| {
+            format!(
+                "Rename existing target {:?} to {:?} failed: {e}",
+                target, prev_tmp
+            )
+        })?;
         if let Err(e) = fs::rename(staged, target) {
             if let Err(copy_err) = fs::copy(staged, target) {
                 let _ = fs::rename(&prev_tmp, target);
-                return Err(format!("Atomic swap failed ({e}; copy fallback: {copy_err})"));
+                return Err(format!(
+                    "Atomic swap failed ({e}; copy fallback: {copy_err})"
+                ));
             }
             let _ = fs::remove_file(staged);
         }
@@ -326,8 +351,12 @@ fn read_lkg_state_strict(meta_file: &Path) -> Result<Option<LkgStateRecord>, Str
     if !meta_file.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(meta_file)
-        .map_err(|e| format!("Refusing update: unreadable LKG metadata {:?}: {e}", meta_file))?;
+    let raw = fs::read_to_string(meta_file).map_err(|e| {
+        format!(
+            "Refusing update: unreadable LKG metadata {:?}: {e}",
+            meta_file
+        )
+    })?;
     let parsed: LkgStateRecord = serde_json::from_str(&raw)
         .map_err(|e| format!("Refusing update: corrupt LKG metadata {:?}: {e}", meta_file))?;
     if parsed.active_version.trim().is_empty() {
@@ -389,7 +418,10 @@ pub fn recover_interrupted_update(target_path: &Path) -> Result<Option<String>, 
                 .map_err(|e| format!("Read LKG during pending_verify recovery failed: {e}"))?;
             if let Some(ref exp) = st.lkg_sha256 {
                 if !sha256_hex(&lkg_bytes).eq_ignore_ascii_case(exp) {
-                    return Err("LKG backup SHA-256 mismatch during interrupted-update recovery".to_string());
+                    return Err(
+                        "LKG backup SHA-256 mismatch during interrupted-update recovery"
+                            .to_string(),
+                    );
                 }
             }
             write_staged_file_synced(&bak_tmp, &lkg_bytes)?;
@@ -443,7 +475,8 @@ where
     let mut lkg_preserved = false;
     let mut prev_sha = None;
     if target_path.exists() {
-        let prev_bytes = fs::read(target_path).map_err(|e| format!("Read previous target failed: {e}"))?;
+        let prev_bytes =
+            fs::read(target_path).map_err(|e| format!("Read previous target failed: {e}"))?;
         let computed_prev_sha = sha256_hex(&prev_bytes);
         prev_sha = Some(computed_prev_sha.clone());
         let lkg_tmp = target_path.with_file_name(format!(
@@ -494,8 +527,9 @@ where
             let lkg_bytes = fs::read(&lkg_path)
                 .map_err(|e| format!("Health check failed ({reason}) and LKG read failed: {e}"))?;
             write_staged_file_synced(&rb_stage, &lkg_bytes)?;
-            replace_file_atomically(&rb_stage, target_path, None)
-                .map_err(|e| format!("Health check failed ({reason}) and atomic LKG restore failed: {e}"))?;
+            replace_file_atomically(&rb_stage, target_path, None).map_err(|e| {
+                format!("Health check failed ({reason}) and atomic LKG restore failed: {e}")
+            })?;
         }
         let rolled_record = LkgStateRecord {
             active_version: prev_state
@@ -578,8 +612,8 @@ pub fn rollback_to_lkg(target_path: &Path) -> Result<LkgStateRecord, String> {
 /// Queries the current Win32 Service Control Manager state for `service_name` (`SERVICE_RUNNING = 4`, `SERVICE_STOPPED = 1`).
 pub fn query_scm_service_state(service_name: &str) -> Result<u32, String> {
     use windows::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS,
     };
     let wide: Vec<u16> = service_name.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -630,13 +664,18 @@ pub fn stop_scm_service(service_name: &str, timeout: std::time::Duration) -> Res
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
             .map_err(|e| format!("OpenSCManagerW failed: {e}"))?;
-        let svc = OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_STOP | SERVICE_QUERY_STATUS)
-            .map_err(|e| {
-                let _ = CloseServiceHandle(scm);
-                format!("OpenServiceW('{service_name}') failed: {e}")
-            })?;
+        let svc = OpenServiceW(
+            scm,
+            PCWSTR(wide.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+        .map_err(|e| {
+            let _ = CloseServiceHandle(scm);
+            format!("OpenServiceW('{service_name}') failed: {e}")
+        })?;
         let mut status = SERVICE_STATUS::default();
-        if QueryServiceStatus(svc, &mut status).is_ok() && status.dwCurrentState == SERVICE_STOPPED {
+        if QueryServiceStatus(svc, &mut status).is_ok() && status.dwCurrentState == SERVICE_STOPPED
+        {
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
             return Ok(());
@@ -645,11 +684,14 @@ pub fn stop_scm_service(service_name: &str, timeout: std::time::Duration) -> Res
         if let Err(e) = ctrl_res {
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
-            return Err(format!("ControlService(STOP, '{service_name}') failed: {e}"));
+            return Err(format!(
+                "ControlService(STOP, '{service_name}') failed: {e}"
+            ));
         }
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            if QueryServiceStatus(svc, &mut status).is_ok() && status.dwCurrentState == SERVICE_STOPPED
+            if QueryServiceStatus(svc, &mut status).is_ok()
+                && status.dwCurrentState == SERVICE_STOPPED
             {
                 let _ = CloseServiceHandle(svc);
                 let _ = CloseServiceHandle(scm);
@@ -659,7 +701,9 @@ pub fn stop_scm_service(service_name: &str, timeout: std::time::Duration) -> Res
         }
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
-        Err(format!("Timed out stopping service '{service_name}' under SCM"))
+        Err(format!(
+            "Timed out stopping service '{service_name}' under SCM"
+        ))
     }
 }
 
@@ -901,7 +945,9 @@ pub fn apply_binary_update_with_ops<O: ServiceLifecycleOps>(
     ops: &mut O,
 ) -> Result<BinaryUpdateStatus, String> {
     if req.manifest.artifact_kind != ArtifactKind::BinaryPackage {
-        return Err("apply_binary_update_with_ops requires ArtifactKind::BinaryPackage".to_string());
+        return Err(
+            "apply_binary_update_with_ops requires ArtifactKind::BinaryPackage".to_string(),
+        );
     }
     if req.service_name.is_none() && !req.skip_scm_check {
         return Err(
@@ -941,7 +987,9 @@ pub fn apply_binary_update_with_ops<O: ServiceLifecycleOps>(
             if req.manifest.require_authenticode {
                 let status = query_pe_signature_status(&p.to_string_lossy());
                 if status != "signed_valid" {
-                    return Err(format!("Applied binary Authenticode check failed ({status})"));
+                    return Err(format!(
+                        "Applied binary Authenticode check failed ({status})"
+                    ));
                 }
             }
             verify_candidate_version_probe(ops, p, &req.manifest.version, req.probe_timeout)?;
@@ -1061,7 +1109,8 @@ where
                     let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                     let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
                     if !ok || !ready || ver.trim().is_empty() {
-                        last_err = format!("Service status probe not ready or missing version: {val}");
+                        last_err =
+                            format!("Service status probe not ready or missing version: {val}");
                     } else if let Some(exp) = expected_version {
                         if ver.trim() != exp.trim() {
                             return Err(format!(
@@ -1074,11 +1123,14 @@ where
                     }
                 }
                 Err(e) => {
-                    last_err = format!("Service '{service_name}' running in SCM but status probe failed: {e}");
+                    last_err = format!(
+                        "Service '{service_name}' running in SCM but status probe failed: {e}"
+                    );
                 }
             },
             Ok(state) => {
-                last_err = format!("Service '{service_name}' SCM state is {state} (expected RUNNING=4)");
+                last_err =
+                    format!("Service '{service_name}' SCM state is {state} (expected RUNNING=4)");
             }
             Err(e) => {
                 last_err = e;
@@ -1143,21 +1195,28 @@ mod tests {
         // 1. Tampered payload fails verification before touching target
         let mut bad_m = m2.clone();
         bad_m.signature_hex = "00".repeat(64);
-        assert!(verify_signed_artifact(&bad_m, &v2_stage, Some("1.0.0"), Some(pub_bytes), None).is_err());
+        assert!(
+            verify_signed_artifact(&bad_m, &v2_stage, Some("1.0.0"), Some(pub_bytes), None)
+                .is_err()
+        );
 
         // 2. Valid v1.1.0 applies cleanly & preserves LKG backup + marks health_state=healthy
-        let out = apply_verified_artifact_atomic(
-            &m2,
-            &v2_stage,
-            &target,
-            Some(pub_bytes),
-            None,
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert!(matches!(out, UpdateApplyOutcome::Applied { lkg_preserved: true, .. }));
+        let out =
+            apply_verified_artifact_atomic(&m2, &v2_stage, &target, Some(pub_bytes), None, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            out,
+            UpdateApplyOutcome::Applied {
+                lkg_preserved: true,
+                ..
+            }
+        ));
         assert_eq!(fs::read(&target).unwrap(), v2_bytes);
-        let st_ok = read_lkg_state_strict(&lkg_meta_path(&target)).unwrap().unwrap();
+        let st_ok = read_lkg_state_strict(&lkg_meta_path(&target))
+            .unwrap()
+            .unwrap();
         assert_eq!(st_ok.health_state, "healthy");
 
         // 3. v1.2.0 passes signature but fails post-apply SCM/version health check -> auto rollback to v1.1.0 & NOT healthy!
@@ -1178,18 +1237,19 @@ mod tests {
         let sig3 = kp.sign(&canonical_manifest_message(&m3));
         m3.signature_hex = sig3.as_ref().iter().map(|b| format!("{b:02x}")).collect();
 
-        let rb = apply_verified_artifact_atomic(
-            &m3,
-            &v3_stage,
-            &target,
-            Some(pub_bytes),
-            None,
-            |_| Err("service version mismatch under SCM".to_string()),
-        )
-        .unwrap();
-        assert!(matches!(rb, UpdateApplyOutcome::RolledBackAfterFailedCheck { .. }));
+        let rb =
+            apply_verified_artifact_atomic(&m3, &v3_stage, &target, Some(pub_bytes), None, |_| {
+                Err("service version mismatch under SCM".to_string())
+            })
+            .unwrap();
+        assert!(matches!(
+            rb,
+            UpdateApplyOutcome::RolledBackAfterFailedCheck { .. }
+        ));
         assert_eq!(fs::read(&target).unwrap(), v2_bytes);
-        let st_rb = read_lkg_state_strict(&lkg_meta_path(&target)).unwrap().unwrap();
+        let st_rb = read_lkg_state_strict(&lkg_meta_path(&target))
+            .unwrap()
+            .unwrap();
         assert_eq!(st_rb.health_state, "rolled_back");
         assert_eq!(st_rb.active_version, "1.1.0");
 
@@ -1197,12 +1257,27 @@ mod tests {
         let mut m_old = m2.clone();
         m_old.version = "0.9.0".into();
         let sig_old = kp.sign(&canonical_manifest_message(&m_old));
-        m_old.signature_hex = sig_old.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        assert!(verify_signed_artifact(&m_old, &v2_stage, Some("1.1.0"), Some(pub_bytes), None).is_err());
+        m_old.signature_hex = sig_old
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            verify_signed_artifact(&m_old, &v2_stage, Some("1.1.0"), Some(pub_bytes), None)
+                .is_err()
+        );
 
         // 5. Corrupt LKG metadata fails closed instead of bypassing version floor
         fs::write(lkg_meta_path(&target), b"{corrupt json").unwrap();
-        assert!(apply_verified_artifact_atomic(&m2, &v2_stage, &target, Some(pub_bytes), None, |_| Ok(())).is_err());
+        assert!(apply_verified_artifact_atomic(
+            &m2,
+            &v2_stage,
+            &target,
+            Some(pub_bytes),
+            None,
+            |_| Ok(())
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1288,8 +1363,8 @@ mod tests {
     fn assert_pid_terminated(pid: u32, label: &str) {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
         use windows::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE,
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
         const STILL_ACTIVE_CODE: u32 = 259;
 
@@ -1323,7 +1398,11 @@ mod tests {
 
         match role.as_str() {
             "grandchild" => {
-                write_fixture_marker_atomic(&dir, "grandchild.pid", &std::process::id().to_string());
+                write_fixture_marker_atomic(
+                    &dir,
+                    "grandchild.pid",
+                    &std::process::id().to_string(),
+                );
                 std::thread::sleep(Duration::from_secs(30));
             }
             "parent" => {
@@ -1398,10 +1477,16 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
 
-        assert!(ready_exists, "local child process must signal readiness before timeout");
+        assert!(
+            ready_exists,
+            "local child process must signal readiness before timeout"
+        );
         assert!(res.is_err(), "Hanging probe must fail on timeout");
         let msg = res.unwrap_err();
-        assert!(msg.contains("timed out") && msg.contains("terminated"), "got: {msg}");
+        assert!(
+            msg.contains("timed out") && msg.contains("terminated"),
+            "got: {msg}"
+        );
         assert!(
             elapsed >= Duration::from_millis(550),
             "Timeout must wait until deadline (~{:?}), exited too early in {:?}",
@@ -1443,13 +1528,18 @@ mod tests {
         }
 
         impl ServiceLifecycleOps for MockOps {
-            fn stop_service(&mut self, service_name: &str, _timeout: Duration) -> Result<(), String> {
+            fn stop_service(
+                &mut self,
+                service_name: &str,
+                _timeout: Duration,
+            ) -> Result<(), String> {
                 self.events.push(format!("stop:{service_name}"));
                 Ok(())
             }
             fn start_service(&mut self, service_name: &str) -> Result<(), String> {
                 self.installed_ver = self.on_disk_version();
-                self.events.push(format!("start:{service_name}:{}", self.installed_ver));
+                self.events
+                    .push(format!("start:{service_name}:{}", self.installed_ver));
                 if self.installed_ver == "1.0.0" && !self.lkg_starts {
                     return Err("LKG service failed to start".to_string());
                 }
@@ -1461,8 +1551,10 @@ mod tests {
                 expected_version: Option<&str>,
                 _timeout: Duration,
             ) -> Result<serde_json::Value, String> {
-                self.events
-                    .push(format!("verify_ready:{service_name}:{:?}", expected_version));
+                self.events.push(format!(
+                    "verify_ready:{service_name}:{:?}",
+                    expected_version
+                ));
                 let cur = self.installed_ver.clone();
                 let ready = if cur == "2.0.0" {
                     self.candidate_ready
@@ -1470,7 +1562,9 @@ mod tests {
                     self.lkg_ready
                 };
                 if !ready {
-                    return Err(format!("Service '{service_name}' v{cur} failed spool initialization"));
+                    return Err(format!(
+                        "Service '{service_name}' v{cur} failed spool initialization"
+                    ));
                 }
                 if let Some(exp) = expected_version {
                     if cur != exp {
@@ -1608,7 +1702,9 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), v1_bytes);
         assert!(rb_ops.events.contains(&"probe:--version:2.0.0".to_string()));
         assert!(rb_ops.events.contains(&"start:InsiEDR:1.0.0".to_string()));
-        assert!(rb_ops.events.contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
+        assert!(rb_ops
+            .events
+            .contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
 
         // 2. Restored file alone is INSUFFICIENT: if LKG service does not become ready, updater MUST return Err
         let mut fail_lkg_ops = MockOps {
@@ -1662,8 +1758,13 @@ mod tests {
             &mut to_ops,
         )
         .unwrap();
-        assert!(matches!(to_res, BinaryUpdateStatus::RolledBackHealthy { .. }));
-        assert!(to_ops.events.contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
+        assert!(matches!(
+            to_res,
+            BinaryUpdateStatus::RolledBackHealthy { .. }
+        ));
+        assert!(to_ops
+            .events
+            .contains(&"verify_ready:InsiEDR:Some(\"1.0.0\")".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1,0 +1,8 @@
+{
+    "simulation_type":  "live_negative_control",
+    "baseline_start":  "2026-12-10T09:10:43.6991722Z",
+    "attack_id":  "LSASS-LIVE-001",
+    "baseline_end":  "2026-12-10T09:13:43.7266630Z",
+    "t_end":  "2026-12-10T09:14:13.8327341Z",
+    "t_start":  "2026-12-10T09:13:53.2947051Z"
+}

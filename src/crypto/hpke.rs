@@ -1,5 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine as _};
-use ring::aead::{Aad, BoundKey, Nonce, NonceSequence, SealingKey, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::aead::{
+    Aad, BoundKey, Nonce, NonceSequence, SealingKey, UnboundKey, AES_256_GCM, NONCE_LEN,
+};
 use ring::error::Unspecified;
 use ring::hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -25,11 +27,15 @@ impl std::error::Error for HpkeError {}
 impl fmt::Display for HpkeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidKeyLength => write!(f, "Invalid key length for X25519 (expected 32 bytes)"),
+            Self::InvalidKeyLength => {
+                write!(f, "Invalid key length for X25519 (expected 32 bytes)")
+            }
             Self::InvalidPublicKey => write!(f, "Invalid X25519 public key"),
             Self::KeyDerivationError => write!(f, "HKDF-SHA256 key derivation failed"),
             Self::EncryptionError => write!(f, "HPKE AEAD encryption failed"),
-            Self::DecryptionError => write!(f, "HPKE AEAD decryption or authentication tag mismatch"),
+            Self::DecryptionError => {
+                write!(f, "HPKE AEAD decryption or authentication tag mismatch")
+            }
             Self::Base64Error(e) => write!(f, "Base64 decode error: {}", e),
         }
     }
@@ -177,4 +183,3 @@ mod tests {
         assert!(!cipher_b64.is_empty());
     }
 }
-

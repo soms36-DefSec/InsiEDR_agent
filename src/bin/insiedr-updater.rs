@@ -18,7 +18,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-fn resolve_ed25519_pubkey(args: &[String], cfg: Option<&AgentConfig>) -> Result<Option<Vec<u8>>, String> {
+fn resolve_ed25519_pubkey(
+    args: &[String],
+    cfg: Option<&AgentConfig>,
+) -> Result<Option<Vec<u8>>, String> {
     if let Some(w) = args.windows(2).find(|w| w[0] == "--ed25519-pubkey") {
         return decode_ed25519_pubkey_hex(&w[1]).map(Some);
     }
@@ -153,7 +156,9 @@ fn query_scm_service_start_name(service_name: &str) -> Result<String, String> {
         if needed == 0 {
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
-            return Err(format!("QueryServiceConfigW('{service_name}') returned 0 bytes needed"));
+            return Err(format!(
+                "QueryServiceConfigW('{service_name}') returned 0 bytes needed"
+            ));
         }
 
         let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
@@ -462,7 +467,8 @@ fn main() {
             Ok(st) => {
                 if let Some(ref svc) = svc_name {
                     if let Err(e) = start_scm_service(svc).and_then(|_| {
-                        verify_service_running_and_version(svc, None, Duration::from_secs(30)).map(|_| ())
+                        verify_service_running_and_version(svc, None, Duration::from_secs(30))
+                            .map(|_| ())
                     }) {
                         eprintln!("[Updater] Rollback restored file but failed starting SCM service '{svc}': {e}");
                         std::process::exit(1);
@@ -527,7 +533,10 @@ fn main() {
                     ed25519_pub.as_deref(),
                     hmac_key.as_deref(),
                 ) {
-                    Ok(_) => println!("[Updater] Verified staged artifact cleanly ({})", manifest.version),
+                    Ok(_) => println!(
+                        "[Updater] Verified staged artifact cleanly ({})",
+                        manifest.version
+                    ),
                     Err(e) => {
                         eprintln!("[Updater] Verification failed: {e}");
                         std::process::exit(1);
@@ -554,8 +563,9 @@ fn main() {
                         ed25519_pub.as_deref(),
                         hmac_key.as_deref(),
                         |p| {
-                            let raw = fs::read_to_string(p)
-                                .map_err(|e| format!("Failed reading applied policy bundle: {e}"))?;
+                            let raw = fs::read_to_string(p).map_err(|e| {
+                                format!("Failed reading applied policy bundle: {e}")
+                            })?;
                             serde_json::from_str::<PolicyMatrix>(&raw)
                                 .map(|_| ())
                                 .map_err(|e| format!("Invalid PolicyMatrix JSON after swap: {e}"))
@@ -654,7 +664,10 @@ mod tests {
 
     #[test]
     fn parse_check_brokers_args_defaults_and_flags() {
-        let args = vec!["insiedr-updater.exe".to_string(), "--check-brokers".to_string()];
+        let args = vec![
+            "insiedr-updater.exe".to_string(),
+            "--check-brokers".to_string(),
+        ];
         let parsed = parse_check_brokers_args(&args).unwrap();
         assert_eq!(
             parsed,
@@ -709,7 +722,10 @@ mod tests {
             "--wait-secs".to_string(),
             "60".to_string(),
         ];
-        assert_eq!(parse_check_brokers_args(&boundary_60).unwrap().wait_secs, 60);
+        assert_eq!(
+            parse_check_brokers_args(&boundary_60).unwrap().wait_secs,
+            60
+        );
 
         let missing_val = vec![
             "insiedr-updater.exe".to_string(),
@@ -767,7 +783,10 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["exit_code"], serde_json::json!(5));
         assert_eq!(parsed["session_zero_pids"], serde_json::json!([999]));
-        assert_eq!(parsed["supervisor_privilege_unavailable"], serde_json::json!(true));
+        assert_eq!(
+            parsed["supervisor_privilege_unavailable"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]

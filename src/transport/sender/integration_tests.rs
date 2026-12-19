@@ -27,7 +27,9 @@ async fn spawn_server(
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 16384];
                 let head_end = loop {
-                    let Ok(n) = sock.read(&mut chunk).await else { return };
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
                     if n == 0 {
                         return;
                     }
@@ -41,11 +43,14 @@ async fn spawn_server(
                     .lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
                     })
                     .unwrap_or(0);
                 while buf.len() < head_end + length {
-                    let Ok(n) = sock.read(&mut chunk).await else { return };
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
                     if n == 0 {
                         break;
                     }
@@ -117,14 +122,28 @@ impl Fixture {
         cfg.batch_max_events = 200;
         let spooler = SqliteSpooler::new(&dir.join("spool.db"), 100_000).unwrap();
         if events > 0 {
-            freeze_event_batches(&cfg, &spooler, "alice", (0..events).map(event).collect()).unwrap();
+            freeze_event_batches(&cfg, &spooler, "alice", (0..events).map(event).collect())
+                .unwrap();
         }
-        Self { dir, cfg, spooler, cache: AsyncMutex::new(TelemetryStateCache::new(300)) }
+        Self {
+            dir,
+            cfg,
+            spooler,
+            cache: AsyncMutex::new(TelemetryStateCache::new(300)),
+        }
     }
 
     async fn drain(&self, url: &str, runtime: &mut SenderRuntimeState) -> DrainStepOutcome {
         let transport = InsiTransportClient::new(url);
-        drain_spool_slice(&self.cfg, &self.spooler, &transport, &self.cache, runtime, None).await
+        drain_spool_slice(
+            &self.cfg,
+            &self.spooler,
+            &transport,
+            &self.cache,
+            runtime,
+            None,
+        )
+        .await
     }
 }
 
@@ -148,23 +167,41 @@ async fn undecryptable_batch_is_kept_and_retried_after_the_server_delay() {
     let fx = Fixture::new(1);
     let batches = stored_batches(&fx.spooler);
     let (url, hits, handle) = spawn_server(|_, _| {
-        (503, vec![("Retry-After", "60".into())], r#"{"detail":"cannot decrypt this batch"}"#.into())
+        (
+            503,
+            vec![("Retry-After", "60".into())],
+            r#"{"detail":"cannot decrypt this batch"}"#.into(),
+        )
     })
     .await;
     let mut runtime = SenderRuntimeState::new();
     let outcome = fx.drain(&url, &mut runtime).await;
-    assert_eq!(outcome, DrainStepOutcome::Throttled { retry_after_ms: 60_000 });
+    assert_eq!(
+        outcome,
+        DrainStepOutcome::Throttled {
+            retry_after_ms: 60_000
+        }
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(fx.spooler.queue_depth(), 1, "the batch must stay stored");
     assert_eq!(fx.spooler.health_metrics().quarantined_count, 0);
     let wait = runtime.throttled_until.expect("delay recorded") - TokioInstant::now();
-    assert!(wait > Duration::from_secs(55), "waits as the server asked: {wait:?}");
+    assert!(
+        wait > Duration::from_secs(55),
+        "waits as the server asked: {wait:?}"
+    );
     handle.abort();
 
     let known = batches.clone();
     let (url, _, handle) = spawn_server(move |_, head| answer_by_id(&known, head)).await;
     let outcome = fx.drain(&url, &mut runtime).await;
-    assert_eq!(outcome, DrainStepOutcome::SentBatch { batch_id: batches[0].0.clone(), events: 1 });
+    assert_eq!(
+        outcome,
+        DrainStepOutcome::SentBatch {
+            batch_id: batches[0].0.clone(),
+            events: 1
+        }
+    );
     assert_eq!(fx.spooler.queue_depth(), 0);
     assert!(runtime.throttled_until.is_none());
     handle.abort();
@@ -185,7 +222,11 @@ async fn refused_batch_is_set_aside_and_the_next_one_still_arrives() {
     let log = received.clone();
     let (url, _, handle) = spawn_server(move |_, head| {
         if head.contains(refused.as_str()) {
-            return (422, vec![], r#"{"detail":"all events outside the replay window"}"#.into());
+            return (
+                422,
+                vec![],
+                r#"{"detail":"all events outside the replay window"}"#.into(),
+            );
         }
         let answer = answer_by_id(&known, head);
         log.lock().unwrap().push(answer.2.clone());
@@ -194,7 +235,13 @@ async fn refused_batch_is_set_aside_and_the_next_one_still_arrives() {
     .await;
     let mut runtime = SenderRuntimeState::new();
     let outcome = fx.drain(&url, &mut runtime).await;
-    assert_eq!(outcome, DrainStepOutcome::SentBatch { batch_id: batches[1].0.clone(), events: 1 });
+    assert_eq!(
+        outcome,
+        DrainStepOutcome::SentBatch {
+            batch_id: batches[1].0.clone(),
+            events: 1
+        }
+    );
     assert_eq!(fx.spooler.queue_depth(), 0);
     assert_eq!(fx.spooler.health_metrics().quarantined_count, 1);
     assert_eq!(received.lock().unwrap().len(), 1);
@@ -207,7 +254,11 @@ async fn refused_batch_is_set_aside_and_the_next_one_still_arrives() {
 async fn expired_token_enrolls_again_and_stores_the_new_token() {
     let mut fx = Fixture::new(1);
     let cfg_path = fx.dir.join("agent_config.json");
-    std::fs::write(&cfg_path, r#"{"agent_id":"AGENT-IT","server_url":"http://127.0.0.1"}"#).unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"agent_id":"AGENT-IT","server_url":"http://127.0.0.1"}"#,
+    )
+    .unwrap();
     fx.cfg.loaded_config_path = Some(cfg_path.clone());
     fx.cfg.enrollment_token = Some("enroll-it".into());
     let registrations = Arc::new(AtomicUsize::new(0));
@@ -229,10 +280,17 @@ async fn expired_token_enrolls_again_and_stores_the_new_token() {
     let outcome = fx.drain(&url, &mut runtime).await;
     assert_eq!(outcome, DrainStepOutcome::AuthExpired);
     assert_eq!(registrations.load(Ordering::SeqCst), 1);
-    assert_eq!(fx.spooler.queue_depth(), 1, "the batch waits for the new token");
+    assert_eq!(
+        fx.spooler.queue_depth(),
+        1,
+        "the batch waits for the new token"
+    );
     assert!(!runtime.needs_token_refresh);
     let stored = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(stored.contains("fresh-token-it"), "new token stored: {stored}");
+    assert!(
+        stored.contains("fresh-token-it"),
+        "new token stored: {stored}"
+    );
     assert!(stored.contains("AGENT-IT"), "other settings kept: {stored}");
 
     // A second 401 right away must not enroll again: the server is not asked in a loop.
@@ -268,7 +326,10 @@ fn task_results_survive_a_restart() {
     // Recent writes may still be in the write-ahead log next to the database.
     for file in [path.clone(), dir.join("spool.db-wal")] {
         let raw = std::fs::read(&file).unwrap_or_default();
-        assert!(!raw.windows(16).any(|w| w == b"evidence for sca"), "stored encrypted in {file:?}");
+        assert!(
+            !raw.windows(16).any(|w| w == b"evidence for sca"),
+            "stored encrypted in {file:?}"
+        );
     }
     {
         let spooler = SqliteSpooler::new(&path, 500).unwrap();
@@ -306,7 +367,11 @@ async fn burst_of_events_arrives_exactly_once_through_an_overloaded_server() {
     let count = requests.clone();
     let (url, _, handle) = spawn_server(move |_, head| {
         if count.fetch_add(1, Ordering::SeqCst) % 3 == 2 {
-            return (503, vec![("Retry-After", "1".into())], r#"{"detail":"busy"}"#.into());
+            return (
+                503,
+                vec![("Retry-After", "1".into())],
+                r#"{"detail":"busy"}"#.into(),
+            );
         }
         let answer = answer_by_id(&known, head);
         if let Some((id, _)) = known.iter().find(|(id, _)| head.contains(id.as_str())) {
@@ -325,16 +390,29 @@ async fn burst_of_events_arrives_exactly_once_through_an_overloaded_server() {
     let sent_in = send_start.elapsed();
     handle.abort();
 
-    assert_eq!(fx.spooler.queue_depth(), 0, "all batches delivered within {steps} attempts");
+    assert_eq!(
+        fx.spooler.queue_depth(),
+        0,
+        "all batches delivered within {steps} attempts"
+    );
     assert_eq!(fx.spooler.health_metrics().quarantined_count, 0);
     let received = received.lock().unwrap();
     assert_eq!(received.len(), batches.len());
-    assert!(received.values().all(|&n| n == 1), "no batch delivered twice");
+    assert!(
+        received.values().all(|&n| n == 1),
+        "no batch delivered twice"
+    );
     println!(
         "::notice title=Sender burst::{EVENTS} events in {} batches: stored in {stored_in:?}, sent in {sent_in:?} with {} requests",
         batches.len(),
         requests.load(Ordering::SeqCst)
     );
-    assert!(stored_in < Duration::from_secs(30), "storing took {stored_in:?}");
-    assert!(sent_in < Duration::from_secs(30), "sending took {sent_in:?}");
+    assert!(
+        stored_in < Duration::from_secs(30),
+        "storing took {stored_in:?}"
+    );
+    assert!(
+        sent_in < Duration::from_secs(30),
+        "sending took {sent_in:?}"
+    );
 }

@@ -1,8 +1,8 @@
 use std::mem;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-    JobObjectCpuRateControlInformation, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
+    SetInformationJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -11,15 +11,18 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 /// Guarantees the EDR sensor never impacts employee PC responsiveness.
 pub fn set_cpu_rate_cap(max_rate_basis_points: u32) -> Result<(), String> {
     if max_rate_basis_points == 0 || max_rate_basis_points > 10_000 {
-        return Err("CPU rate cap must be between 1 and 10000 basis points (0.01% - 100.0%)".to_string());
+        return Err(
+            "CPU rate cap must be between 1 and 10000 basis points (0.01% - 100.0%)".to_string(),
+        );
     }
 
     unsafe {
-        let job = CreateJobObjectW(None, None)
-            .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
+        let job =
+            CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
 
         let mut cpu_rate: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = mem::zeroed();
-        cpu_rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        cpu_rate.ControlFlags =
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
         cpu_rate.Anonymous.CpuRate = max_rate_basis_points; // e.g. 300 = 3%
 
         if let Err(e) = SetInformationJobObject(

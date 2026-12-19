@@ -39,7 +39,12 @@ impl RotatingLog {
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let written = file.metadata()?.len();
-        Ok(Self { path: path.to_path_buf(), max_bytes, file: Some(file), written })
+        Ok(Self {
+            path: path.to_path_buf(),
+            max_bytes,
+            file: Some(file),
+            written,
+        })
     }
 
     fn write_line(&mut self, line: &str) -> std::io::Result<()> {
@@ -49,7 +54,12 @@ impl RotatingLog {
             self.written = 0;
         }
         if self.file.is_none() {
-            self.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
+            self.file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
         }
         if let Some(file) = self.file.as_mut() {
             let entry = format!("{line}\r\n");
@@ -65,15 +75,17 @@ pub fn redirect_output(path: &Path, stamp: fn() -> String) -> std::io::Result<()
     let mut log = RotatingLog::open(path, MAX_LOG_BYTES)?;
     let (reader, writer) = std::io::pipe()?;
     // This thread must never print: it is the reader of its own output.
-    std::thread::Builder::new().name("insiedr-log".to_string()).spawn(move || {
-        let mut reader = BufReader::new(reader);
-        let mut buf = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
-            let text = String::from_utf8_lossy(&buf);
-            let _ = log.write_line(&format!("{} {}", stamp(), text.trim_end()));
-            buf.clear();
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("insiedr-log".to_string())
+        .spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&buf);
+                let _ = log.write_line(&format!("{} {}", stamp(), text.trim_end()));
+                buf.clear();
+            }
+        })?;
     // The write end stays open for the life of the process.
     let handle = writer.into_raw_handle();
     for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
@@ -100,7 +112,10 @@ mod tests {
         }
         drop(log);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "third line\r\n");
-        assert_eq!(std::fs::read_to_string(dir.join("service.log.1")).unwrap(), "second line\r\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("service.log.1")).unwrap(),
+            "second line\r\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

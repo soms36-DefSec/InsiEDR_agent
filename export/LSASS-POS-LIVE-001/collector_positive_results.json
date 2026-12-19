@@ -1,0 +1,316 @@
+[
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.704Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": false,
+        "etw_kernel_audit_active": true,
+        "event_count": 1,
+        "events": [
+          {
+            "access_mask": "0x1000",
+            "actor_user": null,
+            "event_id": "11905da3-f0cf-4f10-9950-a252273b886b",
+            "event_time": "2026-12-10T09:38:20.703Z",
+            "incident_id": "lsass-C:\\Windows\\System32\\svchost.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Windows\\System32\\svchost.exe",
+            "suspicious": false,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": false,
+        "security_log_gap_detected": false,
+        "severity": 20,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "success",
+      "success": true
+    },
+    "return_code": 0,
+    "variation": "1_benign_query"
+  },
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.705Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": true,
+        "etw_kernel_audit_active": true,
+        "event_count": 1,
+        "events": [
+          {
+            "access_mask": "0x10",
+            "actor_user": "S-1-5-21-1001",
+            "event_id": "2524cf95-9ba9-44d9-ac0b-fccda7d7808b",
+            "event_time": "2026-12-10T09:38:20.705Z",
+            "incident_id": "lsass-C:\\Tools\\surrogate_test.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\surrogate_test.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": false,
+        "security_log_gap_detected": false,
+        "severity": 95,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "critical",
+      "success": true
+    },
+    "return_code": 0,
+    "variation": "2_suspicious_vm_read"
+  },
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.705Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": true,
+        "etw_kernel_audit_active": true,
+        "event_count": 1,
+        "events": [
+          {
+            "access_mask": "0x1fffff",
+            "actor_user": null,
+            "event_id": "164300e9-ab53-4b21-8b2c-a9fa42fc88bf",
+            "event_time": "2026-12-10T09:38:20.705Z",
+            "incident_id": "lsass-C:\\Tools\\denied_test.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\denied_test.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": false,
+        "security_log_gap_detected": false,
+        "severity": 95,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "critical",
+      "success": true
+    },
+    "variation": "3_denied_access"
+  },
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.706Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": true,
+        "etw_kernel_audit_active": true,
+        "event_count": 3,
+        "events": [
+          {
+            "access_mask": "0x8",
+            "actor_user": null,
+            "event_id": "884c4f90-48e3-484e-a792-b4bd9b2e73df",
+            "event_time": "2026-12-10T09:38:20.705Z",
+            "incident_id": "lsass-C:\\Tools\\repeat_test.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\repeat_test.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          },
+          {
+            "access_mask": "0x40",
+            "actor_user": null,
+            "event_id": "e7e275b7-d198-4a80-bab3-5ce05f1fdf07",
+            "event_time": "2026-12-10T09:38:20.705Z",
+            "incident_id": "lsass-C:\\Tools\\repeat_test.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\repeat_test.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          },
+          {
+            "access_mask": "0x10",
+            "actor_user": null,
+            "event_id": "bf0f1635-252c-487f-b036-22cd6f329f77",
+            "event_time": "2026-12-10T09:38:20.705Z",
+            "incident_id": "lsass-C:\\Tools\\repeat_test.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\repeat_test.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": false,
+        "security_log_gap_detected": false,
+        "severity": 95,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "critical",
+      "success": true
+    },
+    "variation": "4_repeated_requests"
+  },
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.706Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": true,
+        "etw_kernel_audit_active": true,
+        "event_count": 2,
+        "events": [
+          {
+            "access_mask": "0x10",
+            "actor_user": null,
+            "event_id": "c40c67b0-b8e9-4593-8376-9ebdfdd6cea3",
+            "event_time": "2026-12-10T09:38:20.706Z",
+            "incident_id": "lsass-C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          },
+          {
+            "access_mask": "0x10",
+            "actor_user": null,
+            "event_id": "d1d503c4-c7c6-4d70-be68-74df74453555",
+            "event_time": "2026-12-10T09:38:20.706Z",
+            "incident_id": "lsass-C:\\Python312\\python.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Python312\\python.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": false,
+        "security_log_gap_detected": false,
+        "severity": 95,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "critical",
+      "success": true
+    },
+    "variation": "5_different_sources"
+  },
+  {
+    "result": {
+      "collected_at": "2026-12-10T09:38:20.706Z",
+      "collector": "lsass-monitor",
+      "feature_quality": {
+        "credential_dumping_suspected": "observed",
+        "event_count": "observed"
+      },
+      "hostname": "",
+      "payload": {
+        "coverage_status": "available",
+        "credential_dumping_suspected": true,
+        "etw_kernel_audit_active": true,
+        "event_count": 2,
+        "events": [
+          {
+            "access_mask": "0x0010",
+            "actor_user": "SOMS",
+            "event_id": "4a22be3d-eae1-44e3-a189-03308b6fbc92",
+            "event_time": "2026-12-10T09:38:20.000Z",
+            "incident_id": "lsass-C:\\Tools\\dual_source.exe-9001",
+            "record_number": 9001,
+            "source_process": "C:\\Tools\\dual_source.exe",
+            "suspicious": true,
+            "target_object": "C:\\Windows\\System32\\lsass.exe",
+            "win_event_id": 4656
+          },
+          {
+            "access_mask": "0x10",
+            "actor_user": null,
+            "event_id": "fa832ff9-83a9-4850-9109-c2973840da54",
+            "event_time": "2026-12-10T09:38:20.706Z",
+            "incident_id": "lsass-C:\\Tools\\dual_source.exe-24720",
+            "record_number": 24720,
+            "source_process": "C:\\Tools\\dual_source.exe",
+            "suspicious": true,
+            "target_object": "lsass.exe",
+            "win_event_id": 5
+          }
+        ],
+        "object_access_audit_active": true,
+        "security_log_gap_detected": false,
+        "severity": 95,
+        "target_process": "lsass.exe"
+      },
+      "quality": {
+        "elevated": true,
+        "exact": true,
+        "heuristic": false,
+        "partial": false
+      },
+      "status": "critical",
+      "success": true
+    },
+    "variation": "6_7_etw_and_security_dual"
+  }
+]

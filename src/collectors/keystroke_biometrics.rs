@@ -8,9 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 // VK_BACK = 0x08
@@ -32,11 +31,11 @@ pub struct KeystrokeState {
     /// Atomic [dwell_ms, flight_ms] pairs captured in strict chronological order on the local hook
     pub completed_pairs: Vec<[f64; 2]>,
     pub backspace_count: u32,
-    pub total_keys:      u32,
+    pub total_keys: u32,
     /// Per-key press: vk_code -> (down_instant, flight_ms_measured_at_press)
-    pub key_down_at:     HashMap<u32, (Instant, f64)>,
+    pub key_down_at: HashMap<u32, (Instant, f64)>,
     /// Instant when most recent key was released
-    pub last_key_up_at:  Option<Instant>,
+    pub last_key_up_at: Option<Instant>,
 
     /// Partitions by (session_id, username) to isolate concurrent interactive sessions
     pub partitions: HashMap<(u32, String), SessionKeystrokePartition>,
@@ -72,11 +71,11 @@ impl KeystrokeState {
             if vk == VK_BACK_CODE {
                 self.backspace_count += 1;
             }
-
         } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
             // Retrieve the exact keydown timestamp and flight time for THIS key
             if let Some((down_at, flight_ms)) = self.key_down_at.remove(&vk) {
-                if let Some(dwell_ms) = now.checked_duration_since(down_at)
+                if let Some(dwell_ms) = now
+                    .checked_duration_since(down_at)
                     .map(|d| d.as_secs_f64() * 1000.0)
                 {
                     // Human key-hold duration: 1–500 ms
@@ -108,15 +107,16 @@ impl KeystrokeState {
         backspace_count: u32,
         total_keys: u32,
     ) {
-        let entry = self.partitions.entry((session_id, username.clone())).or_insert_with(|| {
-            SessionKeystrokePartition {
+        let entry = self
+            .partitions
+            .entry((session_id, username.clone()))
+            .or_insert_with(|| SessionKeystrokePartition {
                 session_id,
                 username,
                 completed_pairs: Vec::new(),
                 backspace_count: 0,
                 total_keys: 0,
-            }
-        });
+            });
 
         entry.backspace_count += backspace_count;
         let count = pairs.len() as u32;
@@ -142,9 +142,7 @@ const HOOK_HANDOFF_ABANDONED: u8 = 2;
 /// Provides access to the shared KeystrokeState buffer.
 /// Safe to call from any process or thread; does NOT install hooks.
 pub fn get_or_init_state() -> &'static Arc<Mutex<KeystrokeState>> {
-    KEYSTROKE_STATE.get_or_init(|| {
-        Arc::new(Mutex::new(KeystrokeState::default()))
-    })
+    KEYSTROKE_STATE.get_or_init(|| Arc::new(Mutex::new(KeystrokeState::default())))
 }
 
 pub(crate) fn start_keystroke_hook_with<H, E, FInstall, FPump, FUnhook>(
@@ -181,7 +179,9 @@ where
     }
 
     let _ = get_or_init_state();
-    let generation = hook_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let generation = hook_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
     let handoff = Arc::new(AtomicU8::new(HOOK_HANDOFF_PENDING));
     let handoff_thread = Arc::clone(&handoff);
 
@@ -316,11 +316,7 @@ pub fn ingest_broker_keystroke_telemetry(
 /// Note: On Windows Services (Session 0), low-level keyboard hooks cannot observe
 /// interactive desktops (Session 1+). For service deployments, keystroke telemetry
 /// is captured in Session 1+ by `insiedr-broker` and bridged via IPC.
-unsafe extern "system" fn keyboard_hook_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && runtime_keystroke_policy_flag().load(Ordering::Relaxed) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode;
@@ -339,17 +335,28 @@ unsafe extern "system" fn keyboard_hook_proc(
 // ─── Stats helpers ───────────────────────────────────────────────────────────
 
 fn mean(v: &[f64]) -> f64 {
-    if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
+    if v.is_empty() {
+        0.0
+    } else {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
 }
 
 fn std_dev(v: &[f64]) -> f64 {
-    if v.len() < 2 { return 0.0; }
+    if v.len() < 2 {
+        return 0.0;
+    }
     let m = mean(v);
     (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
 }
 
-fn chars_per_minute(mean_flight_ms: f64) -> f64 {
-    if mean_flight_ms <= 0.0 { 0.0 } else { 60_000.0 / mean_flight_ms }
+fn chars_per_minute(mean_dwell_ms: f64, mean_flight_ms: f64) -> f64 {
+    let cycle_ms = mean_dwell_ms + mean_flight_ms;
+    if cycle_ms <= 0.0 {
+        0.0
+    } else {
+        60_000.0 / cycle_ms
+    }
 }
 
 // ─── Collector ───────────────────────────────────────────────────────────────
@@ -404,7 +411,9 @@ impl KeystrokeBiometricsCollector {
 }
 
 impl Default for KeystrokeBiometricsCollector {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Collector for KeystrokeBiometricsCollector {
@@ -416,7 +425,10 @@ impl Collector for KeystrokeBiometricsCollector {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         if !self.is_policy_enabled() {
             let mut fq = std::collections::BTreeMap::new();
-            fq.insert("keystroke_timings".to_string(), "policy_disabled".to_string());
+            fq.insert(
+                "keystroke_timings".to_string(),
+                "policy_disabled".to_string(),
+            );
             return CollectorResult::unsupported(
                 self.name(),
                 now,
@@ -453,12 +465,14 @@ impl Collector for KeystrokeBiometricsCollector {
             let user = crate::core::session::get_session_username(sid)
                 .or_else(|| std::env::var("USERNAME").ok())
                 .unwrap_or_else(|| "LocalUser".to_string());
-            let part = partitions.entry((sid, user.clone())).or_insert_with(|| SessionKeystrokePartition {
-                session_id: sid,
-                username: user,
-                completed_pairs: Vec::new(),
-                backspace_count: 0,
-                total_keys: 0,
+            let part = partitions.entry((sid, user.clone())).or_insert_with(|| {
+                SessionKeystrokePartition {
+                    session_id: sid,
+                    username: user,
+                    completed_pairs: Vec::new(),
+                    backspace_count: 0,
+                    total_keys: 0,
+                }
             });
             part.completed_pairs.extend(local_pairs);
             part.backspace_count += local_bc;
@@ -471,31 +485,68 @@ impl Collector for KeystrokeBiometricsCollector {
         // Process each partition strictly isolated — ZERO cross-session contamination!
         let mut session_metrics_list = Vec::new();
         let mut primary_metrics: Option<serde_json::Value> = None;
-        let mut primary_quality = QualityFlags { exact: false, partial: true, elevated: false, heuristic: true };
+        let mut primary_quality = QualityFlags {
+            exact: false,
+            partial: true,
+            elevated: false,
+            heuristic: true,
+        };
 
-        for ((sid, user), part) in partitions.into_iter() {
-            let dwells: Vec<f64> = part.completed_pairs.iter().map(|p| p[0]).collect();
-            let flights: Vec<f64> = part.completed_pairs.iter().map(|p| p[1]).collect();
-            let mean_dwell  = mean(&dwells);
-            let std_dwell   = std_dev(&dwells);
-            let mean_flight = mean(&flights);
-            let std_flight  = std_dev(&flights);
-            let cpm         = chars_per_minute(mean_flight);
-            let backspace_ratio = if part.total_keys > 0 {
-                part.backspace_count as f64 / part.total_keys as f64
-            } else { 0.0 };
+        let mut sorted_partitions: Vec<_> = partitions.into_iter().collect();
+        sorted_partitions.sort_by(|((sid_a, user_a), _), ((sid_b, user_b), _)| {
+            sid_a.cmp(sid_b).then_with(|| user_a.cmp(user_b))
+        });
+
+        for ((sid, user), part) in sorted_partitions {
             let sample_count = part.completed_pairs.len();
+            let (mean_dwell_val, std_dwell_val, mean_flight_val, std_flight_val, cpm_val) =
+                if sample_count > 0 {
+                    let dwells: Vec<f64> = part.completed_pairs.iter().map(|p| p[0]).collect();
+                    let flights: Vec<f64> = part.completed_pairs.iter().map(|p| p[1]).collect();
+                    let mean_dwell = mean(&dwells);
+                    let mean_flight = mean(&flights);
+                    let cpm = chars_per_minute(mean_dwell, mean_flight);
+                    let (std_dwell_val, std_flight_val) = if sample_count >= 2 {
+                        (
+                            json!((std_dev(&dwells) * 100.0).round() / 100.0),
+                            json!((std_dev(&flights) * 100.0).round() / 100.0),
+                        )
+                    } else {
+                        (serde_json::Value::Null, serde_json::Value::Null)
+                    };
+                    (
+                        json!((mean_dwell * 100.0).round() / 100.0),
+                        std_dwell_val,
+                        json!((mean_flight * 100.0).round() / 100.0),
+                        std_flight_val,
+                        json!((cpm * 10.0).round() / 10.0),
+                    )
+                } else {
+                    (
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                        serde_json::Value::Null,
+                    )
+                };
+            let backspace_ratio_val = if part.total_keys > 0 {
+                let ratio = part.backspace_count as f64 / part.total_keys as f64;
+                json!((ratio * 1000.0).round() / 1000.0)
+            } else {
+                serde_json::Value::Null
+            };
 
             let val = json!({
                 "session_id":           sid,
                 "active_user":          user,
                 "keystroke_timings":    part.completed_pairs,
-                "mean_dwell_time_ms":   (mean_dwell  * 100.0).round() / 100.0,
-                "std_dwell_time_ms":    (std_dwell   * 100.0).round() / 100.0,
-                "mean_flight_time_ms":  (mean_flight * 100.0).round() / 100.0,
-                "std_flight_time_ms":   (std_flight  * 100.0).round() / 100.0,
-                "typing_speed_cpm":     (cpm         *  10.0).round() /  10.0,
-                "backspace_ratio":      (backspace_ratio * 1000.0).round() / 1000.0,
+                "mean_dwell_time_ms":   mean_dwell_val,
+                "std_dwell_time_ms":    std_dwell_val,
+                "mean_flight_time_ms":  mean_flight_val,
+                "std_flight_time_ms":   std_flight_val,
+                "typing_speed_cpm":     cpm_val,
+                "backspace_ratio":      backspace_ratio_val,
                 "backspace_count":      part.backspace_count,
                 "total_keys_sampled":   part.total_keys,
                 "dwell_sample_count":   sample_count,
@@ -505,9 +556,19 @@ impl Collector for KeystrokeBiometricsCollector {
             let is_console = user.eq_ignore_ascii_case(&console_user);
             if is_console || primary_metrics.is_none() {
                 primary_quality = if sample_count > 0 {
-                    QualityFlags { exact: true, partial: false, elevated: false, heuristic: false }
+                    QualityFlags {
+                        exact: true,
+                        partial: false,
+                        elevated: false,
+                        heuristic: false,
+                    }
                 } else {
-                    QualityFlags { exact: false, partial: true, elevated: false, heuristic: true }
+                    QualityFlags {
+                        exact: false,
+                        partial: true,
+                        elevated: false,
+                        heuristic: true,
+                    }
                 };
                 primary_metrics = Some(val.clone());
             }
@@ -519,12 +580,12 @@ impl Collector for KeystrokeBiometricsCollector {
             json!({
                 "active_user":          console_user,
                 "keystroke_timings":    [],
-                "mean_dwell_time_ms":   0.0,
-                "std_dwell_time_ms":    0.0,
-                "mean_flight_time_ms":  0.0,
-                "std_flight_time_ms":   0.0,
-                "typing_speed_cpm":     0.0,
-                "backspace_ratio":      0.0,
+                "mean_dwell_time_ms":   null,
+                "std_dwell_time_ms":    null,
+                "mean_flight_time_ms":  null,
+                "std_flight_time_ms":   null,
+                "typing_speed_cpm":     null,
+                "backspace_ratio":      null,
                 "backspace_count":      0,
                 "total_keys_sampled":   0,
                 "dwell_sample_count":   0,
@@ -544,15 +605,14 @@ impl Collector for KeystrokeBiometricsCollector {
         if let Some(obj) = top_level.as_object_mut() {
             obj.insert("policy_enabled".to_string(), json!(true));
             obj.insert("coverage_status".to_string(), json!(coverage_status));
+            obj.insert(
+                "collected_at".to_string(),
+                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            );
             obj.insert("sessions".to_string(), json!(session_metrics_list));
         }
 
-        CollectorResult::success(
-            self.name(),
-            now,
-            top_level,
-            primary_quality,
-        )
+        CollectorResult::success(self.name(), now, top_level, primary_quality)
     }
 }
 
@@ -571,30 +631,43 @@ mod tests {
 
     #[test]
     fn test_keystroke_collector_runs() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let disabled = KeystrokeBiometricsCollector::new();
         let disabled_res = disabled.collect();
-        assert_eq!(disabled_res.name, "keystroke-collector");
+        assert_eq!(disabled_res.name, "keystroke-biometrics");
         assert_eq!(disabled_res.status, "unsupported");
         assert_eq!(disabled_res.metrics["policy_enabled"], false);
 
         let collector = KeystrokeBiometricsCollector::with_enabled(true);
         let res = collector.collect();
-        assert_eq!(res.name, "keystroke-collector");
+        assert_eq!(res.name, "keystroke-biometrics");
         assert!(res.success);
         assert_eq!(res.metrics["policy_enabled"], true);
         assert_ne!(res.metrics["coverage_status"], "policy_disabled");
         assert!(res.metrics.get("mean_dwell_time_ms").is_some());
-        assert_eq!(res.metrics.get("dwell_sample_count"), res.metrics.get("flight_sample_count"));
+        assert_eq!(
+            res.metrics.get("dwell_sample_count"),
+            res.metrics.get("flight_sample_count")
+        );
     }
 
     #[test]
     fn test_shared_policy_flag_and_broker_ingestion_coverage_status() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let flag = Arc::new(AtomicBool::new(true));
         let collector = KeystrokeBiometricsCollector::with_shared_policy_flag(flag.clone());
 
-        ingest_broker_keystroke_telemetry(1, "alice".to_string(), vec![[80.0, 110.0], [90.0, 120.0]], 1, 10);
+        ingest_broker_keystroke_telemetry(
+            1,
+            "alice".to_string(),
+            vec![[80.0, 110.0], [90.0, 120.0]],
+            1,
+            10,
+        );
         let active_res = collector.collect();
         assert!(active_res.success);
         assert_eq!(active_res.status, "success");
@@ -690,13 +763,19 @@ mod tests {
         // Concurrent sessions MUST remain strictly partitioned
         assert_eq!(state.partitions.len(), 2);
 
-        let alice_part = state.partitions.get(&(1, "alice".to_string())).expect("alice partition missing");
+        let alice_part = state
+            .partitions
+            .get(&(1, "alice".to_string()))
+            .expect("alice partition missing");
         assert_eq!(alice_part.completed_pairs.len(), 2);
         assert_eq!(alice_part.backspace_count, 2);
         assert_eq!(alice_part.total_keys, 20);
         assert!((alice_part.completed_pairs[0][0] - 85.5).abs() < 1e-3);
 
-        let bob_part = state.partitions.get(&(2, "bob".to_string())).expect("bob partition missing");
+        let bob_part = state
+            .partitions
+            .get(&(2, "bob".to_string()))
+            .expect("bob partition missing");
         assert_eq!(bob_part.completed_pairs.len(), 1);
         assert_eq!(bob_part.backspace_count, 0);
         assert_eq!(bob_part.total_keys, 15);
@@ -732,7 +811,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_install_failure_resets_guard_and_permits_retry() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -784,7 +865,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_duplicate_guard_and_unhook_on_exit() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -846,7 +929,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_readiness_timeout_resets_guard_and_cleans_up_late_hook() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -885,7 +970,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_concurrent_caller_waits_for_in_flight_success() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -966,7 +1053,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_concurrent_caller_waits_for_in_flight_failure() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -1021,7 +1110,9 @@ mod tests {
 
     #[test]
     fn test_start_keystroke_hook_timeout_ready_boundary_and_generation_isolation() {
-        let _global_guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global_guard = GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         static GUARD: AtomicBool = AtomicBool::new(false);
         static LOCK: Mutex<()> = Mutex::new(());
         static GEN: AtomicU64 = AtomicU64::new(0);
@@ -1056,7 +1147,8 @@ mod tests {
             }
             for _ in 0..50 {
                 if !GUARD.load(Ordering::SeqCst)
-                    && unhooked_count.load(Ordering::SeqCst) == installed_count.load(Ordering::SeqCst)
+                    && unhooked_count.load(Ordering::SeqCst)
+                        == installed_count.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -1117,13 +1209,19 @@ mod tests {
 
         // Now unblock gen-1's late install; it must unhook 501 and leave gen-2 GUARD intact.
         let _ = g1_release_tx.send(());
-        assert_eq!(g1_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 501);
+        assert_eq!(
+            g1_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            501
+        );
         assert!(!g1_pump_ran.load(Ordering::SeqCst));
         assert!(GUARD.load(Ordering::SeqCst));
 
         // Finally exit gen-2 pump and verify clean unhook + GUARD reset.
         let _ = g2_pump_tx.send(());
-        assert_eq!(g2_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 502);
+        assert_eq!(
+            g2_unhook_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            502
+        );
         for _ in 0..50 {
             if !GUARD.load(Ordering::SeqCst) {
                 break;
@@ -1131,5 +1229,27 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!GUARD.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_empty_samples_emit_null_and_collected_at() {
+        set_runtime_keystroke_policy_enabled(true);
+        let collector = KeystrokeBiometricsCollector {
+            policy_enabled: true,
+            shared_flag: None,
+        };
+        let res = collector.collect();
+        for field in [
+            "mean_dwell_time_ms",
+            "std_dwell_time_ms",
+            "mean_flight_time_ms",
+            "std_flight_time_ms",
+            "typing_speed_cpm",
+            "backspace_ratio",
+        ] {
+            let val = res.metrics.get(field).expect("field should exist");
+            assert!(val.is_null(), "expected {} to be null, got {:?}", field, val);
+        }
+        assert!(res.metrics.get("collected_at").and_then(|v| v.as_str()).is_some());
     }
 }

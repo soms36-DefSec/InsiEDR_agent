@@ -98,7 +98,11 @@ fn first_heartbeat_delay(config: &AgentConfig) -> Duration {
     Duration::from_secs(5 + offset % heartbeat_interval(config).as_secs())
 }
 
-fn health_status(config: &AgentConfig, spooler: &SqliteSpooler, runtime: &SenderRuntimeState) -> String {
+fn health_status(
+    config: &AgentConfig,
+    spooler: &SqliteSpooler,
+    runtime: &SenderRuntimeState,
+) -> String {
     let spool_critical = spooler.pressure(
         config.spool_high_watermark_percent,
         config.spool_critical_watermark_percent,
@@ -149,8 +153,8 @@ pub fn encrypt_wire_bytes_for_config(
             created_at,
         )
     } else {
-        let aes = AesGcmEngine::new(&config.aes_key_bytes)
-            .map_err(|e| format!("AES init error: {e}"))?;
+        let aes =
+            AesGcmEngine::new(&config.aes_key_bytes).map_err(|e| format!("AES init error: {e}"))?;
         let (nonce_b64, cipher_b64) = aes
             .encrypt(plaintext)
             .map_err(|e| format!("AES encrypt error: {e}"))?;
@@ -183,7 +187,10 @@ pub fn encrypt_wire_proto_for_config(
     custom_headers.insert(HEADER_AGENT_ID.to_string(), config.agent_id.clone());
     custom_headers.insert(HEADER_PAYLOAD_ID.to_string(), payload_id.to_string());
     custom_headers.insert(HEADER_KEY_ID.to_string(), config.key_id.clone());
-    custom_headers.insert("Content-Type".to_string(), CONTENT_TYPE_PROTOBUF.to_string());
+    custom_headers.insert(
+        "Content-Type".to_string(),
+        CONTENT_TYPE_PROTOBUF.to_string(),
+    );
     custom_headers.insert(
         HEADER_CONTENT_FORMAT.to_string(),
         content_format.to_string(),
@@ -217,8 +224,8 @@ pub fn encrypt_wire_proto_for_config(
             content_format.to_string(),
         )
     } else {
-        let aes = AesGcmEngine::new(&config.aes_key_bytes)
-            .map_err(|e| format!("AES init error: {e}"))?;
+        let aes =
+            AesGcmEngine::new(&config.aes_key_bytes).map_err(|e| format!("AES init error: {e}"))?;
         let (nonce_raw, cipher_raw) = aes
             .encrypt_raw(plaintext)
             .map_err(|e| format!("AES encrypt error: {e}"))?;
@@ -251,16 +258,7 @@ pub fn build_frozen_batch_wire(
     events: &[CollectorResult],
 ) -> Result<(String, String, usize, usize), String> {
     build_frozen_batch_wire_with_control(
-        config,
-        batch_id,
-        epoch,
-        seq_start,
-        priority,
-        hostname,
-        username,
-        events,
-        None,
-        None,
+        config, batch_id, epoch, seq_start, priority, hostname, username, events, None, None,
     )
 }
 
@@ -397,7 +395,13 @@ pub fn build_frozen_batch_wire_for_config(
             "encrypted protobuf wire batch size {wire_bytes} exceeds cap {MAX_WIRE_BATCH_BYTES}"
         ));
     }
-    Ok((envelope_bytes, true, headers_json, decoded_bytes, wire_bytes))
+    Ok((
+        envelope_bytes,
+        true,
+        headers_json,
+        decoded_bytes,
+        wire_bytes,
+    ))
 }
 
 /// Computes the monotonic duration until the next deterministic 180s phase slot for this endpoint.
@@ -447,33 +451,62 @@ fn build_legacy_wire(
     priority: BatchPriority,
     results: &[CollectorResult],
 ) -> Result<(Vec<u8>, bool, String), String> {
-    let created_at = results.first().map(|r| r.collected_at.clone()).unwrap_or_default();
+    let created_at = results
+        .first()
+        .map(|r| r.collected_at.clone())
+        .unwrap_or_default();
     let (wire, binary, headers) = match config.serialization_format {
         SerializationFormat::Json => {
             let mut payload = TelemetryPayload::with_username(
-                config.agent_id.clone(), hostname.into(), username.into(), payload_id.into(), created_at.clone(),
+                config.agent_id.clone(),
+                hostname.into(),
+                username.into(),
+                payload_id.into(),
+                created_at.clone(),
             );
             for (seq, result) in (seq_start..).zip(results) {
                 let mut result = result.clone();
                 CollectorResult::stamp_record_sequence(&mut result.metrics, seq, epoch);
                 payload.add_collector(result);
             }
-            let raw = payload.to_canonical_json_bytes().map_err(|e| e.to_string())?;
-            let (env, headers) = encrypt_wire_bytes_for_config(config, payload_id, &raw, created_at)?;
-            (serde_json::to_vec(&env).map_err(|e| e.to_string())?, false, headers)
+            let raw = payload
+                .to_canonical_json_bytes()
+                .map_err(|e| e.to_string())?;
+            let (env, headers) =
+                encrypt_wire_bytes_for_config(config, payload_id, &raw, created_at)?;
+            (
+                serde_json::to_vec(&env).map_err(|e| e.to_string())?,
+                false,
+                headers,
+            )
         }
         SerializationFormat::Protobuf => {
             let batch = TelemetryBatch::from_collectors(
-                payload_id.into(), config.agent_id.clone(), epoch.into(), hostname.into(), username.into(),
-                priority, seq_start, results,
+                payload_id.into(),
+                config.agent_id.clone(),
+                epoch.into(),
+                hostname.into(),
+                username.into(),
+                priority,
+                seq_start,
+                results,
             );
             let (env, headers) = encrypt_wire_proto_for_config(
-                config, payload_id, &batch.to_protobuf_bytes(), created_at, "", CONTENT_FORMAT_PROTOBUF,
+                config,
+                payload_id,
+                &batch.to_protobuf_bytes(),
+                created_at,
+                "",
+                CONTENT_FORMAT_PROTOBUF,
             )?;
             (env.encode_to_vec(), true, headers)
         }
     };
-    Ok((wire, binary, serde_json::to_string(&headers).map_err(|e| e.to_string())?))
+    Ok((
+        wire,
+        binary,
+        serde_json::to_string(&headers).map_err(|e| e.to_string())?,
+    ))
 }
 
 /// Stores event results in the spool, critical ones first. They stay there until the server
@@ -488,7 +521,10 @@ pub fn freeze_event_batches(
     let (critical, normal) = crate::protocol::payload::split_priority_collectors(results);
     let has_critical = !critical.is_empty();
     let session_id = crate::core::session::get_active_interactive_session().map(|(id, _)| id);
-    for (priority, items) in [(BatchPriority::Critical, critical), (BatchPriority::Normal, normal)] {
+    for (priority, items) in [
+        (BatchPriority::Critical, critical),
+        (BatchPriority::Normal, normal),
+    ] {
         let mut batches: Vec<Vec<CollectorResult>> = Vec::new();
         let mut batch_bytes = 0usize;
         for mut item in items {
@@ -499,7 +535,8 @@ pub fn freeze_event_batches(
             let bytes = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(1024);
             match batches.last_mut() {
                 Some(batch)
-                    if batch.len() < config.batch_max_events.max(1) && batch_bytes + bytes <= MAX_BATCH_BYTES =>
+                    if batch.len() < config.batch_max_events.max(1)
+                        && batch_bytes + bytes <= MAX_BATCH_BYTES =>
                 {
                     batch_bytes += bytes;
                     batch.push(item);
@@ -523,12 +560,27 @@ pub fn freeze_event_batches(
                     |epoch, seq_start| {
                         if !config.use_batch_ingest {
                             return build_legacy_wire(
-                                config, &batch_id, epoch, &config.hostname, username, seq_start, priority, &batch,
+                                config,
+                                &batch_id,
+                                epoch,
+                                &config.hostname,
+                                username,
+                                seq_start,
+                                priority,
+                                &batch,
                             );
                         }
                         build_frozen_batch_wire_for_config(
-                            config, &batch_id, epoch, seq_start, priority, &config.hostname, username, &batch,
-                            None, None,
+                            config,
+                            &batch_id,
+                            epoch,
+                            seq_start,
+                            priority,
+                            &config.hostname,
+                            username,
+                            &batch,
+                            None,
+                            None,
                         )
                         .map(|(wire, is_proto, headers, _, _)| (wire, is_proto, headers))
                     },
@@ -565,11 +617,15 @@ pub fn pack_sealed_windows_with_control(
         config.spool_high_watermark_percent,
         config.spool_critical_watermark_percent,
     );
-    let replay = config.recovery_packing_enabled && config.use_batch_ingest
-        && state.allow_background_replay && state.server_pressure_state == "normal"
+    let replay = config.recovery_packing_enabled
+        && config.use_batch_ingest
+        && state.allow_background_replay
+        && state.server_pressure_state == "normal"
         && pressure == SpoolPressure::Normal;
     let max_k = if replay {
-        config.recovery_pack_max_windows.clamp(1, DEFAULT_MAX_RECOVERY_WINDOWS)
+        config
+            .recovery_pack_max_windows
+            .clamp(1, DEFAULT_MAX_RECOVERY_WINDOWS)
             .min(config.batch_max_events.max(1))
     } else {
         1
@@ -635,7 +691,13 @@ pub fn pack_sealed_windows_with_control(
             |epoch, seq_start| {
                 if !config.use_batch_ingest {
                     let (wire, binary, headers) = build_legacy_wire(
-                        config, &batch_id, epoch, hostname, username, seq_start, BatchPriority::Normal,
+                        config,
+                        &batch_id,
+                        epoch,
+                        hostname,
+                        username,
+                        seq_start,
+                        BatchPriority::Normal,
                         &chosen_results,
                     )?;
                     captured_wire_bytes = wire.len() + headers.len();
@@ -771,14 +833,18 @@ async fn drain_spool_slice_inner(
         let headers = match serde_json::from_str::<HashMap<String, String>>(&rec.headers_json) {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("[Sender] Quarantining malformed record {}: {e}", rec.payload_id);
+                eprintln!(
+                    "[Sender] Quarantining malformed record {}: {e}",
+                    rec.payload_id
+                );
                 let _ = spooler.quarantine(rec.id, "malformed_headers_json");
                 continue;
             }
         };
 
         if rec.endpoint_kind == "batch" {
-            let expected_events = (rec.expected_event_count > 0).then_some(rec.expected_event_count);
+            let expected_events =
+                (rec.expected_event_count > 0).then_some(rec.expected_event_count);
             let is_proto = rec.wire_bytes.is_some()
                 || headers
                     .get("Content-Type")
@@ -851,39 +917,12 @@ async fn drain_spool_slice_inner(
                         rec.payload_id
                     );
                     runtime.needs_token_refresh = true;
-                    let may_register = runtime.auth_retry_after.is_none_or(|until| TokioInstant::now() >= until);
-                    let mut retry_secs = 15;
-                    if allow_inline_401_refresh && may_register {
-                        if let Some(ref enroll_tok) = config.enrollment_token {
-                            let epoch = spooler.ensure_epoch().unwrap_or_default();
-                            let registered = transport
-                                .register_agent(&config.agent_id, &config.hostname, &epoch, enroll_tok)
-                                .await;
-                            if let Err(TransportError::ServerRejected(409, _)) = &registered {
-                                // Only an administrator can release the identity, so do not keep asking.
-                                retry_secs = 3_600;
-                                eprintln!(
-                                    "[Auth] '{}' is already enrolled with another token. Reset it on the server.",
-                                    config.agent_id
-                                );
-                            }
-                            if let Ok(Some(new_token)) = registered {
-                                runtime.needs_token_refresh = false;
-                                if let Some(cfg_path) = config.active_config_path() {
-                                    if let Err(e) = AgentConfig::rotate_credentials_on_disk(
-                                        &cfg_path,
-                                        Some(&new_token),
-                                        None,
-                                        None,
-                                    ) {
-                                        eprintln!(
-                                            "[Sender] Failed persisting refreshed agent_token to disk: {e}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let may_register = runtime
+                        .auth_retry_after
+                        .is_none_or(|until| TokioInstant::now() >= until);
+                    let retry_secs = 15;
+                    let _ = allow_inline_401_refresh;
+                    // Enrollment token system disabled: encryption-only mode for lab deployments.
                     if may_register {
                         runtime.auth_retry_after =
                             Some(TokioInstant::now() + Duration::from_secs(retry_secs));
@@ -925,7 +964,10 @@ async fn drain_spool_slice_inner(
                 let _ = spooler.increment_retry(rec.id);
                 let shift = rec.retry_count.clamp(0, 6) as u32;
                 let ms = (1000u64 << shift).min(60_000);
-                eprintln!("[Sender] Legacy envelope {} not acknowledged: {e}", rec.payload_id);
+                eprintln!(
+                    "[Sender] Legacy envelope {} not acknowledged: {e}",
+                    rec.payload_id
+                );
                 return (
                     DrainStepOutcome::TransientError { retry_after_ms: ms },
                     None,
@@ -1051,7 +1093,10 @@ async fn send_heartbeat_exchange(
         }
     };
     if runtime.heartbeat_failures > 0 {
-        println!("[Sender] Heartbeat restored after {} failure(s)", runtime.heartbeat_failures);
+        println!(
+            "[Sender] Heartbeat restored after {} failure(s)",
+            runtime.heartbeat_failures
+        );
         runtime.heartbeat_failures = 0;
     }
     let mut directive = hb_resp.control.unwrap_or_default();
@@ -1072,7 +1117,10 @@ async fn flush_task_results(transport: &InsiTransportClient, runtime: &mut Sende
             Ok(()) => {}
             // Retrying cannot help, and it would block the results behind it.
             Err(TransportError::ServerRejected(code @ (400 | 409 | 413 | 415 | 422), _)) => {
-                eprintln!("[Sender] Server rejected the result of task {} (HTTP {code})", res.task_id);
+                eprintln!(
+                    "[Sender] Server rejected the result of task {} (HTTP {code})",
+                    res.task_id
+                );
             }
             Err(_) => return,
         }
@@ -1108,23 +1156,12 @@ pub async fn execute_scheduled_slot<F>(
 
     if config.egress_profile == EgressProfile::Strict {
         // Strict budget = 1 HTTP request total per slot across ALL egress traffic classes.
+        // Enrollment token system disabled: encryption-only mode for lab deployments.
         if runtime.needs_token_refresh {
-            if let Some(ref enroll_tok) = config.enrollment_token {
-                let epoch = spooler.ensure_epoch().unwrap_or_default();
-                if let Ok(Some(new_token)) = transport
-                    .register_agent(&config.agent_id, &config.hostname, &epoch, enroll_tok)
-                    .await
-                {
-                    runtime.needs_token_refresh = false;
-                    if let Some(cfg_path) = config.active_config_path() {
-                        let _ = AgentConfig::rotate_credentials_on_disk(
-                            &cfg_path,
-                            Some(&new_token),
-                            None,
-                            None,
-                        );
-                    }
-                }
+            runtime.needs_token_refresh = false;
+        }
+        if false {
+            if let Some(ref _enroll_tok) = config.enrollment_token {
                 // Entire 1-request HTTP budget spent for this slot; telemetry waits cleanly in spool.
                 if let Ok(mut reg) = ProcessRegistry::global().lock() {
                     reg.prune_expired(Utc::now().timestamp_millis());
@@ -1147,14 +1184,16 @@ pub async fn execute_scheduled_slot<F>(
             .map(|v| !v.is_empty())
             .unwrap_or(false);
 
-        let staged_tasks_for_pack = if !has_existing_pending && !runtime.pending_task_results.is_empty()
-        {
-            Some(runtime.pending_task_results.clone())
-        } else {
-            None
-        };
+        let staged_tasks_for_pack =
+            if !has_existing_pending && !runtime.pending_task_results.is_empty() {
+                Some(runtime.pending_task_results.clone())
+            } else {
+                None
+            };
 
-        let packed_now = if !has_existing_pending && (config.use_batch_ingest || staged_tasks_for_pack.is_none()) {
+        let packed_now = if !has_existing_pending
+            && (config.use_batch_ingest || staged_tasks_for_pack.is_none())
+        {
             match pack_sealed_windows_with_control(
                 config,
                 spooler,
@@ -1255,7 +1294,8 @@ pub async fn execute_scheduled_slot<F>(
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
                 status: health_status(config, spooler, runtime),
                 metrics: host_metrics,
-                config_version: crate::engine::policy_matrix::get_active_policy_matrix().policy_version,
+                config_version: crate::engine::policy_matrix::get_active_policy_matrix()
+                    .policy_version,
             };
             match transport.send_heartbeat(&hb_req).await {
                 Ok(hb_resp) => {
@@ -1270,8 +1310,7 @@ pub async fn execute_scheduled_slot<F>(
                 }
                 Err(TransportError::ServerRejected(401 | 403, _)) => {
                     runtime.needs_token_refresh = true;
-                    runtime.auth_retry_after =
-                        Some(TokioInstant::now() + Duration::from_secs(15));
+                    runtime.auth_retry_after = Some(TokioInstant::now() + Duration::from_secs(15));
                 }
                 Err(_) => {}
             }
@@ -1327,16 +1366,9 @@ pub async fn execute_scheduled_slot<F>(
     }
 
     for _ in 0..8 {
-        let (out, ctrl) = drain_spool_slice_inner(
-            config,
-            spooler,
-            transport,
-            state_cache,
-            runtime,
-            None,
-            true,
-        )
-        .await;
+        let (out, ctrl) =
+            drain_spool_slice_inner(config, spooler, transport, state_cache, runtime, None, true)
+                .await;
         if let Some(d) = ctrl {
             apply_control_directive(config, spooler, runtime, d);
         }
@@ -1349,7 +1381,15 @@ pub async fn execute_scheduled_slot<F>(
     // Flush any pending task results from prior slot before/after heartbeat in Default profile
     flush_task_results(transport, runtime).await;
 
-    send_heartbeat_exchange(config, spooler, transport, runtime, status_provider, host_metrics).await;
+    send_heartbeat_exchange(
+        config,
+        spooler,
+        transport,
+        runtime,
+        status_provider,
+        host_metrics,
+    )
+    .await;
 
     if let Ok(mut reg) = ProcessRegistry::global().lock() {
         reg.prune_expired(Utc::now().timestamp_millis());
@@ -1501,11 +1541,19 @@ pub async fn run_unified_sender_loop<F>(
 }
 
 fn task_ids(runtime: &SenderRuntimeState) -> Vec<String> {
-    runtime.pending_task_results.iter().map(|r| r.task_id.clone()).collect()
+    runtime
+        .pending_task_results
+        .iter()
+        .map(|r| r.task_id.clone())
+        .collect()
 }
 
 /// Writes the waiting results only when the list changed.
-fn store_task_results(spooler: &SqliteSpooler, runtime: &SenderRuntimeState, stored: &mut Vec<String>) {
+fn store_task_results(
+    spooler: &SqliteSpooler,
+    runtime: &SenderRuntimeState,
+    stored: &mut Vec<String>,
+) {
     let current = task_ids(runtime);
     if current != *stored {
         match spooler.save_task_results(&runtime.pending_task_results) {
@@ -1529,7 +1577,11 @@ mod tests {
     async fn spawn_stub_batch_server(
         status: u16,
         body_fn: impl Fn(&str) -> String + Send + Sync + 'static,
-    ) -> (std::net::SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1577,7 +1629,10 @@ mod tests {
         let cfg = AgentConfig::test_default();
         let spooler = SqliteSpooler::new(":memory:", 50).unwrap();
         let mut runtime = SenderRuntimeState::new();
-        let sp = HostStatusProvider { local_ip: "127.0.0.1".into(), config_version: "v1".into() };
+        let sp = HostStatusProvider {
+            local_ip: "127.0.0.1".into(),
+            config_version: "v1".into(),
+        };
         for (addr, expected_failures) in [(down, 1), (down, 2), (up, 0)] {
             let transport = InsiTransportClient::new(&format!("http://{addr}"));
             let metrics = build_host_metrics(None, None, 0);
@@ -1605,7 +1660,11 @@ mod tests {
                 })
                 .to_vec();
             let (addr, hits, handle) = spawn_stub_batch_server(status, |_| "{}".to_string()).await;
-            flush_task_results(&InsiTransportClient::new(&format!("http://{addr}")), &mut runtime).await;
+            flush_task_results(
+                &InsiTransportClient::new(&format!("http://{addr}")),
+                &mut runtime,
+            )
+            .await;
             assert_eq!(runtime.pending_task_results.len(), left, "{status}");
             assert_eq!(hits.load(Ordering::SeqCst), requests, "{status}");
             if left > 0 {
@@ -1662,20 +1721,33 @@ mod tests {
             .map(|rec| {
                 let env: serde_json::Value = serde_json::from_str(&rec.envelope_json).unwrap();
                 let plain = aes
-                    .decrypt(env["nonce"].as_str().unwrap(), env["ciphertext"].as_str().unwrap())
+                    .decrypt(
+                        env["nonce"].as_str().unwrap(),
+                        env["ciphertext"].as_str().unwrap(),
+                    )
                     .unwrap();
                 let batch: serde_json::Value =
-                    serde_json::from_slice(&zstd::stream::decode_all(plain.as_slice()).unwrap()).unwrap();
+                    serde_json::from_slice(&zstd::stream::decode_all(plain.as_slice()).unwrap())
+                        .unwrap();
                 let event = &batch["events"][0];
                 (
                     rec.payload_id.clone(),
                     event["event_type"].as_str().unwrap().to_string(),
-                    event["payload"]["events"][0]["event_time"].as_str().unwrap().to_string(),
+                    event["payload"]["events"][0]["event_time"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
                 )
             })
             .collect();
-        assert_eq!((stored[0].1.as_str(), stored[0].2.as_str()), ("ioa-alerts", "2026-12-03T10:00:02.000Z"));
-        assert_eq!((stored[1].1.as_str(), stored[1].2.as_str()), ("dns-monitor", "2026-12-03T10:00:01.000Z"));
+        assert_eq!(
+            (stored[0].1.as_str(), stored[0].2.as_str()),
+            ("ioa-alerts", "2026-12-03T10:00:02.000Z")
+        );
+        assert_eq!(
+            (stored[1].1.as_str(), stored[1].2.as_str()),
+            ("dns-monitor", "2026-12-03T10:00:01.000Z")
+        );
 
         let received = Arc::new(StdMutex::new(Vec::<String>::new()));
         let log = received.clone();
@@ -1804,7 +1876,11 @@ mod tests {
         ));
         tx.send(SenderCommand::WakeCritical).await.unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(hits_401.load(Ordering::SeqCst), 0, "Strict profile must not transmit out-of-slot");
+        assert_eq!(
+            hits_401.load(Ordering::SeqCst),
+            0,
+            "Strict profile must not transmit out-of-slot"
+        );
         let _ = tx.send(SenderCommand::Shutdown).await;
         let _ = sender_handle.await;
 
@@ -1842,7 +1918,12 @@ mod tests {
         let canonical = serde_json::to_string(&policy_json).unwrap();
         let mut mac = <Hmac<Sha256>>::new_from_slice(&cfg.aes_key_bytes).unwrap();
         mac.update(canonical.as_bytes());
-        let sig_hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let sig_hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
 
         let task_obj = crate::protocol::heartbeat::RemoteTask {
             task_id: Uuid::new_v4().to_string(),
@@ -1851,7 +1932,8 @@ mod tests {
             signature: None,
         };
         let mut signed_task = task_obj.clone();
-        signed_task.signature = Some(crate::control::sign_task(&task_obj, &cfg.aes_key_bytes).unwrap());
+        signed_task.signature =
+            Some(crate::control::sign_task(&task_obj, &cfg.aes_key_bytes).unwrap());
 
         let requests_seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let requests_bg = requests_seen.clone();
@@ -1966,11 +2048,21 @@ mod tests {
 
         // Slot 1: sends sealed window + piggybacked heartbeat + piggybacked prior task result in ONE HTTP request,
         // AND receives policy_matrix + new pending_task in that exact exchange.
-        execute_scheduled_slot(&cfg_live, &spooler, &transport, &cache, &mut runtime, &sp, || {
-            (Some(2.0), Some(40.0))
-        })
+        execute_scheduled_slot(
+            &cfg_live,
+            &spooler,
+            &transport,
+            &cache,
+            &mut runtime,
+            &sp,
+            || (Some(2.0), Some(40.0)),
+        )
         .await;
-        assert_eq!(transport.http_request_count(), 1, "Strict Slot 1 must issue exactly 1 HTTP request total");
+        assert_eq!(
+            transport.http_request_count(),
+            1,
+            "Strict Slot 1 must issue exactly 1 HTTP request total"
+        );
         assert_eq!(requests_seen.lock().unwrap().len(), 1);
         assert_eq!(runtime.server_pressure_state, "elevated");
         assert!(!runtime.allow_background_replay);
@@ -1982,9 +2074,15 @@ mod tests {
         assert_eq!(runtime.pending_task_results.len(), 1);
 
         // Slot 2: hits 503 Retry-After on the single request (carrying queued task_result) and MUST NOT retry in-slot!
-        execute_scheduled_slot(&cfg_live, &spooler, &transport, &cache, &mut runtime, &sp, || {
-            (Some(2.0), Some(40.0))
-        })
+        execute_scheduled_slot(
+            &cfg_live,
+            &spooler,
+            &transport,
+            &cache,
+            &mut runtime,
+            &sp,
+            || (Some(2.0), Some(40.0)),
+        )
         .await;
         assert_eq!(
             transport.http_request_count(),
@@ -1994,9 +2092,15 @@ mod tests {
         assert_eq!(requests_seen.lock().unwrap().len(), 2);
 
         // Slot 3 (while throttled_until active): 0 HTTP requests
-        execute_scheduled_slot(&cfg_live, &spooler, &transport, &cache, &mut runtime, &sp, || {
-            (None, None)
-        })
+        execute_scheduled_slot(
+            &cfg_live,
+            &spooler,
+            &transport,
+            &cache,
+            &mut runtime,
+            &sp,
+            || (None, None),
+        )
         .await;
         assert_eq!(transport.http_request_count(), 2);
 

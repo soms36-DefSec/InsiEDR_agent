@@ -194,7 +194,14 @@ pub fn get_active_interactive_session() -> Option<(u32, String)> {
         let mut session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
 
-        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut session_info, &mut count) != 0 {
+        if WTSEnumerateSessionsW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0,
+            1,
+            &mut session_info,
+            &mut count,
+        ) != 0
+        {
             if !session_info.is_null() && count > 0 {
                 let sessions = std::slice::from_raw_parts(session_info, count as usize);
                 for s in sessions {
@@ -234,8 +241,13 @@ pub fn enumerate_active_wts_sessions() -> Vec<ActiveWtsSession> {
     unsafe {
         let mut session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
-        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut session_info, &mut count)
-            != 0
+        if WTSEnumerateSessionsW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0,
+            1,
+            &mut session_info,
+            &mut count,
+        ) != 0
         {
             if !session_info.is_null() && count > 0 {
                 let slice = std::slice::from_raw_parts(session_info, count as usize);
@@ -316,7 +328,10 @@ fn filetime_to_unix_ms(ft: windows::Win32::Foundation::FILETIME) -> Option<i64> 
     Some(ticks / 10_000)
 }
 
-pub fn resolve_sid_bytes_to_account(sid_ptr: *const c_void, sid_len: usize) -> (Option<String>, Option<String>) {
+pub fn resolve_sid_bytes_to_account(
+    sid_ptr: *const c_void,
+    sid_len: usize,
+) -> (Option<String>, Option<String>) {
     if sid_ptr.is_null() || sid_len < 8 {
         return (None, None);
     }
@@ -383,7 +398,9 @@ pub fn query_process_token_identity(pid: u32) -> ProcessTokenIdentity {
     let mut session_id_val = 0u32;
     let has_session = get_process_session_id(pid, &mut session_id_val);
     let session_id = has_session.then_some(session_id_val);
-    let session_type = session_id.map(classify_session_type).unwrap_or(SessionType::Unknown);
+    let session_type = session_id
+        .map(classify_session_type)
+        .unwrap_or(SessionType::Unknown);
 
     let mut start_unix_ms = None;
     let mut user_sid = None;
@@ -482,7 +499,12 @@ pub struct ProcessInstance {
     pub stop_unix_ms: Option<i64>,
 }
 
-pub fn compute_process_guid(boot_id: &str, pid: u32, start_unix_ms: i64, image_path: &str) -> String {
+pub fn compute_process_guid(
+    boot_id: &str,
+    pid: u32,
+    start_unix_ms: i64,
+    image_path: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(boot_id.as_bytes());
     hasher.update(b":");
@@ -789,21 +811,28 @@ impl BrokerSessionStore {
         Self::default()
     }
 
-    fn ensure_entry(&mut self, session_id: u32, username: &str, now_ms: i64) -> &mut BrokerSessionPartition {
+    fn ensure_entry(
+        &mut self,
+        session_id: u32,
+        username: &str,
+        now_ms: i64,
+    ) -> &mut BrokerSessionPartition {
         let stype = classify_session_type(session_id);
-        self.sessions.entry(session_id).or_insert_with(|| BrokerSessionPartition {
-            session_id,
-            username: username.to_string(),
-            session_type: stype,
-            clipboard_changes_delta: 0,
-            clipboard_last_app: None,
-            active_ms_delta: 0,
-            idle_ms_delta: 0,
-            activity_intervals: Vec::new(),
-            last_idle_seconds: 0.0,
-            is_user_active: true,
-            last_heartbeat_ms: now_ms,
-        })
+        self.sessions
+            .entry(session_id)
+            .or_insert_with(|| BrokerSessionPartition {
+                session_id,
+                username: username.to_string(),
+                session_type: stype,
+                clipboard_changes_delta: 0,
+                clipboard_last_app: None,
+                active_ms_delta: 0,
+                idle_ms_delta: 0,
+                activity_intervals: Vec::new(),
+                last_idle_seconds: 0.0,
+                is_user_active: true,
+                last_heartbeat_ms: now_ms,
+            })
     }
 
     pub fn record_clipboard(
@@ -882,7 +911,11 @@ impl BrokerSessionStore {
 
     /// Drains current per-session deltas cleanly while keeping recent active sessions
     /// valid up to `stale_after_ms` (e.g. 240_000 ms).
-    pub fn drain_recent_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+    pub fn drain_recent_sessions(
+        &mut self,
+        now_ms: i64,
+        stale_after_ms: i64,
+    ) -> Vec<BrokerSessionPartition> {
         self.sessions
             .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
         let mut snapshot: Vec<BrokerSessionPartition> = self
@@ -903,7 +936,11 @@ impl BrokerSessionStore {
 
     /// Peeks clipboard delta for all fresh interactive sessions without consuming activity counters,
     /// resetting ONLY `clipboard_changes_delta`.
-    pub fn drain_clipboard_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+    pub fn drain_clipboard_sessions(
+        &mut self,
+        now_ms: i64,
+        stale_after_ms: i64,
+    ) -> Vec<BrokerSessionPartition> {
         self.sessions
             .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
         let mut out: Vec<BrokerSessionPartition> = self
@@ -920,7 +957,11 @@ impl BrokerSessionStore {
     }
 
     /// Peeks activity deltas for all fresh interactive sessions, resetting ONLY `active_ms_delta` / `idle_ms_delta`.
-    pub fn drain_activity_sessions(&mut self, now_ms: i64, stale_after_ms: i64) -> Vec<BrokerSessionPartition> {
+    pub fn drain_activity_sessions(
+        &mut self,
+        now_ms: i64,
+        stale_after_ms: i64,
+    ) -> Vec<BrokerSessionPartition> {
         self.sessions
             .retain(|_, p| now_ms.saturating_sub(p.last_heartbeat_ms) <= stale_after_ms);
         let mut out: Vec<BrokerSessionPartition> = self
@@ -1006,7 +1047,10 @@ pub fn query_process_command_line(pid: u32) -> Option<String> {
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
     let text_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
     let text = bytes.get(header..header + text_len)?;
-    let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = text
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -1018,7 +1062,10 @@ mod tests {
     fn command_line_of_a_running_process_is_readable() {
         let own = query_process_command_line(std::process::id()).expect("own command line");
         let exe = std::env::current_exe().unwrap();
-        assert!(own.contains(&*exe.file_stem().unwrap().to_string_lossy()), "{own}");
+        assert!(
+            own.contains(&*exe.file_stem().unwrap().to_string_lossy()),
+            "{own}"
+        );
         assert!(query_process_command_line(4).is_none());
     }
 
@@ -1088,7 +1135,10 @@ mod tests {
         assert_eq!(resolved_bob.process_guid, robocopy_rdp.process_guid);
         assert_eq!(resolved_bob.user_name.as_deref(), Some("CORP\\bob"));
         assert_eq!(resolved_bob.session_type, SessionType::Rdp);
-        assert_eq!(resolved_bob.parent_process_guid, Some(explorer.process_guid.clone()));
+        assert_eq!(
+            resolved_bob.parent_process_guid,
+            Some(explorer.process_guid.clone())
+        );
 
         // Bob exits at t=230s; OS reuses PID 8100 for Service account at t=260s
         reg.record_stop(8100, 230_000);
@@ -1106,8 +1156,14 @@ mod tests {
         );
 
         // Historical query at t=225s still resolves Bob, query at t=270s resolves SYSTEM (never mixing PIDs)
-        assert_eq!(reg.resolve_at(8100, 225_000).unwrap().process_guid, robocopy_rdp.process_guid);
-        assert_eq!(reg.resolve_at(8100, 270_000).unwrap().process_guid, svc_reuse.process_guid);
+        assert_eq!(
+            reg.resolve_at(8100, 225_000).unwrap().process_guid,
+            robocopy_rdp.process_guid
+        );
+        assert_eq!(
+            reg.resolve_at(8100, 270_000).unwrap().process_guid,
+            svc_reuse.process_guid
+        );
         assert_ne!(robocopy_rdp.process_guid, svc_reuse.process_guid);
     }
 
@@ -1172,12 +1228,30 @@ mod tests {
 
     #[test]
     fn cooldown_for_attempt_tiered_backoff() {
-        assert_eq!(cooldown_for_attempt(0, false), std::time::Duration::from_secs(5));
-        assert_eq!(cooldown_for_attempt(1, false), std::time::Duration::from_secs(5));
-        assert_eq!(cooldown_for_attempt(2, false), std::time::Duration::from_secs(30));
-        assert_eq!(cooldown_for_attempt(5, false), std::time::Duration::from_secs(30));
-        assert_eq!(cooldown_for_attempt(1, true), std::time::Duration::from_secs(60));
-        assert_eq!(cooldown_for_attempt(4, true), std::time::Duration::from_secs(60));
+        assert_eq!(
+            cooldown_for_attempt(0, false),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            cooldown_for_attempt(1, false),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            cooldown_for_attempt(2, false),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            cooldown_for_attempt(5, false),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            cooldown_for_attempt(1, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            cooldown_for_attempt(4, true),
+            std::time::Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -1248,7 +1322,10 @@ static LAST_SUPERVISOR_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SESSION_ERRORS: Mutex<Option<HashMap<u32, SessionSupervisorError>>> = Mutex::new(None);
 static LAST_ATTEMPT: Mutex<Option<HashMap<u32, AttemptState>>> = Mutex::new(None);
 
-fn cooldown_for_attempt(consecutive_failures: u32, privilege_not_held: bool) -> std::time::Duration {
+fn cooldown_for_attempt(
+    consecutive_failures: u32,
+    privilege_not_held: bool,
+) -> std::time::Duration {
     if privilege_not_held {
         std::time::Duration::from_secs(60)
     } else if consecutive_failures >= 2 {
@@ -1258,7 +1335,9 @@ fn cooldown_for_attempt(consecutive_failures: u32, privilege_not_held: bool) -> 
     }
 }
 
-fn format_session_errors_summary(errs: &HashMap<u32, SessionSupervisorError>) -> (bool, Option<String>) {
+fn format_session_errors_summary(
+    errs: &HashMap<u32, SessionSupervisorError>,
+) -> (bool, Option<String>) {
     if errs.is_empty() {
         return (false, None);
     }
@@ -1403,16 +1482,15 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
     if !broker_exe.is_file() {
         static MISSING_BROKER_WARNED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        let msg = format!(
-            "insiedr-broker.exe not found at {}",
-            broker_exe.display()
-        );
+        let msg = format!("insiedr-broker.exe not found at {}", broker_exe.display());
         if !MISSING_BROKER_WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
                 "[Broker-Supervisor] {msg}; interactive session broker supervision disabled."
             );
         }
-        *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        *LAST_SUPERVISOR_ERROR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
         return;
     }
 
@@ -1433,7 +1511,9 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
 
     if active.is_empty() {
         SUPERVISOR_PRIVILEGE_UNAVAILABLE.store(false, Ordering::SeqCst);
-        *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_SUPERVISOR_ERROR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
 
@@ -1462,7 +1542,8 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
         {
             let guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = guard.as_ref().and_then(|m| m.get(&sess.session_id)) {
-                let cooldown = cooldown_for_attempt(prev.consecutive_failures, prev.privilege_not_held);
+                let cooldown =
+                    cooldown_for_attempt(prev.consecutive_failures, prev.privilege_not_held);
                 if now.duration_since(prev.last_attempt) < cooldown {
                     continue;
                 }
@@ -1477,7 +1558,10 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
                 let failures = {
                     let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
                     let map = guard.get_or_insert_with(HashMap::new);
-                    let prev_failures = map.get(&sess.session_id).map(|s| s.consecutive_failures).unwrap_or(0);
+                    let prev_failures = map
+                        .get(&sess.session_id)
+                        .map(|s| s.consecutive_failures)
+                        .unwrap_or(0);
                     let next_failures = prev_failures.saturating_add(1);
                     map.insert(
                         sess.session_id,
@@ -1528,7 +1612,8 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
             let user_token = HANDLE(raw_token as *mut c_void);
 
             let mut env_block: *mut c_void = std::ptr::null_mut();
-            let has_env = CreateEnvironmentBlock(&mut env_block, raw_token, 0) != 0 && !env_block.is_null();
+            let has_env =
+                CreateEnvironmentBlock(&mut env_block, raw_token, 0) != 0 && !env_block.is_null();
             if !has_env {
                 let env_err = GetLastError().0;
                 eprintln!(
@@ -1537,7 +1622,8 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
                 );
             }
 
-            let mut desktop_w: Vec<u16> = "winsta0\\default".encode_utf16().chain(Some(0)).collect();
+            let mut desktop_w: Vec<u16> =
+                "winsta0\\default".encode_utf16().chain(Some(0)).collect();
             let si = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
                 lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
@@ -1576,8 +1662,15 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
                 None,
                 false,
                 flags,
-                if has_env { Some(env_block as *const c_void) } else { None },
-                work_dir_w.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
+                if has_env {
+                    Some(env_block as *const c_void)
+                } else {
+                    None
+                },
+                work_dir_w
+                    .as_ref()
+                    .map(|w| PCWSTR(w.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
                 &si,
                 &mut pi,
             );
@@ -1618,7 +1711,10 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
                     {
                         let mut guard = LAST_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
                         let map = guard.get_or_insert_with(HashMap::new);
-                        let prev_failures = map.get(&sess.session_id).map(|s| s.consecutive_failures).unwrap_or(0);
+                        let prev_failures = map
+                            .get(&sess.session_id)
+                            .map(|s| s.consecutive_failures)
+                            .unwrap_or(0);
                         map.insert(
                             sess.session_id,
                             AttemptState {
@@ -1659,5 +1755,7 @@ pub fn ensure_interactive_brokers_running(broker_exe: &std::path::Path) {
             .unwrap_or((false, None))
     };
     SUPERVISOR_PRIVILEGE_UNAVAILABLE.store(any_priv_unavail, Ordering::SeqCst);
-    *LAST_SUPERVISOR_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = summary_err;
+    *LAST_SUPERVISOR_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = summary_err;
 }

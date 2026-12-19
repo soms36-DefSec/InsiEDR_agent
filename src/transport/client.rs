@@ -23,19 +23,24 @@ const BATCH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether replies from this address can be trusted to arrive unchanged: TLS, or this PC itself.
 pub fn is_protected_url(server_url: &str) -> bool {
-    ["https://", "http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| server_url.starts_with(prefix))
+    [
+        "https://",
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]",
+    ]
+    .iter()
+    .any(|prefix| server_url.starts_with(prefix))
 }
 
-pub const ALLOWED_TLS13_CIPHER_SUITES: [&str; 2] = [
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_CHACHA20_POLY1305_SHA256",
-];
+pub const ALLOWED_TLS13_CIPHER_SUITES: [&str; 2] =
+    ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"];
 
 /// Builds a `rustls::ClientConfig` strictly enforcing TLS 1.3 and only the
 /// `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` cipher suites.
-pub fn build_tls13_client_config(ca_cert_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, String> {
+pub fn build_tls13_client_config(
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, String> {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites = vec![
         rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
@@ -199,7 +204,9 @@ impl InsiTransportClient {
         {
             builder = builder.no_proxy();
         }
-        let client = builder.build().map_err(|e| format!("HTTP client build error: {e}"))?;
+        let client = builder
+            .build()
+            .map_err(|e| format!("HTTP client build error: {e}"))?;
 
         Ok(Self {
             client,
@@ -225,10 +232,11 @@ impl InsiTransportClient {
                 .map_err(|e| eprintln!("[TLS] Cannot read tls_ca_cert_path {p}: {e}"))
                 .ok()
         });
-        let mut client = Self::with_ca_pem(&cfg.server_url, ca_bytes.as_deref()).unwrap_or_else(|e| {
-            eprintln!("[TLS] tls_ca_cert_path is not usable: {e}");
-            Self::new(&cfg.server_url)
-        });
+        let mut client =
+            Self::with_ca_pem(&cfg.server_url, ca_bytes.as_deref()).unwrap_or_else(|e| {
+                eprintln!("[TLS] tls_ca_cert_path is not usable: {e}");
+                Self::new(&cfg.server_url)
+            });
         if !is_protected_url(&cfg.server_url) {
             eprintln!("[TLS] server_url uses plain http: the agent token is sent unprotected");
         }
@@ -500,9 +508,14 @@ impl InsiTransportClient {
                 expected_batch_id,
                 expected_event_count,
             );
-            return tokio::time::timeout(BATCH_UPLOAD_TIMEOUT, exchange).await.unwrap_or_else(|_| {
-                Err(TransportError::ServerRejected(504, "WebSocket acknowledgment timed out".into()))
-            });
+            return tokio::time::timeout(BATCH_UPLOAD_TIMEOUT, exchange)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(TransportError::ServerRejected(
+                        504,
+                        "WebSocket acknowledgment timed out".into(),
+                    ))
+                });
         }
 
         let url = format!("{}/api/v1/ingest/batch", self.server_base_url);
@@ -707,7 +720,9 @@ impl InsiTransportClient {
         }
 
         let connector = if ws_url.starts_with("wss://") {
-            Some(tokio_tungstenite::Connector::Rustls(self.tls_config.clone()))
+            Some(tokio_tungstenite::Connector::Rustls(
+                self.tls_config.clone(),
+            ))
         } else {
             None
         };
@@ -811,7 +826,12 @@ impl InsiTransportClient {
                 Err(_) => {
                     // Transparent single reconnect if a pooled idle WS closed concurrently.
                     let mut fresh = self
-                        .open_ws_stream(&ws_url, content_type, custom_headers, resolved_auth.as_deref())
+                        .open_ws_stream(
+                            &ws_url,
+                            content_type,
+                            custom_headers,
+                            resolved_auth.as_deref(),
+                        )
                         .await?;
                     fresh.send(make_frame()).await.map_err(|e| {
                         TransportError::SerializationError(format!("WebSocket send failed: {e}"))
@@ -822,7 +842,12 @@ impl InsiTransportClient {
             }
         } else {
             let mut fresh = self
-                .open_ws_stream(&ws_url, content_type, custom_headers, resolved_auth.as_deref())
+                .open_ws_stream(
+                    &ws_url,
+                    content_type,
+                    custom_headers,
+                    resolved_auth.as_deref(),
+                )
                 .await?;
             fresh.send(make_frame()).await.map_err(|e| {
                 TransportError::SerializationError(format!("WebSocket send failed: {e}"))
@@ -831,11 +856,8 @@ impl InsiTransportClient {
             (fresh, txt)
         };
 
-        let outcome = Self::parse_ws_reply_outcome(
-            &reply_text,
-            expected_batch_id,
-            expected_event_count,
-        )?;
+        let outcome =
+            Self::parse_ws_reply_outcome(&reply_text, expected_batch_id, expected_event_count)?;
         match outcome {
             BatchUploadOutcome::AuthExpired { .. } => {
                 let _ = ws_stream.close(None).await;
@@ -902,7 +924,10 @@ impl InsiTransportClient {
     }
 
     /// Fetches adaptive ingestion & throttling policy from `GET /api/v1/agent/policy`.
-    pub async fn fetch_policy(&self, endpoint_id: &str) -> Result<AgentPolicySnapshot, TransportError> {
+    pub async fn fetch_policy(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<AgentPolicySnapshot, TransportError> {
         let url = format!("{}/api/v1/agent/policy", self.server_base_url);
         let mut headers = HeaderMap::new();
         if let Ok(val) = HeaderValue::from_str(endpoint_id) {
@@ -1096,25 +1121,61 @@ mod tests {
 
         let mut client = InsiTransportClient::new(&format!("http://{addr}"))
             .with_agent_token(Some("tok-123".to_string()));
-        client.client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        client.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
 
         let out1 = client
-            .send_batch("{\"batch_id\":\"b-1\"}", &HashMap::new(), "b-1", Some(1), true, 3)
+            .send_batch(
+                "{\"batch_id\":\"b-1\"}",
+                &HashMap::new(),
+                "b-1",
+                Some(1),
+                true,
+                3,
+            )
             .await
             .unwrap();
-        assert!(matches!(out1, BatchUploadOutcome::Accepted(ack) if ack.batch_id == "b-1" && ack.ok));
+        assert!(
+            matches!(out1, BatchUploadOutcome::Accepted(ack) if ack.batch_id == "b-1" && ack.ok)
+        );
 
         let out2 = client
-            .send_batch("{\"batch_id\":\"b-2\"}", &HashMap::new(), "b-2", Some(1), false, 3)
+            .send_batch(
+                "{\"batch_id\":\"b-2\"}",
+                &HashMap::new(),
+                "b-2",
+                Some(1),
+                false,
+                3,
+            )
             .await
             .unwrap();
-        assert!(matches!(out2, BatchUploadOutcome::Throttled { retry_after_ms: 2500, .. }));
+        assert!(matches!(
+            out2,
+            BatchUploadOutcome::Throttled {
+                retry_after_ms: 2500,
+                ..
+            }
+        ));
 
         let out3 = client
-            .send_batch("{\"batch_id\":\"b-3\"}", &HashMap::new(), "b-3", Some(1), false, 3)
+            .send_batch(
+                "{\"batch_id\":\"b-3\"}",
+                &HashMap::new(),
+                "b-3",
+                Some(1),
+                false,
+                3,
+            )
             .await
             .unwrap();
-        assert!(matches!(out3, BatchUploadOutcome::PermanentRejected { status: 409, .. }));
+        assert!(matches!(
+            out3,
+            BatchUploadOutcome::PermanentRejected { status: 409, .. }
+        ));
 
         server.await.unwrap();
     }
@@ -1140,14 +1201,22 @@ mod tests {
         });
 
         let mut client = InsiTransportClient::new(&format!("http://{addr}"));
-        client.client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        client.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
 
         assert!(matches!(
-            client.send_batch("{}", &HashMap::new(), "b-x", Some(3), false, 3).await,
+            client
+                .send_batch("{}", &HashMap::new(), "b-x", Some(3), false, 3)
+                .await,
             Err(TransportError::ServerRejected(202, _))
         ));
         assert!(matches!(
-            client.send_batch("{}", &HashMap::new(), "b-x", Some(3), false, 3).await,
+            client
+                .send_batch("{}", &HashMap::new(), "b-x", Some(3), false, 3)
+                .await,
             Err(TransportError::ServerRejected(202, _))
         ));
         server.await.unwrap();

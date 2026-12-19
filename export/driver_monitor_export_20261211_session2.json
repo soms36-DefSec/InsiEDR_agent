@@ -1,0 +1,44 @@
+{
+  "dataset_metadata": {
+    "attack_id": "ATK-DRIVER-20261211-02",
+    "scenario": "BENIGN",
+    "collector": "driver-monitor",
+    "label": 0,
+    "t_start": "2026-12-11T05:05:27Z",
+    "t_end": "2026-12-11T05:14:18Z"
+  },
+  "count": 1,
+  "records": [
+    {
+      "event_time": "2026-12-11 05:06:27.444",
+      "status": "success",
+      "severity": 10,
+      "raw_payload": {
+        "events": [
+          {
+            "action": "driver_loaded",
+            "event_id": "ac1d6b02-8840-4662-8a41-6f3ad7671bdd",
+            "event_time": "2026-12-11T05:06:27.444Z",
+            "driver_name": "winusb.sys",
+            "observed_at": "2026-12-11T05:06:27.444Z",
+            "collected_at": "2026-12-11T05:06:27.444Z",
+            "event_action": "driver_loaded"
+          }
+        ],
+        "sequence": 219,
+        "user_name": "SOMS",
+        "record_seq": 219,
+        "driver_count": 262,
+        "event_action": "collected",
+        "agent_version": "2.1.0",
+        "drivers_loaded": 1,
+        "record_username": "SOMS",
+        "running_drivers": 262,
+        "drivers_unloaded": 0,
+        "record_session_id": 1,
+        "record_agent_epoch": "e1a314fb-c574-490c-a351-81a42e328cbf",
+        "record_schema_version": 2
+      }
+    }
+  ]
+}

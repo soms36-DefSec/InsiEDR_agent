@@ -1,4 +1,6 @@
-use crate::engine::policy_matrix::{OfflineFallback, PolicyDecisionKind, PolicyMatrix, PolicyMatrixRule};
+use crate::engine::policy_matrix::{
+    OfflineFallback, PolicyDecisionKind, PolicyMatrix, PolicyMatrixRule,
+};
 use crate::engine::rules::RuleSeverity;
 use crate::protocol::heartbeat::{HostMetrics, PiggybackedHeartbeat, TaskResultPayload};
 use crate::protocol::payload::{
@@ -27,8 +29,7 @@ pub fn unix_ns_to_rfc3339(ns: i64) -> String {
     if ns == 0 {
         return Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     }
-    DateTime::from_timestamp_nanos(ns)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    DateTime::from_timestamp_nanos(ns).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn priority_to_str(p: BatchPriority) -> &'static str {
@@ -519,7 +520,11 @@ fn json_to_event_payload(
                 return telemetry_event_proto::Payload::Alert(AlertPayload {
                     alert_id: {
                         let a = get_str(src, &["alert_id"]);
-                        if a.is_empty() { event_id.to_string() } else { a }
+                        if a.is_empty() {
+                            event_id.to_string()
+                        } else {
+                            a
+                        }
                     },
                     host_id: host_id.to_string(),
                     timestamp_ns: ts_ns,
@@ -550,50 +555,66 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             let mut obj = Map::new();
             merge_extra_json(&mut obj, &p.extra_json);
             if !obj.contains_key("processes") {
-                obj.entry("pid".to_string()).or_insert_with(|| Value::from(p.pid));
-                obj.entry("parent_pid".to_string()).or_insert_with(|| Value::from(p.parent_pid));
+                obj.entry("pid".to_string())
+                    .or_insert_with(|| Value::from(p.pid));
+                obj.entry("parent_pid".to_string())
+                    .or_insert_with(|| Value::from(p.parent_pid));
                 if !p.process_guid.is_empty() {
-                    obj.entry("process_guid".to_string()).or_insert_with(|| Value::String(p.process_guid.clone()));
+                    obj.entry("process_guid".to_string())
+                        .or_insert_with(|| Value::String(p.process_guid.clone()));
                 }
                 if !p.name.is_empty() {
-                    obj.entry("name".to_string()).or_insert_with(|| Value::String(p.name.clone()));
+                    obj.entry("name".to_string())
+                        .or_insert_with(|| Value::String(p.name.clone()));
                 }
                 if !p.image_path.is_empty() {
-                    obj.entry("image_path".to_string()).or_insert_with(|| Value::String(p.image_path.clone()));
+                    obj.entry("image_path".to_string())
+                        .or_insert_with(|| Value::String(p.image_path.clone()));
                 }
                 if !p.command_line.is_empty() {
-                    obj.entry("command_line".to_string()).or_insert_with(|| Value::String(p.command_line.clone()));
+                    obj.entry("command_line".to_string())
+                        .or_insert_with(|| Value::String(p.command_line.clone()));
                 }
                 if p.cmd_redacted {
-                    obj.entry("cmd_redacted".to_string()).or_insert(Value::Bool(true));
+                    obj.entry("cmd_redacted".to_string())
+                        .or_insert(Value::Bool(true));
                 }
                 if !p.user_sid.is_empty() {
-                    obj.entry("user_sid".to_string()).or_insert_with(|| Value::String(p.user_sid.clone()));
+                    obj.entry("user_sid".to_string())
+                        .or_insert_with(|| Value::String(p.user_sid.clone()));
                 }
                 if !p.user_name.is_empty() {
-                    obj.entry("user_name".to_string()).or_insert_with(|| Value::String(p.user_name.clone()));
+                    obj.entry("user_name".to_string())
+                        .or_insert_with(|| Value::String(p.user_name.clone()));
                 }
                 if p.session_id != 0 {
-                    obj.entry("session_id".to_string()).or_insert_with(|| Value::from(p.session_id));
+                    obj.entry("session_id".to_string())
+                        .or_insert_with(|| Value::from(p.session_id));
                 }
                 if !p.session_type.is_empty() {
-                    obj.entry("session_type".to_string()).or_insert_with(|| Value::String(p.session_type.clone()));
+                    obj.entry("session_type".to_string())
+                        .or_insert_with(|| Value::String(p.session_type.clone()));
                 }
                 if !p.signature_status.is_empty() {
-                    obj.entry("signature_status".to_string()).or_insert_with(|| Value::String(p.signature_status.clone()));
+                    obj.entry("signature_status".to_string())
+                        .or_insert_with(|| Value::String(p.signature_status.clone()));
                 }
                 if !p.source.is_empty() {
-                    obj.entry("source".to_string()).or_insert_with(|| Value::String(p.source.clone()));
+                    obj.entry("source".to_string())
+                        .or_insert_with(|| Value::String(p.source.clone()));
                 }
                 if !p.action.is_empty() {
-                    obj.entry("action".to_string()).or_insert_with(|| Value::String(p.action.clone()));
+                    obj.entry("action".to_string())
+                        .or_insert_with(|| Value::String(p.action.clone()));
                 }
                 if p.exit_code != 0 {
-                    obj.entry("exit_code".to_string()).or_insert_with(|| Value::from(p.exit_code));
+                    obj.entry("exit_code".to_string())
+                        .or_insert_with(|| Value::from(p.exit_code));
                 }
             }
             if p.process_count != 0 {
-                obj.entry("process_count".to_string()).or_insert_with(|| Value::from(p.process_count));
+                obj.entry("process_count".to_string())
+                    .or_insert_with(|| Value::from(p.process_count));
             }
             Value::Object(obj)
         }
@@ -602,39 +623,54 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             merge_extra_json(&mut obj, &n.extra_json);
             if !obj.contains_key("flow_events") && !obj.contains_key("connections_sample") {
                 if !n.action.is_empty() {
-                    obj.entry("action".to_string()).or_insert_with(|| Value::String(n.action.clone()));
+                    obj.entry("action".to_string())
+                        .or_insert_with(|| Value::String(n.action.clone()));
                 }
                 if !n.family.is_empty() {
-                    obj.entry("family".to_string()).or_insert_with(|| Value::String(n.family.clone()));
+                    obj.entry("family".to_string())
+                        .or_insert_with(|| Value::String(n.family.clone()));
                 }
                 if !n.local_addr.is_empty() {
-                    obj.entry("local_addr".to_string()).or_insert_with(|| Value::String(n.local_addr.clone()));
+                    obj.entry("local_addr".to_string())
+                        .or_insert_with(|| Value::String(n.local_addr.clone()));
                 }
                 if !n.remote_addr.is_empty() {
-                    obj.entry("remote_addr".to_string()).or_insert_with(|| Value::String(n.remote_addr.clone()));
+                    obj.entry("remote_addr".to_string())
+                        .or_insert_with(|| Value::String(n.remote_addr.clone()));
                 }
                 if n.pid != 0 {
-                    obj.entry("pid".to_string()).or_insert_with(|| Value::from(n.pid));
+                    obj.entry("pid".to_string())
+                        .or_insert_with(|| Value::from(n.pid));
                 }
                 if !n.process_name.is_empty() {
-                    obj.entry("process_name".to_string()).or_insert_with(|| Value::String(n.process_name.clone()));
+                    obj.entry("process_name".to_string())
+                        .or_insert_with(|| Value::String(n.process_name.clone()));
                 }
                 if !n.process_guid.is_empty() {
-                    obj.entry("process_guid".to_string()).or_insert_with(|| Value::String(n.process_guid.clone()));
+                    obj.entry("process_guid".to_string())
+                        .or_insert_with(|| Value::String(n.process_guid.clone()));
                 }
                 if !n.user_name.is_empty() {
-                    obj.entry("user_name".to_string()).or_insert_with(|| Value::String(n.user_name.clone()));
+                    obj.entry("user_name".to_string())
+                        .or_insert_with(|| Value::String(n.user_name.clone()));
                 }
                 if n.session_id != 0 {
-                    obj.entry("session_id".to_string()).or_insert_with(|| Value::from(n.session_id));
+                    obj.entry("session_id".to_string())
+                        .or_insert_with(|| Value::from(n.session_id));
                 }
             }
-            obj.entry("connections_opened".to_string()).or_insert_with(|| Value::from(n.connections_opened));
-            obj.entry("connections_closed".to_string()).or_insert_with(|| Value::from(n.connections_closed));
-            obj.entry("rx_bytes_delta".to_string()).or_insert_with(|| Value::from(n.rx_bytes_delta));
-            obj.entry("tx_bytes_delta".to_string()).or_insert_with(|| Value::from(n.tx_bytes_delta));
-            obj.entry("ending_active_connections".to_string()).or_insert_with(|| Value::from(n.ending_active_connections));
-            obj.entry("listening_sockets_count".to_string()).or_insert_with(|| Value::from(n.listening_sockets_count));
+            obj.entry("connections_opened".to_string())
+                .or_insert_with(|| Value::from(n.connections_opened));
+            obj.entry("connections_closed".to_string())
+                .or_insert_with(|| Value::from(n.connections_closed));
+            obj.entry("rx_bytes_delta".to_string())
+                .or_insert_with(|| Value::from(n.rx_bytes_delta));
+            obj.entry("tx_bytes_delta".to_string())
+                .or_insert_with(|| Value::from(n.tx_bytes_delta));
+            obj.entry("ending_active_connections".to_string())
+                .or_insert_with(|| Value::from(n.ending_active_connections));
+            obj.entry("listening_sockets_count".to_string())
+                .or_insert_with(|| Value::from(n.listening_sockets_count));
             Value::Object(obj)
         }
         Some(telemetry_event_proto::Payload::Dns(d)) => {
@@ -642,33 +678,46 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             merge_extra_json(&mut obj, &d.extra_json);
             if !obj.contains_key("recent_queries") {
                 if !d.query_name.is_empty() {
-                    obj.entry("query_name".to_string()).or_insert_with(|| Value::String(d.query_name.clone()));
+                    obj.entry("query_name".to_string())
+                        .or_insert_with(|| Value::String(d.query_name.clone()));
                 }
-                obj.entry("query_type".to_string()).or_insert_with(|| Value::from(d.query_type));
+                obj.entry("query_type".to_string())
+                    .or_insert_with(|| Value::from(d.query_type));
                 if !d.query_results.is_empty() {
-                    obj.entry("query_results".to_string()).or_insert_with(|| Value::String(d.query_results.clone()));
+                    obj.entry("query_results".to_string())
+                        .or_insert_with(|| Value::String(d.query_results.clone()));
                 }
-                obj.entry("status".to_string()).or_insert_with(|| Value::from(d.status));
-                obj.entry("failed".to_string()).or_insert_with(|| Value::Bool(d.failed));
+                obj.entry("status".to_string())
+                    .or_insert_with(|| Value::from(d.status));
+                obj.entry("failed".to_string())
+                    .or_insert_with(|| Value::Bool(d.failed));
                 if d.pid != 0 {
-                    obj.entry("pid".to_string()).or_insert_with(|| Value::from(d.pid));
+                    obj.entry("pid".to_string())
+                        .or_insert_with(|| Value::from(d.pid));
                 }
                 if !d.process_name.is_empty() {
-                    obj.entry("process_name".to_string()).or_insert_with(|| Value::String(d.process_name.clone()));
+                    obj.entry("process_name".to_string())
+                        .or_insert_with(|| Value::String(d.process_name.clone()));
                 }
                 if !d.process_guid.is_empty() {
-                    obj.entry("process_guid".to_string()).or_insert_with(|| Value::String(d.process_guid.clone()));
+                    obj.entry("process_guid".to_string())
+                        .or_insert_with(|| Value::String(d.process_guid.clone()));
                 }
                 if !d.user_name.is_empty() {
-                    obj.entry("user_name".to_string()).or_insert_with(|| Value::String(d.user_name.clone()));
+                    obj.entry("user_name".to_string())
+                        .or_insert_with(|| Value::String(d.user_name.clone()));
                 }
                 if d.session_id != 0 {
-                    obj.entry("session_id".to_string()).or_insert_with(|| Value::from(d.session_id));
+                    obj.entry("session_id".to_string())
+                        .or_insert_with(|| Value::from(d.session_id));
                 }
-                obj.entry("suspicious".to_string()).or_insert_with(|| Value::Bool(d.suspicious));
+                obj.entry("suspicious".to_string())
+                    .or_insert_with(|| Value::Bool(d.suspicious));
             }
-            obj.entry("tunneling_detected".to_string()).or_insert_with(|| Value::Bool(d.tunneling_detected));
-            obj.entry("total_queries_captured".to_string()).or_insert_with(|| Value::from(d.total_queries_captured));
+            obj.entry("tunneling_detected".to_string())
+                .or_insert_with(|| Value::Bool(d.tunneling_detected));
+            obj.entry("total_queries_captured".to_string())
+                .or_insert_with(|| Value::from(d.total_queries_captured));
             Value::Object(obj)
         }
         Some(telemetry_event_proto::Payload::File(f)) => {
@@ -676,40 +725,52 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             merge_extra_json(&mut obj, &f.extra_json);
             if !obj.contains_key("integrity_events") && !obj.contains_key("events") {
                 if !f.op.is_empty() {
-                    obj.entry("op".to_string()).or_insert_with(|| Value::String(f.op.clone()));
+                    obj.entry("op".to_string())
+                        .or_insert_with(|| Value::String(f.op.clone()));
                 }
                 if !f.path.is_empty() {
-                    obj.entry("path".to_string()).or_insert_with(|| Value::String(f.path.clone()));
+                    obj.entry("path".to_string())
+                        .or_insert_with(|| Value::String(f.path.clone()));
                 }
                 if !f.new_path.is_empty() {
-                    obj.entry("new_path".to_string()).or_insert_with(|| Value::String(f.new_path.clone()));
+                    obj.entry("new_path".to_string())
+                        .or_insert_with(|| Value::String(f.new_path.clone()));
                 }
                 if !f.sha256.is_empty() {
-                    obj.entry("sha256".to_string()).or_insert_with(|| Value::String(f.sha256.clone()));
+                    obj.entry("sha256".to_string())
+                        .or_insert_with(|| Value::String(f.sha256.clone()));
                 }
                 if !f.old_sha256.is_empty() {
-                    obj.entry("old_sha256".to_string()).or_insert_with(|| Value::String(f.old_sha256.clone()));
+                    obj.entry("old_sha256".to_string())
+                        .or_insert_with(|| Value::String(f.old_sha256.clone()));
                 }
                 if !f.target_type.is_empty() {
-                    obj.entry("target_type".to_string()).or_insert_with(|| Value::String(f.target_type.clone()));
+                    obj.entry("target_type".to_string())
+                        .or_insert_with(|| Value::String(f.target_type.clone()));
                 }
                 if f.pid != 0 {
-                    obj.entry("pid".to_string()).or_insert_with(|| Value::from(f.pid));
+                    obj.entry("pid".to_string())
+                        .or_insert_with(|| Value::from(f.pid));
                 }
                 if !f.process_name.is_empty() {
-                    obj.entry("process_name".to_string()).or_insert_with(|| Value::String(f.process_name.clone()));
+                    obj.entry("process_name".to_string())
+                        .or_insert_with(|| Value::String(f.process_name.clone()));
                 }
                 if f.bytes_delta != 0 {
-                    obj.entry("bytes_delta".to_string()).or_insert_with(|| Value::from(f.bytes_delta));
+                    obj.entry("bytes_delta".to_string())
+                        .or_insert_with(|| Value::from(f.bytes_delta));
                 }
                 if f.total_bytes != 0 {
-                    obj.entry("total_bytes".to_string()).or_insert_with(|| Value::from(f.total_bytes));
+                    obj.entry("total_bytes".to_string())
+                        .or_insert_with(|| Value::from(f.total_bytes));
                 }
                 if !f.channel.is_empty() {
-                    obj.entry("channel".to_string()).or_insert_with(|| Value::String(f.channel.clone()));
+                    obj.entry("channel".to_string())
+                        .or_insert_with(|| Value::String(f.channel.clone()));
                 }
                 if !f.sensitivity_tag.is_empty() {
-                    obj.entry("sensitivity_tag".to_string()).or_insert_with(|| Value::String(f.sensitivity_tag.clone()));
+                    obj.entry("sensitivity_tag".to_string())
+                        .or_insert_with(|| Value::String(f.sensitivity_tag.clone()));
                 }
             }
             Value::Object(obj)
@@ -719,28 +780,38 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             merge_extra_json(&mut obj, &r.extra_json);
             if !obj.contains_key("changes") && !obj.contains_key("persistence_entries") {
                 if !r.action.is_empty() {
-                    obj.entry("action".to_string()).or_insert_with(|| Value::String(r.action.clone()));
+                    obj.entry("action".to_string())
+                        .or_insert_with(|| Value::String(r.action.clone()));
                 }
                 if !r.kind.is_empty() {
-                    obj.entry("kind".to_string()).or_insert_with(|| Value::String(r.kind.clone()));
+                    obj.entry("kind".to_string())
+                        .or_insert_with(|| Value::String(r.kind.clone()));
                 }
                 if !r.key_path.is_empty() {
-                    obj.entry("key_path".to_string()).or_insert_with(|| Value::String(r.key_path.clone()));
+                    obj.entry("key_path".to_string())
+                        .or_insert_with(|| Value::String(r.key_path.clone()));
                 }
                 if !r.value_name.is_empty() {
-                    obj.entry("value_name".to_string()).or_insert_with(|| Value::String(r.value_name.clone()));
+                    obj.entry("value_name".to_string())
+                        .or_insert_with(|| Value::String(r.value_name.clone()));
                 }
                 if !r.value_data.is_empty() {
-                    obj.entry("value_data".to_string()).or_insert_with(|| Value::String(r.value_data.clone()));
+                    obj.entry("value_data".to_string())
+                        .or_insert_with(|| Value::String(r.value_data.clone()));
                 }
                 if !r.old_value_data.is_empty() {
-                    obj.entry("old_value_data".to_string()).or_insert_with(|| Value::String(r.old_value_data.clone()));
+                    obj.entry("old_value_data".to_string())
+                        .or_insert_with(|| Value::String(r.old_value_data.clone()));
                 }
             }
-            obj.entry("entries_added".to_string()).or_insert_with(|| Value::from(r.entries_added));
-            obj.entry("entries_removed".to_string()).or_insert_with(|| Value::from(r.entries_removed));
-            obj.entry("entries_modified".to_string()).or_insert_with(|| Value::from(r.entries_modified));
-            obj.entry("modifications_detected".to_string()).or_insert_with(|| Value::Bool(r.modifications_detected));
+            obj.entry("entries_added".to_string())
+                .or_insert_with(|| Value::from(r.entries_added));
+            obj.entry("entries_removed".to_string())
+                .or_insert_with(|| Value::from(r.entries_removed));
+            obj.entry("entries_modified".to_string())
+                .or_insert_with(|| Value::from(r.entries_modified));
+            obj.entry("modifications_detected".to_string())
+                .or_insert_with(|| Value::Bool(r.modifications_detected));
             Value::Object(obj)
         }
         Some(telemetry_event_proto::Payload::Keystroke(k)) => {
@@ -756,11 +827,23 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
                 .collect();
             obj.insert("keystroke_timings".into(), Value::Array(timings));
             obj.insert("backspace_count".into(), Value::from(k.backspace_count));
-            obj.insert("total_keys_sampled".into(), Value::from(k.total_keys_sampled));
-            obj.insert("mean_dwell_time_ms".into(), Value::from(k.mean_dwell_time_ms));
+            obj.insert(
+                "total_keys_sampled".into(),
+                Value::from(k.total_keys_sampled),
+            );
+            obj.insert(
+                "mean_dwell_time_ms".into(),
+                Value::from(k.mean_dwell_time_ms),
+            );
             obj.insert("std_dwell_time_ms".into(), Value::from(k.std_dwell_time_ms));
-            obj.insert("mean_flight_time_ms".into(), Value::from(k.mean_flight_time_ms));
-            obj.insert("std_flight_time_ms".into(), Value::from(k.std_flight_time_ms));
+            obj.insert(
+                "mean_flight_time_ms".into(),
+                Value::from(k.mean_flight_time_ms),
+            );
+            obj.insert(
+                "std_flight_time_ms".into(),
+                Value::from(k.std_flight_time_ms),
+            );
             obj.insert("typing_speed_cpm".into(), Value::from(k.typing_speed_cpm));
             obj.insert("backspace_ratio".into(), Value::from(k.backspace_ratio));
             merge_extra_json(&mut obj, &k.extra_json);
@@ -907,22 +990,25 @@ pub fn batch_to_proto(batch: &TelemetryBatch) -> TelemetryBatchProto {
             .iter()
             .map(|e| event_to_proto(e, &host_id))
             .collect(),
-        heartbeat: batch.heartbeat.as_ref().map(|hb| PiggybackedHeartbeatProto {
-            hostname: hb.hostname.clone(),
-            ip_address: hb.ip_address.clone(),
-            agent_version: hb.agent_version.clone(),
-            status: hb.status.clone(),
-            metrics: Some(HostMetricsProto {
-                has_cpu_percent: hb.metrics.cpu_percent.is_some(),
-                cpu_percent: hb.metrics.cpu_percent.unwrap_or(0.0),
-                cpu_status: hb.metrics.cpu_status.clone(),
-                has_memory_mb: hb.metrics.memory_mb.is_some(),
-                memory_mb: hb.metrics.memory_mb.unwrap_or(0.0),
-                memory_status: hb.metrics.memory_status.clone(),
-                spool_queue_depth: hb.metrics.spool_queue_depth as u64,
+        heartbeat: batch
+            .heartbeat
+            .as_ref()
+            .map(|hb| PiggybackedHeartbeatProto {
+                hostname: hb.hostname.clone(),
+                ip_address: hb.ip_address.clone(),
+                agent_version: hb.agent_version.clone(),
+                status: hb.status.clone(),
+                metrics: Some(HostMetricsProto {
+                    has_cpu_percent: hb.metrics.cpu_percent.is_some(),
+                    cpu_percent: hb.metrics.cpu_percent.unwrap_or(0.0),
+                    cpu_status: hb.metrics.cpu_status.clone(),
+                    has_memory_mb: hb.metrics.memory_mb.is_some(),
+                    memory_mb: hb.metrics.memory_mb.unwrap_or(0.0),
+                    memory_status: hb.metrics.memory_status.clone(),
+                    spool_queue_depth: hb.metrics.spool_queue_depth as u64,
+                }),
+                config_version: hb.config_version.clone(),
             }),
-            config_version: hb.config_version.clone(),
-        }),
         task_results: batch
             .task_results
             .as_ref()
@@ -957,9 +1043,13 @@ pub fn batch_from_proto(proto: &TelemetryBatchProto) -> Result<TelemetryBatch, S
             status: hb.status.clone(),
             metrics: HostMetrics {
                 cpu_percent: m.and_then(|x| x.has_cpu_percent.then_some(x.cpu_percent)),
-                cpu_status: m.map(|x| x.cpu_status.clone()).unwrap_or_else(|| "unavailable".into()),
+                cpu_status: m
+                    .map(|x| x.cpu_status.clone())
+                    .unwrap_or_else(|| "unavailable".into()),
                 memory_mb: m.and_then(|x| x.has_memory_mb.then_some(x.memory_mb)),
-                memory_status: m.map(|x| x.memory_status.clone()).unwrap_or_else(|| "unavailable".into()),
+                memory_status: m
+                    .map(|x| x.memory_status.clone())
+                    .unwrap_or_else(|| "unavailable".into()),
                 spool_queue_depth: m.map(|x| x.spool_queue_depth as usize).unwrap_or(0),
             },
             config_version: hb.config_version.clone(),
@@ -1167,7 +1257,9 @@ pub fn verify_config_envelope_ed25519(
         || envelope.host_id.is_empty()
         || envelope.signer_key_id.is_empty()
     {
-        return Err("ConfigEnvelope requires non-empty envelope_id, host_id, and signer_key_id".to_string());
+        return Err(
+            "ConfigEnvelope requires non-empty envelope_id, host_id, and signer_key_id".to_string(),
+        );
     }
     if envelope.timestamp_ns <= 0 {
         return Err("ConfigEnvelope requires positive timestamp_ns".to_string());
