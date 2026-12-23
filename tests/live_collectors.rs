@@ -655,14 +655,13 @@ fn prepared_activity_is_reported_once_with_its_real_time() {
         );
     }
 
-    // Printing to a file through a text-only printer.
-    let out_file = std::env::temp_dir().join(format!("{marker}.prn"));
-    let setup = powershell(&format!(
-        "$ErrorActionPreference='Stop'; wevtutil sl Microsoft-Windows-PrintService/Operational /e:true; Start-Service Spooler; \
-         Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name '{0}'; \
-         Add-Printer -Name 'InsiEDRLive' -DriverName 'Generic / Text Only' -PortName '{0}'",
-        out_file.display()
-    ));
+    // Printing on a text-only printer that throws the pages away.
+    let setup = powershell(
+        "$ErrorActionPreference='Stop'; wevtutil sl Microsoft-Windows-PrintService/Operational /e:true; \
+         Set-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Ports' -Name 'nul:' -Value ''; \
+         Restart-Service Spooler -Force; Add-PrinterDriver -Name 'Generic / Text Only'; \
+         Add-Printer -Name 'InsiEDRLive' -DriverName 'Generic / Text Only' -PortName 'nul:'",
+    );
     if setup.status.success() {
         let printer = PrintMonitorCollector::new();
         let _ = printer.collect();

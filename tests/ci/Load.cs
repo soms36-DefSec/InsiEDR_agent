@@ -114,7 +114,7 @@ public static class Load
         Directory.CreateDirectory(dir);
         Run(count, parallel, i =>
         {
-            string path = Path.Combine(dir, i + ".tmp");
+            string path = Path.Combine(dir, i + (i % 2 == 0 ? ".tmp" : ".obj"));
             File.WriteAllText(path, "x");
             File.ReadAllText(path);
             File.Delete(path);
@@ -135,8 +135,22 @@ public static class Load
         }
     }
 
+    // Files copied to a cloud folder, one after the other.
+    public static void Copies(string marker, string from, string cloud, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            string name = marker + "-" + i + ".docx";
+            string source = Path.Combine(from, name);
+            File.WriteAllText(source, "document " + i);
+            File.Copy(source, Path.Combine(cloud, name));
+            Add("cloud file", Path.Combine(cloud, name), Me, DateTime.UtcNow);
+            Thread.Sleep(200);
+        }
+    }
+
     // Everything at the same time.
-    public static void Burst(string marker, string address, string dir, int size)
+    public static void Burst(string marker, string address, string dir, string from, string cloud, int size)
     {
         ThreadPool.SetMinThreads(64, 64); // or the pool would grow by one thread a second
         Parallel.Invoke(
@@ -144,6 +158,7 @@ public static class Load
             () => Programs(marker, size, 8),
             () => Lookups(marker, size, 16),
             () => FailedLogons(marker, size / 5, 4),
+            () => Copies(marker, from, cloud, size / 20),
             () => Connections(marker, address, size / 2, 8));
     }
 }

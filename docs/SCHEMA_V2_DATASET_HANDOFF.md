@@ -427,7 +427,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `etw_realtime_active` `` | `bool` | flag | `hub.is_kernel_process_active()`. |
 | `` `processes` `` | `Vec<Object>` | list | Stripped by `event_view`. **ETW start fields**: `event_id`, `event_time`, `action` (`"process_start"`), `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd` (redacted if enabled; for a process that ended before it could be asked, it comes from the kernel's own process record; empty only if the second trace session `InsiEDR-Process-Trace` could not start), `cmd_redacted` (`bool`), `user_sid`, `user_name`, `attribution_confidence` (`"token_exact"`\|`"kernel_event"` when the user comes from the kernel's own process record\|`"wts_session"`\|`"etw_sid"`\|`"parent_process"` when the process had already exited and its user is taken from its parent\|`"unknown"`), `session_id`, `session_type`, `signature_status` (`"signed_valid"`\|`"unsigned_or_invalid"`\|`"unknown"`), `source` (`"etw-kernel-realtime"`). **Snapshot fields**: same minus `event_id`/`event_time`/`action`/`cmd_redacted`/`user_sid`, uses `command_line` instead of `cmd`, `source` = `"snapshot-baseline"`\|`"snapshot-fallback"`. |
 | `` `etw_lifecycle_events` `` | `Object` | counts | **Present only when `etw_realtime_active == true`**: `{ "started_count": usize, "stopped_count": usize, "image_loads_count": usize }`. |
-| `` `lifecycle_details` `` | `Object` | lists | **Present only when `etw_realtime_active == true`**; stripped by `event_view`: `{ "starts": Vec<EtwProcessStart>, "stops": Vec<EtwProcessStop> }` (`EtwProcessStart`: `pid`, `parent_pid`, `image_name`, `command_line`, `user_sid`, `session_id`, `timestamp`; `EtwProcessStop`: `pid`, `exit_code`, `timestamp`). |
+| `` `lifecycle_details` `` | `Object` | lists | **Present only when `etw_realtime_active == true`**; stripped by `event_view`: `{ "starts": Vec<EtwProcessStart>, "stops": Vec<Object> }` (`EtwProcessStart`: `pid`, `parent_pid`, `image_name`, `command_line`, `user_sid`, `session_id`, `timestamp`; each stop: `pid`, `exit_code`, `timestamp`, and from the start of the same process `process_guid`, `name`, `image_path`, `user_name`, `session_id`). |
 
 ---
 
@@ -596,7 +596,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `kernel_process_etw_active` `` | `bool` | flag | Kernel-Process ETW provider active. |
 | `` `dns_client_etw_active` `` | `bool` | flag | DNS-Client ETW provider active. |
 | `` `kernel_file_etw_active` `` | `bool` | flag | Kernel-File ETW provider active. |
-| `` `hub_lagged_events` `` | `u64` | count | Events missed due to hub broadcast lag. |
+| `` `hub_lagged_events` `` | `u64` | count | Events missed due to hub broadcast lag, or discarded by Windows because a trace session was read too slowly (`last_gap_reason` names the session). |
 | `` `ioa_lagged_events` `` | `u64` | count | Events missed due to IOA loop lag. |
 | `` `dropped_process_starts` `` | `u64` | count | Dropped due to 20,000-entry hub cap. |
 | `` `dropped_process_stops` `` | `u64` | count | Dropped due to 20,000-entry hub cap. |

@@ -9,7 +9,7 @@ use crate::etw::types::{EtwProcessDetails, EtwProcessStart};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -502,7 +502,9 @@ pub struct ProcessInstance {
 impl ProcessInstance {
     /// Fills in what the kernel's own record of the start knows better.
     fn complete(&mut self, details: &EtwProcessDetails) {
-        if self.command_line.is_empty() {
+        // Windows is asked for the command line by process id, which may belong to another program by then.
+        // Only a reply that goes on where the record was cut off says more than the record.
+        if !self.command_line.starts_with(&details.command_line) {
             self.command_line = details.command_line.clone();
         }
         // A token that could be read says the same as the record. Everything else was a guess.
@@ -562,7 +564,9 @@ pub struct ProcessRegistry {
     by_guid: HashMap<String, ProcessInstance>,
     by_pid: HashMap<u32, Vec<String>>,
     /// Records of starts that are not known here yet.
-    early_details: HashMap<u32, EtwProcessDetails>,
+    early_details: Vec<EtwProcessDetails>,
+    /// Starts that have their record. The next one with the same process id belongs to another program.
+    detailed: HashSet<String>,
 }
 
 static GLOBAL_PROCESS_REGISTRY: OnceLock<Arc<Mutex<ProcessRegistry>>> = OnceLock::new();
@@ -573,7 +577,8 @@ impl ProcessRegistry {
             boot_id: boot_id.into(),
             by_guid: HashMap::new(),
             by_pid: HashMap::new(),
-            early_details: HashMap::new(),
+            early_details: Vec::new(),
+            detailed: HashSet::new(),
         }
     }
 
@@ -716,6 +721,21 @@ impl ProcessRegistry {
     pub fn ingest_etw_start(&mut self, ps: &EtwProcessStart) -> ProcessInstance {
         let start_ms = ps.timestamp.timestamp_millis();
         let mut ident = query_process_token_identity(ps.pid);
+        // A program that started after this event only got the process id of the one that has ended.
+        if ident
+            .start_unix_ms
+            .is_some_and(|started| started > start_ms)
+        {
+            ident = ProcessTokenIdentity {
+                pid: ps.pid,
+                session_id: None,
+                session_type: SessionType::Unknown,
+                user_sid: None,
+                user_name: None,
+                start_unix_ms: None,
+                attribution_confidence: "unknown".to_string(),
+            };
+        }
         // Short-lived programs are gone before their token can be read. The kernel event still names the
         // session, and a child normally runs under the token of its parent.
         if let (None, Some(session)) = (ident.session_id, ps.session_id) {
@@ -753,7 +773,14 @@ impl ProcessRegistry {
             ident.session_type,
             &confidence,
         );
-        if let Some(details) = self.early_details.remove(&ps.pid) {
+        let distance =
+            |d: &EtwProcessDetails| (d.timestamp - ps.timestamp).num_milliseconds().abs();
+        let early = (0..self.early_details.len())
+            .filter(|&i| self.early_details[i].pid == ps.pid)
+            .min_by_key(|&i| distance(&self.early_details[i]))
+            .filter(|&i| distance(&self.early_details[i]) < 1_000);
+        if let Some(i) = early {
+            let details = self.early_details.swap_remove(i);
             self.add_details(&details);
             if let Some(completed) = self.by_guid.get(&started.process_guid) {
                 started = completed.clone();
@@ -772,16 +799,20 @@ impl ProcessRegistry {
             .get(&details.pid)
             .into_iter()
             .flatten()
+            .filter(|guid| !self.detailed.contains(*guid))
             .filter_map(|guid| self.by_guid.get(guid))
             .filter(|p| distance(p) < 1_000)
             .min_by_key(|p| distance(p))
             .map(|p| p.process_guid.clone());
         match guid.and_then(|guid| self.by_guid.get_mut(&guid)) {
-            Some(started) => started.complete(details),
+            Some(started) => {
+                started.complete(details);
+                self.detailed.insert(started.process_guid.clone());
+            }
             None => {
                 self.early_details
-                    .retain(|_, d| at - d.timestamp.timestamp_millis() < 10_000);
-                self.early_details.insert(details.pid, details.clone());
+                    .retain(|d| at - d.timestamp.timestamp_millis() < 60_000);
+                self.early_details.push(details.clone());
             }
         }
     }
@@ -791,7 +822,7 @@ impl ProcessRegistry {
             if let Some(last_guid) = guids.iter().rev().find(|g| {
                 self.by_guid
                     .get(*g)
-                    .is_some_and(|p| p.stop_unix_ms.is_none())
+                    .is_some_and(|p| p.stop_unix_ms.is_none() && p.start_unix_ms <= stop_unix_ms)
             }) {
                 if let Some(proc_rec) = self.by_guid.get_mut(last_guid) {
                     proc_rec.stop_unix_ms = Some(stop_unix_ms);
@@ -836,6 +867,7 @@ impl ProcessRegistry {
             .map(|(g, _)| g.clone())
             .collect();
         for guid in remove_guids {
+            self.detailed.remove(&guid);
             if let Some(rec) = self.by_guid.remove(&guid) {
                 if let Some(list) = self.by_pid.get_mut(&rec.pid) {
                     list.retain(|g| g != &guid);
@@ -1334,12 +1366,41 @@ mod tests {
         assert!(late.user_name.is_some());
         assert_eq!(late.attribution_confidence, "kernel_event");
 
+        // Windows gives the id of an ended process to the next one at once. Each start keeps its own record.
         start.pid = 4_000_000_008;
         details.pid = start.pid;
+        let at = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
+        for (ms, command) in [(5_000, "first"), (5_300, "second"), (5_600, "third")] {
+            details.timestamp = at(ms);
+            details.command_line = command.into();
+            reg.add_details(&details);
+        }
+        for (ms, command) in [(5_001, "first"), (5_301, "second"), (5_601, "third")] {
+            start.timestamp = at(ms);
+            let early = reg.ingest_etw_start(&start);
+            assert_eq!(early.command_line, command);
+            assert_eq!(early.user_sid.as_deref(), Some("S-1-5-18"));
+        }
+        details.timestamp = at(5_900);
+        details.command_line = "fourth".into();
+        reg.add_details(&details); // of a start still on its way, not of the third
+        let third = reg.resolve_at(start.pid, 5_700).unwrap();
+        assert_eq!(third.command_line, "third");
+
+        // This process id belongs to a program that is running now, not to the one the event is about.
+        start.pid = std::process::id();
+        start.timestamp = at(6_000);
+        start.command_line = "asked too late".into();
+        let reused = reg.ingest_etw_start(&start);
+        assert_eq!(reused.start_unix_ms, 6_000);
+        assert_ne!(reused.attribution_confidence, "token_exact");
+        details.pid = start.pid;
+        details.timestamp = at(6_001);
+        details.command_line = "the right one".into();
         reg.add_details(&details);
-        let early = reg.ingest_etw_start(&start);
-        assert_eq!(early.command_line, "route print");
-        assert_eq!(early.user_sid.as_deref(), Some("S-1-5-18"));
+        let reused = reg.resolve_at(start.pid, 6_000).unwrap();
+        assert_eq!(reused.command_line, "the right one");
+        assert_eq!(reused.attribution_confidence, "kernel_event");
     }
 
     #[test]

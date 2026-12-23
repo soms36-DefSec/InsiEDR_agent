@@ -1,5 +1,5 @@
 use log::{debug, info, warn};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use tokio::sync::broadcast;
@@ -8,10 +8,11 @@ use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
     CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
-    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
+    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
+    PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    WNODE_FLAG_TRACED_GUID,
 };
 
 use crate::etw::parser::{
@@ -35,7 +36,8 @@ fn trace_properties(system_logger: bool) -> Vec<u8> {
     unsafe {
         (*props).Wnode.BufferSize = size as u32;
         (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        (*props).Wnode.ClientContext = 1; // QPC timestamp
+        // Time stamps from the PC's own clock. The default counter would miss every later correction of it.
+        (*props).Wnode.ClientContext = 2;
         (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
         if system_logger {
             (*props).Wnode.Guid = GUID::from_u128(0x5b0c6f0e_3a52_4f0b_9d3e_6a1f2c7d8e94);
@@ -63,6 +65,30 @@ fn stop_trace(session: CONTROLTRACE_HANDLE, name: PCWSTR) {
             EVENT_TRACE_CONTROL_STOP,
         );
     }
+}
+
+/// Events that Windows discarded since the last call because they were read too slowly, by session.
+pub fn newly_discarded_events() -> Vec<(String, u64)> {
+    static SEEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    [SESSION_NAME_W, PROCESS_SESSION_NAME_W, FILE_SESSION_NAME_W]
+        .into_iter()
+        .zip(&SEEN)
+        .filter_map(|(name, seen)| {
+            let mut props = trace_properties(false);
+            let props = props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            let session = CONTROLTRACE_HANDLE::default();
+            let discarded = unsafe {
+                if ControlTraceW(session, name, props, EVENT_TRACE_CONTROL_QUERY).0 != 0 {
+                    return None;
+                }
+                // A lost buffer held many events. Counted as one, it still shows the gap.
+                u64::from((*props).EventsLost) + u64::from((*props).RealTimeBuffersLost)
+            };
+            let new = discarded.saturating_sub(seen.swap(discarded, Ordering::Relaxed));
+            let name = unsafe { name.to_string() }.unwrap_or_default();
+            (new > 0).then_some((name, new))
+        })
+        .collect()
 }
 
 /// Starts a session. One left behind by a crash is stopped first.

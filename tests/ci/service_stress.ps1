@@ -3,7 +3,7 @@
 # Needs an administrator shell on a disposable machine. Each result is printed as a GitHub annotation.
 param(
     [Parameter(Mandatory = $true)][string]$PackageDir,
-    [int]$Rounds = 4,
+    [int]$Rounds = 10,
     [int]$Burst = 1000
 )
 $ErrorActionPreference = 'Stop'
@@ -21,6 +21,7 @@ $address = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -
 $run = 's' + [guid]::NewGuid().ToString('N').Substring(0, 8) # marks everything this run does
 $documents = Join-Path $env:USERPROFILE 'Documents'
 $project = Join-Path $documents 'Project'
+$downloads = Join-Path $env:USERPROFILE 'Downloads'
 $cloud = Join-Path $env:USERPROFILE 'OneDrive'
 $flood = Join-Path $env:TEMP "$run-flood"
 $autostart = 'Software\Microsoft\Windows\CurrentVersion\Run'
@@ -37,8 +38,13 @@ function Did([string]$kind, [string]$key) { [Load]::Add($kind, $key, $PID, [Date
 function Wait-Until([DateTime]$when) { while ((Get-Date) -lt $when) { Start-Sleep -Milliseconds 500 } }
 
 # 1. Install next to a Documents folder that is already in use. No server listens, so everything stays in the spool.
-New-Item -ItemType Directory -Force $documents, $project, $cloud | Out-Null
+New-Item -ItemType Directory -Force $documents, $project, $downloads, $cloud | Out-Null
 1..30 | ForEach-Object { Set-Content (Join-Path $documents ('older {0:00}.txt' -f $_)) $_ }
+# A text-only printer that throws the pages away.
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Ports' -Name 'nul:' -Value ''
+Restart-Service Spooler -Force
+Add-PrinterDriver -Name 'Generic / Text Only'
+Add-Printer -Name "$run-printer" -DriverName 'Generic / Text Only' -PortName 'nul:'
 $key = New-Object byte[] 32
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
 $wrapper = Join-Path $env:TEMP 'insiedr_stress_install.cmd'
@@ -70,11 +76,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
             Did 'file created' $path
         }
     }
-    foreach ($i in 1..3) {
-        $path = Join-Path $cloud "$run-r$r-$i.docx"
-        Set-Content $path "round $r"
-        Did 'cloud file' $path
-    }
+    [Load]::Copies("$run-r$r", $downloads, $cloud, 3)
     if ($r -eq 1) {
         foreach ($i in 1..4) {
             Set-ItemProperty "HKLM:\$autostart" "$run-machine-$i" 'notepad.exe'; Did 'autostart' "$run-machine-$i"
@@ -89,6 +91,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
             Did 'suspicious pipe' "msagent_$run-$i"
         }
     }
+    "page $r" | Out-Printer -Name "$run-printer"
     try { Set-Clipboard "$run $r" } catch { Write-Host "clipboard busy: $_" }
     [Load]::Keys(20)
     Wait-Until $next
@@ -99,7 +102,7 @@ $settled = (Get-Date).AddSeconds(70)
 [Load]::Phase = 'burst'
 $cpu = $service.TotalProcessorTime
 $start = Get-Date
-[Load]::Burst("$run-burst", $address, $flood, $Burst)
+[Load]::Burst("$run-burst", $address, $flood, $downloads, $cloud, $Burst)
 $burstSeconds = [Math]::Round(((Get-Date) - $start).TotalSeconds, 1)
 [Load]::Keys(100)
 Wait-Until $settled
@@ -114,6 +117,11 @@ foreach ($r in 1..$Rounds) {
         $path = Join-Path $folder "$run-r$r-2.txt"; Remove-Item $path; Did 'file deleted' $path
     }
 }
+# Windows corrects the clock of a PC now and then. The log has to follow.
+[Load]::Phase = 'clock'
+Set-Date (Get-Date).AddSeconds(30) | Out-Null
+[Load]::Programs("$run-clock", 20, 4)
+[Load]::Lookups("$run-clock", 20, 4)
 # Autostart entries are read once per window of three minutes.
 Start-Sleep -Seconds 200
 
@@ -149,7 +157,7 @@ function Compare-Log([string]$kind, $events, [scriptblock]$keyOf, [scriptblock]$
         if (-not $hits) { $hits = @($found["pid $($one.Pid)"] | Where-Object { $_ -and (Seconds-Off $one $_) -lt 0.2 } | Select-Object -First 1) }
         if ($hits.Count -eq 0) { $missing[$one.Phase]++; $names += $one.Key; continue }
         if ($hits.Count -eq 1) { $once++ } else { $repeated++ }
-        foreach ($what in @(& $wrongIn $one $hits[0])) { if ($what) { $wrong[$what]++ } }
+        foreach ($what in @(& $wrongIn $one $hits[0])) { if ($what) { $wrong["$what/$($one.Phase)"]++ } }
     }
     $text = "${title}: $($done.Count) done, $once reported once"
     if ($repeated) { $text += ", $repeated repeated" }
@@ -175,6 +183,16 @@ Compare-Log 'program' (Events 'process-watcher' 'process_start') { param($e) if 
     if ($event.image_path -ne "$env:SystemRoot\System32\cmd.exe") { 'path' }
     if ($event.cmd -notlike "*$($one.Key)*") { 'command-line' }
 }
+# The end of a program has no command line. It belongs to the start with the same process_guid.
+$started = @{}
+foreach ($event in (Events 'process-watcher' 'process_start')) { if ($event.cmd -match "$run-\w+-\d+$") { $started[$event.process_guid] = $Matches[0] } }
+Compare-Log 'program' (Events 'process-watcher' 'process_stop') { param($e) if ($e.process_guid) { $started[$e.process_guid] } } {
+    param($one, $event)
+    if ($event.pid -ne $one.Pid) { 'pid' }
+    if ($event.process_name -ne 'cmd.exe') { 'name' }
+    if ($event.user_name -ne $me) { 'user' }
+    if ((Seconds-Off $one $event) -gt 10) { 'time' }
+} 'program end'
 Compare-Log 'lookup' @(Events 'dns-monitor' | Where-Object query_type -eq 1) { param($e) $e.query_name } $whoAndWhen
 Compare-Log 'failed logon' (Events 'logon' 'logon_failure') { param($e) $e.user_name } { param($one, $event) if ((Seconds-Off $one $event) -gt 2) { 'time' } }
 Compare-Log 'connection' (Events 'network' 'connection_opened') { param($e) "$($e.local_addr)>$($e.remote_addr)" } $whoAndWhen
@@ -187,9 +205,19 @@ foreach ($change in @(@('file created', 'created'), @('file changed', 'modified'
         if ((Seconds-Off $one $event) -gt 2) { 'time' }
     }
 }
-Compare-Log 'cloud file' @(Events 'data-movement' | Where-Object event_action -ne 'staged_for_sync') { param($e) $e.destination_path } { param($one, $event) if ($event.user_name -ne $me) { 'user' } }
+Compare-Log 'cloud file' @(Events 'data-movement' | Where-Object event_action -ne 'staged_for_sync') { param($e) $e.destination_path } {
+    param($one, $event)
+    if ($event.process_id -ne $one.Pid) { 'program' }
+    if ($event.user_name -ne $me) { 'user' }
+    if ($event.source_path -ne (Join-Path $downloads (Split-Path $one.Key -Leaf))) { 'source' }
+    if ((Seconds-Off $one $event) -gt 2) { 'time' }
+}
 Compare-Log 'autostart' (Events 'persistence-monitor') { param($e) if ($e.target -match "$run-\w+-\d") { $Matches[0] } } { }
 Compare-Log 'suspicious pipe' (Events 'named-pipe-monitor') { param($e) $e.pipe_name } { }
+
+$printed = @(Events 'print-monitor' | Where-Object { $_.printer_name -eq "$run-printer" -and $_.outcome -eq 'completed' })
+$named = @($printed | Where-Object { $me -like "*\$($_.user_name.Split('\')[-1])" }).Count
+Report ($printed.Count -eq $Rounds -and $named -eq $Rounds) "printing: $Rounds documents, $($printed.Count) reported, $named with the right user"
 
 $typed = @([Load]::Log | Where-Object Kind -eq 'key').Count
 $typing = @($records | Where-Object event_type -eq 'keystroke-biometrics' | ForEach-Object { $_.payload })
@@ -204,7 +232,9 @@ Report ($copies -ge $Rounds) "clipboard: $Rounds copies, $copies changes counted
 $ids = @($records.event_id) + @($log.Values | ForEach-Object { $_ } | ForEach-Object { $_.event_id })
 Report (@($ids | Select-Object -Unique).Count -eq $ids.Count) "event ids: $($ids.Count), all different"
 Report (-not $service.HasExited -and $service.PeakWorkingSet64 -lt 300MB) "service kept running: $cpuPct% CPU in the busiest minute, $([int]($service.PeakWorkingSet64 / 1MB)) MB at most, burst of $burstSeconds s"
-Write-Host "::notice title=Service stress::Windows reported $(Sum-Of $windows.counters 'etw_dropped_events') lost kernel events; gaps: $((@($windows.gap_reasons | Where-Object { $_ } | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '))"
+$dropped = Sum-Of $windows.counters 'etw_dropped_events'
+Report ($dropped -eq 0) "kernel events: $dropped dropped"
+Write-Host "::notice title=Service stress::$($windows.Count) windows; gaps: $((@($windows.gap_reasons | Where-Object { $_ } | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '))"
 Write-Host "::notice title=Service stress::$($script:report -join ' | ')"
 if ($script:failures) {
     Write-Host "::error title=Service stress::$($script:failures) of $($script:report.Count) checks failed"

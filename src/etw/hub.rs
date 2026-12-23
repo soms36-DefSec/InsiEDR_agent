@@ -1,13 +1,17 @@
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
+use crate::collectors::data_movement::{
+    classify_non_usb_destination_with, filename_lower, resolve_mapped_drive_unc,
+};
+use crate::collectors::usb_devices::UsbDeviceMonitor;
 use crate::core::session::ProcessRegistry;
-use crate::etw::session::EtwSession;
+use crate::etw::session::{newly_discarded_events, EtwSession};
 use crate::etw::types::{
     EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwLsassOpenProcess, EtwNetworkEvent,
     EtwProcessStart, EtwProcessStop,
@@ -24,6 +28,8 @@ pub struct EtwBuffers {
     pub file_ios: Vec<EtwFileIo>,
     /// (pid, path) of the opens in `file_ios`.
     pub opened_files: HashSet<(u32, String)>,
+    /// Making room again would not help before the next reading.
+    pub files_full: bool,
     pub lsass_open_processes: Vec<EtwLsassOpenProcess>,
 }
 
@@ -85,6 +91,40 @@ impl Clone for EtwCollectorHub {
             last_gap_reason: self.last_gap_reason.clone(),
         }
     }
+}
+
+/// A build or an unpack makes more files than fit. Only files that leave the PC are reported, each with the
+/// file of the same name it was copied from. Of all others, only the newest quarter stays.
+fn drop_files_that_stay(buf: &mut EtwBuffers) {
+    let mut outside = HashMap::new(); // by drive, because asking Windows takes time
+    let mut leaves_pc = |path: &str| match path.get(..2).filter(|drive| drive.ends_with(':')) {
+        Some(drive) => {
+            // shortcut: files received over Bluetooth go too, ask for the process name if a flood hides them
+            classify_non_usb_destination_with(path, None, |_| None).is_some()
+                || *outside.entry(drive.to_string()).or_insert_with(|| {
+                    let usb = UsbDeviceMonitor::global().resolve_path_to_usb(path, None);
+                    usb.is_some() || resolve_mapped_drive_unc(drive).is_some()
+                })
+        }
+        None => true, // a network share, or a volume without a letter
+    };
+    let names: HashSet<String> = buf
+        .file_ios
+        .iter()
+        .filter(|f| f.op != EtwFileOp::Read && leaves_pc(&f.file_path))
+        .map(|f| filename_lower(&f.file_path))
+        .collect();
+    let mut older = buf.file_ios.len() / 4 * 3;
+    buf.file_ios.retain(|f| {
+        older = older.saturating_sub(1);
+        older == 0 || names.contains(&filename_lower(&f.file_path))
+    });
+    buf.opened_files = buf
+        .file_ios
+        .iter()
+        .filter(|f| f.op == EtwFileOp::Read)
+        .map(|f| (f.pid, f.file_path.clone()))
+        .collect();
 }
 
 static GLOBAL_HUB: std::sync::OnceLock<EtwCollectorHub> = std::sync::OnceLock::new();
@@ -215,19 +255,18 @@ impl EtwCollectorHub {
                 EtwEvent::ProcessDetails(_) => {}
                 EtwEvent::FileIo(fio) => {
                     // Programs open the same files over and over. One open per process and file is enough to
-                    // find the source of a copy, and half the buffer stays free for creates, renames and deletes.
-                    let mut limit = MAX_ETW_BUFFER_LEN;
-                    if fio.op == EtwFileOp::Read {
-                        limit /= 2;
-                        let open = (fio.pid, fio.file_path.clone());
-                        if buf.opened_files.contains(&open) {
-                            return;
-                        }
-                        if buf.file_ios.len() < limit {
-                            buf.opened_files.insert(open);
-                        }
+                    // find the source of a copy.
+                    let open =
+                        (fio.op == EtwFileOp::Read).then(|| (fio.pid, fio.file_path.clone()));
+                    if open.as_ref().is_some_and(|o| buf.opened_files.contains(o)) {
+                        return;
                     }
-                    if buf.file_ios.len() < limit {
+                    if buf.file_ios.len() >= MAX_ETW_BUFFER_LEN && !buf.files_full {
+                        drop_files_that_stay(&mut buf);
+                        buf.files_full = buf.file_ios.len() > MAX_ETW_BUFFER_LEN / 2;
+                    }
+                    if buf.file_ios.len() < MAX_ETW_BUFFER_LEN {
+                        buf.opened_files.extend(open);
                         buf.file_ios.push(fio);
                     } else {
                         self.dropped_file_ios.fetch_add(1, Ordering::Relaxed);
@@ -325,6 +364,12 @@ impl EtwCollectorHub {
     }
 
     pub fn drain_health_snapshot(&self) -> EtwHealthSnapshot {
+        if self.is_active() {
+            for (session, lost) in newly_discarded_events() {
+                self.hub_lagged_events.fetch_add(lost, Ordering::Relaxed);
+                self.set_gap_reason(format!("Windows discarded {lost} events of {session}"));
+            }
+        }
         let hub_lag = self.hub_lagged_events.swap(0, Ordering::Relaxed);
         let ioa_lag = self.ioa_lagged_events.swap(0, Ordering::Relaxed);
         let dp_start = self.dropped_process_starts.swap(0, Ordering::Relaxed);
@@ -383,13 +428,16 @@ impl EtwCollectorHub {
 
     pub fn drain_process_events(&self) -> (Vec<EtwProcessStart>, Vec<EtwProcessStop>) {
         if let Ok(mut buf) = self.buffers.lock() {
-            // The command line of a new program follows up to a second later, so the newest starts wait
-            // for the next call.
-            let wait = i64::from(self.process_log_active.load(Ordering::SeqCst)) * 2;
-            let ready = Utc::now() - chrono::Duration::seconds(wait);
-            let (starts, newest) = std::mem::take(&mut buf.process_starts)
+            // The command line of a program that ended at once comes in a second event, a little later. The
+            // newest starts without one wait for the next call.
+            let wait_ms = i64::from(self.process_log_active.load(Ordering::SeqCst)) * 15_000;
+            let now = Utc::now();
+            let (newest, starts) = std::mem::take(&mut buf.process_starts)
                 .into_iter()
-                .partition(|start| start.timestamp <= ready);
+                .partition(|start| {
+                    let age_ms = (now - start.timestamp).num_milliseconds();
+                    start.command_line.is_empty() && (0..wait_ms).contains(&age_ms)
+                });
             buf.process_starts = newest;
             let stops = std::mem::take(&mut buf.process_stops);
             (starts, stops)
@@ -421,6 +469,7 @@ impl EtwCollectorHub {
     pub fn drain_file_events(&self) -> Vec<EtwFileIo> {
         if let Ok(mut buf) = self.buffers.lock() {
             buf.opened_files.clear();
+            buf.files_full = false;
             std::mem::take(&mut buf.file_ios)
         } else {
             Vec::new()
@@ -506,34 +555,57 @@ mod tests {
         assert!(!hub.process_recv_outcome(Err(broadcast::error::RecvError::Closed)));
     }
 
+    fn file_event(op: EtwFileOp, file_path: String) -> EtwEvent {
+        EtwEvent::FileIo(EtwFileIo {
+            pid: 7,
+            op,
+            file_path,
+            file_key: 0,
+            file_object: 0,
+            io_size: 0,
+            timestamp: Utc::now(),
+        })
+    }
+
     #[test]
-    fn a_flood_of_file_opens_leaves_room_for_new_files() {
+    fn a_flood_of_local_files_hides_no_copy() {
         let hub = EtwCollectorHub::new();
-        let push = |op, path: String| {
-            hub.push_event(EtwEvent::FileIo(EtwFileIo {
-                pid: 7,
-                op,
-                file_path: path,
-                file_key: 0,
-                file_object: 0,
-                io_size: 0,
-                timestamp: Utc::now(),
-            }))
+        let push = |op, path: String| hub.push_event(file_event(op, path));
+        let c = std::env::var("SystemDrive").unwrap();
+        let flood = |from: usize| {
+            for n in from..from + MAX_ETW_BUFFER_LEN {
+                push(EtwFileOp::Read, format!(r"{c}\src\{n}.c"));
+                push(EtwFileOp::Create, format!(r"{c}\src\{n}.obj"));
+            }
         };
-        for n in 0..MAX_ETW_BUFFER_LEN {
-            push(EtwFileOp::Read, format!(r"C:\src\{n}.txt"));
-            push(EtwFileOp::Read, r"C:\src\0.txt".to_string()); // the same file again costs nothing
+        let copy = [
+            (EtwFileOp::Read, format!(r"{c}\work\Plan.docx")),
+            (
+                EtwFileOp::Create,
+                format!(r"{c}\Users\alice\OneDrive\plan.docx"),
+            ),
+            (EtwFileOp::Create, r"\\srv\share\list.xlsx".to_string()),
+        ];
+        flood(0);
+        for (op, path) in &copy {
+            push(*op, path.clone());
         }
-        push(EtwFileOp::Create, r"E:\copy.txt".to_string());
+        push(EtwFileOp::Read, copy[0].1.clone()); // the same file again costs nothing
+        flood(MAX_ETW_BUFFER_LEN);
+        let kept: Vec<_> = hub
+            .drain_file_events()
+            .into_iter()
+            .map(|f| (f.op, f.file_path))
+            .filter(|(_, path)| !path.contains(r"\src\"))
+            .collect();
+        assert_eq!(kept, copy);
+        assert_eq!(hub.drain_health_snapshot().dropped_file_ios, 0);
 
-        let files = hub.drain_file_events();
-        assert_eq!(files.len(), MAX_ETW_BUFFER_LEN / 2 + 1);
-        assert_eq!(files.last().unwrap().op, EtwFileOp::Create);
-        let dropped = hub.drain_health_snapshot().dropped_file_ios;
-        assert_eq!(dropped as usize, MAX_ETW_BUFFER_LEN / 2);
-
-        // The next interval starts empty.
-        push(EtwFileOp::Read, r"C:\src\0.txt".to_string());
-        assert_eq!(hub.drain_file_events().len(), 1);
+        // More files that leave the PC than fit are at least counted.
+        for n in 0..MAX_ETW_BUFFER_LEN + 5 {
+            push(EtwFileOp::Create, format!(r"\\srv\share\{n}.txt"));
+        }
+        assert_eq!(hub.drain_file_events().len(), MAX_ETW_BUFFER_LEN);
+        assert_eq!(hub.drain_health_snapshot().dropped_file_ios, 5);
     }
 }

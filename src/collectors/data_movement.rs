@@ -232,7 +232,7 @@ fn format_ts_ms(ts_ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn filename_lower(path: &str) -> String {
+pub(crate) fn filename_lower(path: &str) -> String {
     path.rsplit(['\\', '/'])
         .next()
         .unwrap_or(path)

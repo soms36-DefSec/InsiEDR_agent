@@ -288,10 +288,12 @@ fn parse_file_event(
     data: &[u8],
     timestamp: DateTime<Utc>,
 ) -> Option<EtwFileIo> {
+    let options = u32_at(data, 20)?;
     let (op, path_at) = match id {
         30 => (EtwFileOp::Create, 32),
-        // Any open, most often for reading. Only 30 means a new file.
-        12 => (EtwFileOp::Read, 32),
+        // Of all opens, only those of an existing file read something: 1 opens it, 3 creates it if missing.
+        // The lowest bit marks a folder.
+        12 if matches!(options >> 24, 1 | 3) && options & 1 == 0 => (EtwFileOp::Read, 32),
         27 => (EtwFileOp::Rename, 40),
         26 => (EtwFileOp::Delete, 40),
         _ => return None,
@@ -838,7 +840,16 @@ mod tests {
         assert_eq!((ev.op, ev.file_path.as_str()), (EtwFileOp::Delete, unc));
         assert_eq!(ev.file_key.to_le_bytes(), [16, 17, 18, 19, 20, 21, 22, 23]);
         assert!(parse_file_event(14, 1, 9, &file(32, unc), at).is_none()); // a close has no path
-        assert!(parse_file_event(12, 1, 9, &file(32, ""), at).is_none());
+        let open = |options: u32, path: &str| {
+            let mut r = file(32, path);
+            r[20..24].copy_from_slice(&options.to_le_bytes());
+            parse_file_event(12, 1, 9, &r, at).map(|ev| ev.op)
+        };
+        assert_eq!(open(0x0100_0060, unc), Some(EtwFileOp::Read));
+        assert_eq!(open(0x0300_0060, unc), Some(EtwFileOp::Read));
+        assert_eq!(open(0x0500_0060, unc), None); // written anew
+        assert_eq!(open(0x0100_0021, unc), None); // a folder
+        assert_eq!(open(0x0100_0060, ""), None);
 
         let record = |flags: usize, account: &[u8]| {
             let mut r = vec![0xFFu8; 32 + flags];

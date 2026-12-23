@@ -757,8 +757,8 @@ impl Collector for ProcessWatcherCollector {
                 let p_inst = proc_guard
                     .as_deref()
                     .and_then(|r| r.resolve_at(start.pid, start_ms));
-                // A program that ended at once could not be asked, but the kernel's own record has it.
-                if let Some(p) = p_inst.as_ref().filter(|_| start.command_line.is_empty()) {
+                // The kernel's own record is right even if the program ended before it could be asked.
+                if let Some(p) = p_inst.as_ref().filter(|p| !p.command_line.is_empty()) {
                     start.command_line = p.command_line.clone();
                 }
                 if redact_enabled && !start.command_line.is_empty() {
@@ -787,7 +787,10 @@ impl Collector for ProcessWatcherCollector {
                     }
                 }
 
-                let full_img = query_process_full_image_path(start.pid)
+                // By now the process id may belong to another program, so only a missing path is asked for.
+                let full_img = Some(start.image_name.clone())
+                    .filter(|path| path.get(1..2) == Some(":"))
+                    .or_else(|| query_process_full_image_path(start.pid))
                     .unwrap_or_else(|| start.image_name.clone());
                 let sig = query_pe_signature_status(&full_img);
                 if sig == "unsigned_or_invalid" {
@@ -814,6 +817,26 @@ impl Collector for ProcessWatcherCollector {
                     "source": "etw-kernel-realtime",
                 }));
             }
+
+            // The kernel names an ended program only by its process id, which Windows soon gives to another.
+            let stops: Vec<serde_json::Value> = stops
+                .iter()
+                .map(|stop| {
+                    let p = proc_guard
+                        .as_deref()
+                        .and_then(|r| r.resolve_at(stop.pid, stop.timestamp.timestamp_millis()));
+                    json!({
+                        "pid": stop.pid,
+                        "exit_code": stop.exit_code,
+                        "timestamp": stop.timestamp,
+                        "process_guid": p.as_ref().map(|p| p.process_guid.clone()),
+                        "name": p.as_ref().map(|p| p.process_name.clone()),
+                        "image_path": p.as_ref().map(|p| p.image_path.clone()),
+                        "user_name": p.as_ref().and_then(|p| p.user_name.clone()),
+                        "session_id": p.as_ref().and_then(|p| p.session_id),
+                    })
+                })
+                .collect();
 
             if processes.is_empty() {
                 let (snap_procs, snap_temp, snap_tun, snap_admin, snap_unsigned) =
