@@ -32,6 +32,8 @@ const CALLBACK_CHUNK_FINISHED: u32 = 0x0000_0000;
 const CALLBACK_STREAM_SWITCH: u32 = 0x0000_0001;
 const MAX_SOURCE_READ_HISTORY: usize = 4096;
 const SOURCE_CORRELATION_WINDOW_MS: i64 = 300_000;
+/// One reporting window.
+const TRANSFER_IDLE_MS: i64 = 180_000;
 const MAX_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[link(name = "kernel32")]
@@ -196,6 +198,8 @@ struct ActiveTransfer {
     outcome: String,
     terminal_emitted: bool,
     attempt_counted_in_window: bool,
+    /// Content was written, as opposed to only renaming or deleting an existing file.
+    attempted: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -533,6 +537,14 @@ impl Default for EngineState {
     }
 }
 
+impl EngineState {
+    fn forget(&mut self, transfer_id: &str) {
+        self.active_by_id.remove(transfer_id);
+        self.stream_to_transfer.retain(|_, v| v != transfer_id);
+        self.rename_to_transfer.retain(|_, v| v != transfer_id);
+    }
+}
+
 pub struct DataMovementEngine {
     usb_monitor: UsbDeviceMonitor,
     process_registry: Arc<Mutex<ProcessRegistry>>,
@@ -851,6 +863,7 @@ impl DataMovementEngine {
                     outcome: "in_progress".to_string(),
                     terminal_emitted: false,
                     attempt_counted_in_window: false,
+                    attempted: false,
                 },
             );
         }
@@ -901,6 +914,7 @@ impl DataMovementEngine {
                 )
             {
                 tr.attempt_counted_in_window = true;
+                tr.attempted = true;
                 count_attempt_now = true;
             }
 
@@ -989,7 +1003,12 @@ impl DataMovementEngine {
                 st.rename_to_transfer
                     .insert(dest_lookup_key.clone(), transfer_id.clone());
             }
-            DataMovementOp::DestinationDelete => st.window_metrics.files_deleted += 1,
+            DataMovementOp::DestinationDelete => {
+                st.window_metrics.files_deleted += 1;
+                if should_emit_action.is_none() {
+                    st.forget(&transfer_id); // nothing was copied and the file is gone
+                }
+            }
             _ => {}
         }
 
@@ -1037,11 +1056,16 @@ impl DataMovementEngine {
                 .clone();
             let resolved_source = Self::resolve_source_locked(&st, &tr_snapshot);
 
+            let found = resolved_source.source_path.is_some()
+                || !resolved_source.candidate_sources.is_empty();
             if let Some(tr_mut) = st.active_by_id.get_mut(&transfer_id) {
-                tr_mut.source_path = resolved_source.source_path.clone();
-                tr_mut.source_sha256 = resolved_source.source_sha256.clone();
-                tr_mut.candidate_sources = resolved_source.candidate_sources.clone();
-                tr_mut.relationship_basis = resolved_source.relationship_basis.clone();
+                // The source found at the start may have left the history by the end; keep it then.
+                if found || (tr_mut.source_path.is_none() && tr_mut.candidate_sources.is_empty()) {
+                    tr_mut.source_path = resolved_source.source_path.clone();
+                    tr_mut.source_sha256 = resolved_source.source_sha256.clone();
+                    tr_mut.candidate_sources = resolved_source.candidate_sources.clone();
+                    tr_mut.relationship_basis = resolved_source.relationship_basis.clone();
+                }
                 if resolved_source.sensitivity_provenance != "unclassified" {
                     tr_mut.sensitivity_provenance = resolved_source.sensitivity_provenance.clone();
                 }
@@ -1089,6 +1113,15 @@ impl DataMovementEngine {
                     (event_action.to_string(), outcome.to_string())
                 };
 
+            // The folder watcher reports a file without its process, and the kernel then reports the same
+            // file with one. Keep the complete record.
+            if p_guid.is_some() {
+                st.pending_events.retain(|e| {
+                    e.process_guid.is_some()
+                        || e.transfer_id != transfer_id
+                        || e.event_action != emitted_action
+                });
+            }
             st.pending_events.push(DataMovementEvent {
                 event_id: Uuid::new_v4().to_string(),
                 transfer_id: tr_final.transfer_id.clone(),
@@ -1123,9 +1156,48 @@ impl DataMovementEngine {
             });
 
             if tr_final.terminal_emitted {
-                st.active_by_id.remove(&transfer_id);
-                st.stream_to_transfer.retain(|_, v| v != &transfer_id);
-                st.rename_to_transfer.retain(|_, v| v != &transfer_id);
+                st.forget(&transfer_id);
+            }
+        }
+    }
+
+    /// Ends transfers whose file has been quiet for `TRANSFER_IDLE_MS`. The kernel's close events carry
+    /// no path and are not collected, so without this no transfer ended and its outcome was never counted.
+    pub fn close_idle_transfers(&self, now_ms: i64, current_window_id: &str) {
+        let idle: Vec<ActiveTransfer> = match self.state.lock() {
+            Ok(st) => st
+                .active_by_id
+                .values()
+                .filter(|t| now_ms - t.last_update_ms >= TRANSFER_IDLE_MS)
+                .cloned()
+                .collect(),
+            Err(_) => return,
+        };
+        for t in idle {
+            if t.attempted {
+                self.ingest(
+                    ObservedFileEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        timestamp_ms: t.last_update_ms,
+                        source_channel: FileEventChannel::EtwKernelFile,
+                        op: DataMovementOp::DestinationClose,
+                        path: t.destination_path,
+                        new_path: None,
+                        file_key: None,
+                        pid: t.pid,
+                        process_name_hint: None,
+                        bytes_delta: 0,
+                        total_bytes: None,
+                        sha256: None,
+                        sensitivity_tag: None,
+                        transfer_id: Some(t.transfer_id.clone()),
+                        error_reason: None,
+                    },
+                    current_window_id,
+                );
+            }
+            if let Ok(mut st) = self.state.lock() {
+                st.forget(&t.transfer_id);
             }
         }
     }
@@ -2183,6 +2255,88 @@ mod tests {
             .find(|e| e.destination_channel == "archive_staging")
             .unwrap();
         assert!(arc_ev.archive_staged);
+    }
+
+    #[test]
+    fn watched_cloud_copy_gets_its_process_and_ends_when_quiet() {
+        let reg = Arc::new(Mutex::new(ProcessRegistry::new("boot-cloud")));
+        reg.lock().unwrap().record_start(
+            8881,
+            10,
+            r"C:\Windows\explorer.exe".into(),
+            String::new(),
+            1_000,
+            Some("S-1-5-21-999".into()),
+            Some(r"CORP\alice".into()),
+            Some(1),
+            SessionType::Console,
+            "token_exact",
+        );
+        let engine = DataMovementEngine::with_dependencies(UsbDeviceMonitor::new(), reg);
+        let ingest = |op, path: &str, pid: Option<u32>, at: i64| {
+            engine.ingest(
+                ObservedFileEvent {
+                    event_id: "e".into(),
+                    timestamp_ms: at,
+                    source_channel: FileEventChannel::EtwKernelFile,
+                    op,
+                    path: path.into(),
+                    new_path: None,
+                    file_key: None,
+                    pid,
+                    process_name_hint: None,
+                    bytes_delta: 0,
+                    total_bytes: None,
+                    sha256: None,
+                    sensitivity_tag: None,
+                    transfer_id: None,
+                    error_reason: None,
+                },
+                "w1",
+            )
+        };
+        let copy = r"C:\Users\alice\OneDrive\plan.docx";
+        ingest(
+            DataMovementOp::SourceRead,
+            r"C:\Work\plan.docx",
+            Some(8881),
+            2_000,
+        );
+        // The folder watcher knows no process; the kernel event of the same file does.
+        ingest(DataMovementOp::DestinationCreate, copy, None, 2_100);
+        ingest(DataMovementOp::DestinationCreate, copy, Some(8881), 2_100);
+        // Deleting an old cloud file is not a transfer.
+        let old = r"C:\Users\alice\OneDrive\old.txt";
+        ingest(DataMovementOp::DestinationDelete, old, Some(8881), 2_200);
+        let (started, metrics, _) = engine.drain_events();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].user_name.as_deref(), Some(r"CORP\alice"));
+        assert_eq!(
+            started[0].source_path.as_deref(),
+            Some(r"C:\Work\plan.docx")
+        );
+        assert_eq!(metrics.attempted_transfers, 1);
+
+        engine.close_idle_transfers(2_100 + TRANSFER_IDLE_MS - 1, "w2");
+        assert_eq!(engine.active_transfer_count(), 1);
+
+        // By the end of the transfer its source has left the read history.
+        let later = 2_100 + SOURCE_CORRELATION_WINDOW_MS + 1;
+        ingest(
+            DataMovementOp::SourceRead,
+            r"C:\Work\other.txt",
+            Some(8881),
+            later,
+        );
+        engine.close_idle_transfers(later, "w2");
+        let (ended, metrics, _) = engine.drain_events();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].event_action, "staged_for_sync");
+        assert_eq!(ended[0].transfer_id, started[0].transfer_id);
+        assert_eq!(ended[0].user_name, started[0].user_name);
+        assert_eq!(ended[0].source_path, started[0].source_path);
+        assert_eq!(metrics.cloud_sync_staged, 1);
+        assert_eq!(engine.active_transfer_count(), 0);
     }
 
     #[test]

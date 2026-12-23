@@ -83,6 +83,7 @@ pub struct FlowKey {
 pub struct NetworkFlowTracker {
     initialized_flows: bool,
     active_flows: HashSet<FlowKey>,
+    last_poll_ms: i64,
     if_baselines: HashMap<(u32, u32), (u64, u64)>, // (InterfaceIndex, Type) -> 64-bit (in_octets, out_octets)
 }
 
@@ -133,15 +134,16 @@ impl NetworkFlowTracker {
         let mut closed = 0u64;
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let build_flow_ev = |action: &str, k: &FlowKey| {
-            let p_info = proc_reg.and_then(|r| r.resolve_at(k.pid, now_ms));
+        let last_poll_ms = std::mem::replace(&mut self.last_poll_ms, now_ms);
+        let build_flow_ev = |action: &str, k: &FlowKey, seen_ms: i64| {
+            let p_info = proc_reg.and_then(|r| r.resolve_at(k.pid, seen_ms));
             json!({
                 "event_id": Uuid::new_v4().to_string(),
                 "action": action,
                 "family": k.family,
                 "local_addr": k.local_addr,
                 "remote_addr": k.remote_addr,
-                "pid": k.pid,
+                "pid": (k.pid != 0).then_some(k.pid),
                 "process_name": p_info.as_ref().map(|p| p.process_name.clone()),
                 "process_guid": p_info.as_ref().map(|p| p.process_guid.clone()),
                 "user_name": p_info.as_ref().and_then(|p| p.user_name.clone()),
@@ -153,22 +155,40 @@ impl NetworkFlowTracker {
         if !self.initialized_flows {
             // Startup snapshot establishes active flow baseline cleanly with zero synthetic opens/closes.
             self.initialized_flows = true;
-            self.active_flows = current_active.clone();
         } else {
-            for k in current_active.difference(&self.active_flows) {
+            // Windows keeps a closed connection listed for a while under PID 0 (TIME_WAIT). If its owner
+            // was seen, only the closing is new. If not, it opened and closed since the last poll.
+            let owned: HashSet<(&str, &str)> = self
+                .active_flows
+                .iter()
+                .filter(|k| k.pid != 0)
+                .map(|k| (k.local_addr.as_str(), k.remote_addr.as_str()))
+                .collect();
+            let new_flows: Vec<&FlowKey> = current_active
+                .difference(&self.active_flows)
+                .filter(|k| {
+                    k.pid != 0 || !owned.contains(&(k.local_addr.as_str(), k.remote_addr.as_str()))
+                })
+                .collect();
+            for k in &new_flows {
                 opened += 1;
                 if flow_events.len() < MAX_FLOW_EVENTS_PER_POLL {
-                    flow_events.push(build_flow_ev("connection_opened", k));
+                    flow_events.push(build_flow_ev("connection_opened", k, now_ms));
                 }
             }
-            for k in self.active_flows.difference(&current_active) {
+            // The owner may have exited since the last poll, so it is looked up at that time.
+            let ended = self.active_flows.difference(&current_active);
+            for k in ended
+                .filter(|k| k.pid != 0)
+                .chain(new_flows.iter().copied().filter(|k| k.pid == 0))
+            {
                 closed += 1;
                 if flow_events.len() < MAX_FLOW_EVENTS_PER_POLL {
-                    flow_events.push(build_flow_ev("connection_closed", k));
+                    flow_events.push(build_flow_ev("connection_closed", k, last_poll_ms));
                 }
             }
-            self.active_flows = current_active.clone();
         }
+        self.active_flows = current_active.clone();
 
         // Cumulative interface octet delta calculation with baseline, reset tracking & stale adapter cleanup
         let mut rx_delta = 0u64;
@@ -202,7 +222,7 @@ impl NetworkFlowTracker {
         NetworkDiffOutcome {
             connections_opened: opened,
             connections_closed: closed,
-            ending_active_connections: current_active.len(),
+            ending_active_connections: current_active.iter().filter(|k| k.pid != 0).count(),
             listening_sockets_count: listening_cnt,
             rx_bytes_delta: rx_delta,
             tx_bytes_delta: tx_delta,
@@ -338,6 +358,16 @@ impl NetworkCollector {
                     let mut ip_to_ports: HashMap<(u32, String), HashSet<u16>> = HashMap::new();
                     let mut beacon_detected = false;
 
+                    // A beacon opens its connection again and again. One that merely stays open is listed in
+                    // every poll, and the polls themselves are regular.
+                    let opened: HashSet<(&str, &str)> = diff
+                        .flow_events
+                        .iter()
+                        .filter(|e| e["action"] == "connection_opened")
+                        .filter_map(|e| {
+                            Some((e["local_addr"].as_str()?, e["remote_addr"].as_str()?))
+                        })
+                        .collect();
                     let proc_guard = crate::core::session::ProcessRegistry::global().lock().ok();
                     let mut bstate = behavior_state().lock().ok();
                     if let Some(ref mut st) = bstate {
@@ -348,7 +378,9 @@ impl NetworkCollector {
                     }
 
                     for r in &snap.rows {
-                        uniq_pids.insert(r.pid);
+                        if r.pid != 0 {
+                            uniq_pids.insert(r.pid);
+                        }
                         if proc_guard
                             .as_deref()
                             .and_then(|reg| reg.resolve_at(r.pid, now_ts * 1000))
@@ -417,7 +449,11 @@ impl NetworkCollector {
                                             rev_shell = true;
                                         }
                                         if let Some(ref mut st) = bstate {
-                                            if st.beacon_timestamps.len() < BEHAVIOR_STATE_MAX_KEYS
+                                            if opened.contains(&(
+                                                r.local_addr.as_str(),
+                                                r.remote_addr.as_str(),
+                                            )) && st.beacon_timestamps.len()
+                                                < BEHAVIOR_STATE_MAX_KEYS
                                             {
                                                 let key = (r.pid, raw_ip.to_string(), port);
                                                 st.last_seen.insert(key.clone(), now_ts);
@@ -443,7 +479,8 @@ impl NetworkCollector {
                                         lat_move = true;
                                     }
                                 }
-                                if let Some(port) = parsed_port {
+                                // PID 0 mixes the closed connections of all processes.
+                                if let Some(port) = parsed_port.filter(|_| r.pid != 0) {
                                     seen_etw_dedup.insert((r.pid, raw_ip.to_string(), port));
                                     port_to_ips
                                         .entry((r.pid, port))
@@ -1060,6 +1097,79 @@ mod tests {
         assert_eq!(d2.rx_bytes_delta, 5_000);
         assert_eq!(d2.tx_bytes_delta, 6_500);
         assert_eq!(d2.flow_events.len(), 2);
+    }
+
+    #[test]
+    fn closed_connections_listed_under_pid_zero_are_not_new_ones() {
+        let row = |local: &str, pid, state| TcpFlowRow {
+            family: "ipv4",
+            local_addr: local.into(),
+            remote_addr: "203.0.113.9:443".into(),
+            pid,
+            state,
+        };
+        let mut tracker = NetworkFlowTracker::default();
+        let mut poll = |rows: &[TcpFlowRow]| {
+            let diff = tracker.update(rows, &[], "t", None);
+            let events: Vec<(String, serde_json::Value)> = diff
+                .flow_events
+                .iter()
+                .map(|e| (e["action"].as_str().unwrap().into(), e["pid"].clone()))
+                .collect();
+            assert_eq!(
+                diff.connections_opened + diff.connections_closed,
+                events.len() as u64
+            );
+            events
+        };
+        poll(&[row("10.0.0.5:50001", 4200, 5)]);
+        // Its owner closed the first; the second came and went between the polls.
+        let waiting = [row("10.0.0.5:50001", 0, 11), row("10.0.0.5:50002", 0, 11)];
+        assert_eq!(
+            poll(&waiting),
+            [
+                ("connection_opened".to_string(), json!(null)),
+                ("connection_closed".to_string(), json!(4200)),
+                ("connection_closed".to_string(), json!(null)),
+            ]
+        );
+        assert!(poll(&waiting).is_empty());
+        assert!(poll(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_new_connections_count_as_beacons() {
+        let tracker = Mutex::new(NetworkFlowTracker::default());
+        let beacons = |local: &str| {
+            let row = TcpFlowRow {
+                family: "ipv4",
+                local_addr: local.into(),
+                remote_addr: "198.51.100.77:8443".into(),
+                pid: 4242,
+                state: 5,
+            };
+            NetworkCollector::new().collect_with_providers(
+                &tracker,
+                || {
+                    Ok(TcpCombinedSnapshot {
+                        rows: vec![row],
+                        ipv4_available: true,
+                        ipv6_available: true,
+                        ipv4_sample_count: 1,
+                        ipv6_sample_count: 0,
+                        total_table_rows: 1,
+                        truncated: false,
+                    })
+                },
+                || Ok(vec![]),
+            );
+            let state = behavior_state().lock().unwrap();
+            let key = (4242, "198.51.100.77".to_string(), 8443);
+            state.beacon_timestamps.get(&key).map_or(0, Vec::len)
+        };
+        assert_eq!(beacons("10.0.0.5:50001"), 0);
+        assert_eq!(beacons("10.0.0.5:50001"), 0); // still open
+        assert_eq!(beacons("10.0.0.5:50002"), 1); // opened again
     }
 
     #[test]

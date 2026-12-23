@@ -461,7 +461,7 @@ impl Collector for DnsCollector {
                     "process_attribution_ratio": null,
                     "channel": "Microsoft-Windows-DNS-Client (Unavailable - ETW Inactive)",
                     "availability_status": "unavailable",
-                    "tunneling_detected": false,
+                    "tunneling_detected": null,
                     "etw_realtime_active": false,
                     "recent_queries": [],
                 }),

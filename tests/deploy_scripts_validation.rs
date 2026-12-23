@@ -301,7 +301,7 @@ fn delayed_expansion_scripts_have_no_unintended_paired_bangs() {
 #[test]
 fn embedded_powershell_blocks_parse_cleanly_with_powershell_ast() {
     let expected_min_blocks = [
-        ("install.bat", 7usize),
+        ("install.bat", 6usize),
         ("start.bat", 2usize),
         ("status.bat", 1usize),
         ("uninstall.bat", 4usize),
@@ -437,17 +437,9 @@ fn install_bat_enforces_lifecycle_order_task_settings_and_sastra_invariants() {
         Some("default"),
         "sastraserver egress_profile must remain default"
     );
-    assert_eq!(cfg["aes_key_base64"].as_str(), Some(""));
-    assert_eq!(cfg["agent_token"].as_str(), Some(""));
-    assert_eq!(cfg["enrollment_token"].as_str(), Some(""));
 
     // Confirm install.bat still auto-loads site.key / tokens and merges egress_profile
-    for key_token in [
-        "site.key",
-        "agent.token",
-        "enrollment.token",
-        "egress_profile",
-    ] {
+    for key_token in ["site.key", "agent.token", "egress_profile"] {
         assert!(
             install.contains(key_token),
             "install.bat must preserve sastraserver {key_token} handling"

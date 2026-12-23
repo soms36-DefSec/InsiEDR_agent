@@ -66,6 +66,8 @@ fn test_hardened_network_collector_deterministic_success_and_denied() {
                     pid: 4200,
                     state: 5,
                 }],
+                ipv4_available: true,
+                ipv6_available: true,
                 ipv4_sample_count: 1,
                 ipv6_sample_count: 0,
                 total_table_rows: 1,
@@ -152,6 +154,7 @@ fn test_autonomous_engine_audit_mode_and_alert_drain() {
         image_name: "vssadmin.exe".to_string(),
         command_line: "vssadmin.exe delete shadows /all /quiet".to_string(),
         user_sid: None,
+        session_id: None,
         timestamp: Utc::now(),
     };
 
@@ -2059,6 +2062,8 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
                     pid: 4200,
                     state: 5,
                 }],
+                ipv4_available: true,
+                ipv6_available: true,
                 ipv4_sample_count: 1,
                 ipv6_sample_count: 0,
                 total_table_rows: 1,
@@ -2088,7 +2093,7 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     let sealed = win.into_sealed_record(b0.end_unix_ms);
     let sp = &sealed.summary_payload;
     assert_eq!(sp["counters"]["browser_upload_attempts"], 1);
-    assert_eq!(sp["source_health"]["keystroke-collector"], "unavailable");
+    assert_eq!(sp["source_health"]["keystroke-biometrics"], "unavailable");
     assert!(sp["ending_gauges"]["ending_active_connections"].is_number());
     assert!(sp["ending_gauges"]["ending_printers_installed"].is_number());
 }

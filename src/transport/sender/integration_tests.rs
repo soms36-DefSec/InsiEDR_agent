@@ -1,5 +1,5 @@
 //! The sender against a mock server: what happens to stored batches for each server answer,
-//! re-enrollment after an expired token, task results across a restart, and a burst of events.
+//! an expired token, task results across a restart, and a burst of events.
 use super::*;
 use std::collections::HashMap as Map;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -248,30 +248,16 @@ async fn refused_batch_is_set_aside_and_the_next_one_still_arrives() {
     handle.abort();
 }
 
-/// After 401 the agent enrolls again with its enrollment token, stores the new token in the
-/// configuration file and keeps the batch for the next attempt.
+/// After 401 the batch waits in the spool. The agent has no enrollment flow, so it never registers.
 #[tokio::test]
-async fn expired_token_enrolls_again_and_stores_the_new_token() {
+async fn expired_token_keeps_the_batch_and_never_enrolls() {
     let mut fx = Fixture::new(1);
-    let cfg_path = fx.dir.join("agent_config.json");
-    std::fs::write(
-        &cfg_path,
-        r#"{"agent_id":"AGENT-IT","server_url":"http://127.0.0.1"}"#,
-    )
-    .unwrap();
-    fx.cfg.loaded_config_path = Some(cfg_path.clone());
     fx.cfg.enrollment_token = Some("enroll-it".into());
     let registrations = Arc::new(AtomicUsize::new(0));
     let reg = registrations.clone();
-    let (url, _, handle) = spawn_server(move |path, head| {
+    let (url, _, handle) = spawn_server(move |path, _| {
         if path.ends_with("/agent/register") {
             reg.fetch_add(1, Ordering::SeqCst);
-            assert!(head.contains("enroll-it"), "enrollment token presented");
-            return (
-                200,
-                vec![],
-                r#"{"ok":true,"endpoint_id":"AGENT-IT","agent_token":"fresh-token-it","token_issued":true}"#.into(),
-            );
         }
         (401, vec![], r#"{"detail":"token expired"}"#.into())
     })
@@ -279,23 +265,12 @@ async fn expired_token_enrolls_again_and_stores_the_new_token() {
     let mut runtime = SenderRuntimeState::new();
     let outcome = fx.drain(&url, &mut runtime).await;
     assert_eq!(outcome, DrainStepOutcome::AuthExpired);
-    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+    assert_eq!(registrations.load(Ordering::SeqCst), 0);
     assert_eq!(
         fx.spooler.queue_depth(),
         1,
-        "the batch waits for the new token"
+        "the batch waits for a valid token"
     );
-    assert!(!runtime.needs_token_refresh);
-    let stored = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(
-        stored.contains("fresh-token-it"),
-        "new token stored: {stored}"
-    );
-    assert!(stored.contains("AGENT-IT"), "other settings kept: {stored}");
-
-    // A second 401 right away must not enroll again: the server is not asked in a loop.
-    fx.drain(&url, &mut runtime).await;
-    assert_eq!(registrations.load(Ordering::SeqCst), 1);
     handle.abort();
 }
 

@@ -95,6 +95,11 @@ struct TempConfigFile {
 
 impl TempConfigFile {
     fn from_template_with_generated_aes_key(template_path: &Path, label: &str) -> Self {
+        Self::from_template(template_path, label, &STANDARD.encode([0x42u8; 32]))
+    }
+
+    /// The template's settings with this AES key and no token, whatever secrets the template holds.
+    fn from_template(template_path: &Path, label: &str, aes_key: &str) -> Self {
         let raw = fs::read_to_string(template_path)
             .unwrap_or_else(|e| panic!("Failed to read template {}: {e}", template_path.display()));
         let mut doc: Value = serde_json::from_str(&raw)
@@ -103,8 +108,8 @@ impl TempConfigFile {
             .as_object_mut()
             .unwrap_or_else(|| panic!("Expected JSON object in {}", template_path.display()));
 
-        let generated_key = STANDARD.encode([0x42u8; 32]);
-        obj.insert("aes_key_base64".to_string(), Value::String(generated_key));
+        obj.insert("aes_key_base64".to_string(), aes_key.into());
+        obj.insert("agent_token".to_string(), "".into());
 
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let file_name = format!(
@@ -218,12 +223,21 @@ fn package_config_json_deserializes_with_sastra_baseline_and_collector_settings(
     assert_eq!(cfg.recovery_packing_enabled, Some(true));
     assert_eq!(cfg.recovery_pack_max_windows, Some(6));
     assert_eq!(cfg.critical_lane_min_interval_ms, Some(5000));
-
-    // Secret hygiene: repository template must keep all secrets empty.
-    assert_eq!(cfg.aes_key_base64.as_deref(), Some(""));
-    assert_eq!(cfg.agent_token.as_deref(), Some(""));
-    assert_eq!(cfg.enrollment_token.as_deref(), Some(""));
     assert_eq!(cfg.ed25519_public_key_hex.as_deref(), Some(""));
+}
+
+/// Secret hygiene: the repository template must keep all secrets empty.
+#[test]
+fn package_config_json_holds_no_secrets() {
+    let raw = fs::read_to_string(package_config_path()).expect("read package config");
+    let cfg: ConfigFile = serde_json::from_str(&raw).expect("parse package config");
+    for (name, value) in [
+        ("aes_key_base64", cfg.aes_key_base64),
+        ("agent_token", cfg.agent_token),
+        ("enrollment_token", cfg.enrollment_token),
+    ] {
+        assert!(value.unwrap_or_default().is_empty(), "{name} is filled in");
+    }
 }
 
 #[test]
@@ -281,13 +295,13 @@ fn example_config_json_deserializes_with_safe_placeholders_and_collector_setting
 #[test]
 fn agent_config_loads_package_json_in_debug_test_mode() {
     let env_guard = EnvGuard::clear_all();
-    let cfg_path = package_config_path();
-    env_guard.set_path("INSIEDR_CONFIG_PATH", &cfg_path);
+    let temp_cfg = TempConfigFile::from_template(&package_config_path(), "test_mode", "");
+    env_guard.set_path("INSIEDR_CONFIG_PATH", temp_cfg.path());
     env_guard.set("INSIEDR_TEST_MODE", "1");
 
     let cfg = AgentConfig::load().expect("AgentConfig::load() should succeed in debug test mode");
 
-    assert_eq!(cfg.loaded_config_path.as_deref(), Some(cfg_path.as_path()));
+    assert_eq!(cfg.loaded_config_path.as_deref(), Some(temp_cfg.path()));
     assert_eq!(cfg.server_url, "http://172.16.22.198:80");
     assert_eq!(cfg.agent_id, format!("AGENT-{}", cfg.hostname));
     assert_eq!(cfg.spool_db_path, r"C:\ProgramData\InsiEDR\spool.db");
@@ -351,8 +365,8 @@ fn agent_config_loads_example_json_with_generated_aes_key_without_test_mode() {
 #[test]
 fn agent_config_rejects_empty_package_aes_key_when_test_mode_is_unset() {
     let env_guard = EnvGuard::clear_all();
-    let cfg_path = package_config_path();
-    env_guard.set_path("INSIEDR_CONFIG_PATH", &cfg_path);
+    let temp_cfg = TempConfigFile::from_template(&package_config_path(), "no_key", "");
+    env_guard.set_path("INSIEDR_CONFIG_PATH", temp_cfg.path());
 
     let err = AgentConfig::load()
         .expect_err("Empty aes_key_base64 must be rejected when INSIEDR_TEST_MODE is unset");

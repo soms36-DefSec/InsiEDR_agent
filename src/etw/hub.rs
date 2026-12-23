@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
@@ -8,8 +9,8 @@ use tokio::sync::broadcast;
 use crate::core::session::ProcessRegistry;
 use crate::etw::session::EtwSession;
 use crate::etw::types::{
-    EtwDnsQuery, EtwEvent, EtwFileIo, EtwImageLoad, EtwLsassOpenProcess, EtwNetworkEvent,
-    EtwProcessStart, EtwProcessStop,
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
+    EtwNetworkEvent, EtwProcessStart, EtwProcessStop,
 };
 
 pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
@@ -22,6 +23,8 @@ pub struct EtwBuffers {
     pub dns_queries: Vec<EtwDnsQuery>,
     pub network_events: Vec<EtwNetworkEvent>,
     pub file_ios: Vec<EtwFileIo>,
+    /// (pid, path) of the opens in `file_ios`.
+    pub opened_files: HashSet<(u32, String)>,
     pub lsass_open_processes: Vec<EtwLsassOpenProcess>,
 }
 
@@ -204,7 +207,20 @@ impl EtwCollectorHub {
                     }
                 }
                 EtwEvent::FileIo(fio) => {
-                    if buf.file_ios.len() < MAX_ETW_BUFFER_LEN {
+                    // Programs open the same files over and over. One open per process and file is enough to
+                    // find the source of a copy, and half the buffer stays free for creates, renames and deletes.
+                    let mut limit = MAX_ETW_BUFFER_LEN;
+                    if fio.op == EtwFileOp::Read {
+                        limit /= 2;
+                        let open = (fio.pid, fio.file_path.clone());
+                        if buf.opened_files.contains(&open) {
+                            return;
+                        }
+                        if buf.file_ios.len() < limit {
+                            buf.opened_files.insert(open);
+                        }
+                    }
+                    if buf.file_ios.len() < limit {
                         buf.file_ios.push(fio);
                     } else {
                         self.dropped_file_ios.fetch_add(1, Ordering::Relaxed);
@@ -385,8 +401,10 @@ impl EtwCollectorHub {
         }
     }
 
+    /// shortcut: no network provider is enabled in `EtwSession::start`, so connections come from polling
+    /// alone. Return that provider's state here once one is enabled.
     pub fn is_network_etw_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        false
     }
 
     pub fn drain_network_events(&self) -> Vec<EtwNetworkEvent> {
@@ -399,6 +417,7 @@ impl EtwCollectorHub {
 
     pub fn drain_file_events(&self) -> Vec<EtwFileIo> {
         if let Ok(mut buf) = self.buffers.lock() {
+            buf.opened_files.clear();
             std::mem::take(&mut buf.file_ios)
         } else {
             Vec::new()
@@ -451,6 +470,7 @@ mod tests {
             image_name: "cmd.exe".to_string(),
             command_line: "cmd.exe /c whoami".to_string(),
             user_sid: None,
+            session_id: None,
             timestamp: Utc::now(),
         })
     }
@@ -478,5 +498,36 @@ mod tests {
         assert_eq!(clean.total_dropped_events, 0);
         assert!(!clean.coverage_gap);
         assert!(!hub.process_recv_outcome(Err(broadcast::error::RecvError::Closed)));
+    }
+
+    #[test]
+    fn a_flood_of_file_opens_leaves_room_for_new_files() {
+        let hub = EtwCollectorHub::new();
+        let push = |op, path: String| {
+            hub.push_event(EtwEvent::FileIo(EtwFileIo {
+                pid: 7,
+                op,
+                file_path: path,
+                file_key: 0,
+                file_object: 0,
+                io_size: 0,
+                timestamp: Utc::now(),
+            }))
+        };
+        for n in 0..MAX_ETW_BUFFER_LEN {
+            push(EtwFileOp::Read, format!(r"C:\src\{n}.txt"));
+            push(EtwFileOp::Read, r"C:\src\0.txt".to_string()); // the same file again costs nothing
+        }
+        push(EtwFileOp::Create, r"E:\copy.txt".to_string());
+
+        let files = hub.drain_file_events();
+        assert_eq!(files.len(), MAX_ETW_BUFFER_LEN / 2 + 1);
+        assert_eq!(files.last().unwrap().op, EtwFileOp::Create);
+        let dropped = hub.drain_health_snapshot().dropped_file_ios;
+        assert_eq!(dropped as usize, MAX_ETW_BUFFER_LEN / 2);
+
+        // The next interval starts empty.
+        push(EtwFileOp::Read, r"C:\src\0.txt".to_string());
+        assert_eq!(hub.drain_file_events().len(), 1);
     }
 }

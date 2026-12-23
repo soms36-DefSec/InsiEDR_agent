@@ -1215,7 +1215,9 @@ impl Collector for LogonCollector {
                         last_logoff_ts = Some(ev.time_generated);
                         last_logoff_hour = Some(h);
                     }
-                    record("logoff", json!({"user_name": ev.strings.get(1)}));
+                    // Only event 4634 carries the logon type.
+                    let lt = ev.strings.get(4).map(|code| logon_type_label(code));
+                    record("logoff", json!({"user_name": ev.strings.get(1), "logon_type": lt}));
                 }
                 EVENT_SESSION_RECONNECT => {
                     rdp_reconnects += 1;

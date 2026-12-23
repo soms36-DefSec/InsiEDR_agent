@@ -573,6 +573,8 @@ impl ProcessRegistry {
         &self.boot_id
     }
 
+    /// Adds the running processes this registry does not know. Start events get lost when Windows
+    /// produces them faster than they are read, so the service repeats this in every cycle.
     pub fn seed_from_os(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -593,20 +595,32 @@ impl ProcessRegistry {
                             .position(|&c| c == 0)
                             .unwrap_or(entry.szExeFile.len());
                         let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                        let ident = query_process_token_identity(entry.th32ProcessID);
-                        let start_ms = ident.start_unix_ms.unwrap_or(now_ms);
-                        self.record_start(
-                            entry.th32ProcessID,
-                            entry.th32ParentProcessID,
-                            exe_name,
-                            String::new(),
-                            start_ms,
-                            ident.user_sid,
-                            ident.user_name,
-                            ident.session_id,
-                            ident.session_type,
-                            &ident.attribution_confidence,
-                        );
+                        let pid = entry.th32ProcessID;
+                        let known = self
+                            .resolve_at(pid, now_ms)
+                            .is_some_and(|p| p.process_name.eq_ignore_ascii_case(&exe_name));
+                        // PID 0 is the idle loop. Windows also lists closed connections under it.
+                        if pid != 0 && !known {
+                            let ident = query_process_token_identity(pid);
+                            // The full path, as in the start event, gives the process the same GUID.
+                            let image_path =
+                                crate::collectors::process_watcher::query_process_full_image_path(
+                                    pid,
+                                )
+                                .unwrap_or(exe_name);
+                            self.record_start(
+                                pid,
+                                entry.th32ParentProcessID,
+                                image_path,
+                                String::new(),
+                                ident.start_unix_ms.unwrap_or(now_ms),
+                                ident.user_sid,
+                                ident.user_name,
+                                ident.session_id,
+                                ident.session_type,
+                                &ident.attribution_confidence,
+                            );
+                        }
                         if Process32NextW(snapshot, &mut entry).is_err() {
                             break;
                         }
@@ -679,7 +693,23 @@ impl ProcessRegistry {
 
     pub fn ingest_etw_start(&mut self, ps: &EtwProcessStart) -> ProcessInstance {
         let start_ms = ps.timestamp.timestamp_millis();
-        let ident = query_process_token_identity(ps.pid);
+        let mut ident = query_process_token_identity(ps.pid);
+        // Short-lived programs are gone before their token can be read. The kernel event still names the
+        // session, and a child normally runs under the token of its parent.
+        if let (None, Some(session)) = (ident.session_id, ps.session_id) {
+            ident.session_id = Some(session);
+            ident.session_type = classify_session_type(session);
+        }
+        if ident.attribution_confidence == "unknown" && ps.user_sid.is_none() {
+            if let Some(parent) = self
+                .resolve_at(ps.parent_pid, start_ms)
+                .filter(|p| p.session_id == ident.session_id && p.user_sid.is_some())
+            {
+                ident.user_sid = parent.user_sid;
+                ident.user_name = parent.user_name;
+                ident.attribution_confidence = "parent_process".to_string();
+            }
+        }
         let user_sid = ident.user_sid.or_else(|| ps.user_sid.clone());
         let user_name = ident.user_name;
         let confidence = if ident.attribution_confidence != "unknown" {
@@ -721,21 +751,23 @@ impl ProcessRegistry {
     /// from later processes that reused the same PID.
     pub fn resolve_at(&self, pid: u32, at_unix_ms: i64) -> Option<ProcessInstance> {
         let guids = self.by_pid.get(&pid)?;
-        // Search newest first for exact lifetime interval match (with +5s grace for delayed flush events)
-        for guid in guids.iter().rev() {
-            if let Some(rec) = self.by_guid.get(guid) {
-                if rec.start_unix_ms <= at_unix_ms + 2_000 {
-                    if let Some(stop_ms) = rec.stop_unix_ms {
-                        if at_unix_ms <= stop_ms + 5_000 {
-                            return Some(rec.clone());
-                        }
-                    } else {
-                        return Some(rec.clone());
-                    }
-                }
-            }
-        }
-        None
+        // Newest first. An exact lifetime match wins, because Windows can reuse a PID within
+        // milliseconds; only then the grace for delayed events applies.
+        [(0, 0), (2_000, 5_000)]
+            .into_iter()
+            .find_map(|(early_ms, late_ms)| {
+                guids
+                    .iter()
+                    .rev()
+                    .filter_map(|guid| self.by_guid.get(guid))
+                    .find(|rec| {
+                        rec.start_unix_ms <= at_unix_ms + early_ms
+                            && rec
+                                .stop_unix_ms
+                                .is_none_or(|stop_ms| at_unix_ms <= stop_ms + late_ms)
+                    })
+            })
+            .cloned()
     }
 
     pub fn resolve_by_guid(&self, guid: &str) -> Option<ProcessInstance> {
@@ -1165,6 +1197,75 @@ mod tests {
             svc_reuse.process_guid
         );
         assert_ne!(robocopy_rdp.process_guid, svc_reuse.process_guid);
+
+        // A PID reused within the grace period keeps both processes apart.
+        reg.record_stop(8100, 300_000);
+        let next = reg.record_start(
+            8100,
+            500,
+            "net.exe".into(),
+            String::new(),
+            300_100,
+            None,
+            None,
+            None,
+            SessionType::Unknown,
+            "unknown",
+        );
+        let at = |ms| reg.resolve_at(8100, ms).unwrap().process_guid;
+        assert_eq!(at(299_900), svc_reuse.process_guid);
+        assert_eq!(at(300_100), next.process_guid);
+        assert_eq!(at(300_050), next.process_guid);
+    }
+
+    #[test]
+    fn repeated_seeding_adds_lost_processes_and_keeps_known_ones() {
+        let me = unsafe { GetCurrentProcessId() };
+        let mut reg = ProcessRegistry::new("boot-seed");
+        reg.seed_from_os();
+        let now = Utc::now().timestamp_millis();
+        let first = reg.resolve_at(me, now).unwrap();
+        assert!(first.image_path.contains('\\'), "{}", first.image_path);
+        assert!(reg.resolve_at(0, now).is_none());
+        reg.seed_from_os();
+        assert_eq!(reg.resolve_at(me, now).unwrap(), first);
+    }
+
+    #[test]
+    fn exited_process_gets_session_from_the_kernel_and_user_from_its_parent() {
+        let mut reg = ProcessRegistry::new("boot-short");
+        reg.record_start(
+            4_000_000_000,
+            4,
+            r"C:\Windows\explorer.exe".into(),
+            String::new(),
+            1_000,
+            Some("S-1-5-21-101".into()),
+            Some("CORP\\alice".into()),
+            Some(3),
+            SessionType::Console,
+            "token_exact",
+        );
+        let mut start = EtwProcessStart {
+            pid: 4_000_000_004, // no such process
+            parent_pid: 4_000_000_000,
+            image_name: r"C:\Windows\System32\ROUTE.EXE".into(),
+            command_line: String::new(),
+            user_sid: None,
+            session_id: Some(3),
+            timestamp: chrono::DateTime::from_timestamp_millis(2_000).unwrap(),
+        };
+        let short = reg.ingest_etw_start(&start);
+        assert_eq!(short.session_id, Some(3));
+        assert_eq!(short.user_name.as_deref(), Some("CORP\\alice"));
+        assert_eq!(short.attribution_confidence, "parent_process");
+
+        // A child in another session runs under another token, so nothing is guessed.
+        start.session_id = Some(9);
+        let other = reg.ingest_etw_start(&start);
+        assert_eq!(other.session_id, Some(9));
+        assert_eq!(other.user_name, None);
+        assert_eq!(other.attribution_confidence, "unknown");
     }
 
     #[test]

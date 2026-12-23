@@ -129,7 +129,7 @@ fn signer_cache() -> &'static Mutex<BoundedSignerCache> {
     SIGNER_CACHE.get_or_init(|| Mutex::new(BoundedSignerCache::new()))
 }
 
-fn query_process_full_image_path(pid: u32) -> Option<String> {
+pub(crate) fn query_process_full_image_path(pid: u32) -> Option<String> {
     if pid == 0 || pid == 4 {
         return None;
     }
@@ -801,6 +801,7 @@ impl Collector for ProcessWatcherCollector {
                     "cmd_redacted": redact_enabled,
                     "user_sid": sid_ref,
                     "user_name": p_inst.as_ref().and_then(|p| p.user_name.clone()),
+                    "attribution_confidence": p_inst.as_ref().map(|p| p.attribution_confidence.clone()),
                     "session_id": p_inst.as_ref().and_then(|p| p.session_id),
                     "session_type": p_inst.as_ref().map(|p| p.session_type.as_str()).unwrap_or("unknown"),
                     "signature_status": sig,

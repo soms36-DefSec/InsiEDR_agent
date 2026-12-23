@@ -369,6 +369,7 @@ mod tests {
                 image_name: "notepad.exe".to_string(),
                 command_line: "notepad.exe".to_string(),
                 user_sid: None,
+                session_id: None,
                 timestamp: Utc::now(),
             }));
         }
@@ -380,6 +381,7 @@ mod tests {
             image_name: "vssadmin.exe".to_string(),
             command_line: "vssadmin.exe delete shadows /all /quiet".to_string(),
             user_sid: None,
+            session_id: None,
             timestamp: Utc::now(),
         }));
         drop(tx);
@@ -410,6 +412,7 @@ mod tests {
             image_name: "notepad.exe".to_string(),
             command_line: "notepad.exe C:\\Users\\user\\notes.txt".to_string(),
             user_sid: None,
+            session_id: None,
             timestamp: Utc::now(),
         };
         assert!(engine.evaluate_process_start(&benign).is_none());
@@ -421,6 +424,7 @@ mod tests {
             image_name: "vssadmin.exe".to_string(),
             command_line: "vssadmin.exe delete shadows /all /quiet".to_string(),
             user_sid: None,
+            session_id: None,
             timestamp: Utc::now(),
         };
         let alert1 = engine.evaluate_process_start(&vss_threat);
@@ -436,6 +440,7 @@ mod tests {
             image_name: "powershell.exe".to_string(),
             command_line: "powershell.exe -ep bypass -c Invoke-Mimikatz".to_string(),
             user_sid: None,
+            session_id: None,
             timestamp: Utc::now(),
         };
         let alert2 = engine.evaluate_process_start(&mimi_threat);

@@ -218,6 +218,11 @@ pub fn event_results(id: CollectorId, result: &CollectorResult) -> Vec<Collector
     if result.status == "unsupported" {
         return Vec::new();
     }
+    // The window summary keeps only averages; the timing pairs travel in the result itself.
+    if id == CollectorId::KeystrokeCollector {
+        let typed = result.metrics["total_keys_sampled"].as_u64() > Some(0);
+        return typed.then(|| result.clone()).into_iter().collect();
+    }
     let events: Vec<Value> = raw_events(id, &result.metrics)
         .into_iter()
         .map(|event| normalize(event, &result.collected_at))
@@ -332,6 +337,17 @@ mod tests {
         );
         assert_eq!(ioa[0].metrics["events"][0]["pid"], 77);
         assert_eq!(ioa[0].metrics["events"][0]["event_action"], "ioa_alert");
+    }
+
+    #[test]
+    fn typing_is_sent_with_its_timing_pairs_and_silence_is_not() {
+        let typed = json!({"total_keys_sampled": 2, "keystroke_timings": [[90.0, 120.0]]});
+        let out = view(CollectorId::KeystrokeCollector, typed.clone());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].metrics, typed);
+        let silent = json!({"total_keys_sampled": 0, "keystroke_timings": []});
+        assert!(view(CollectorId::KeystrokeCollector, silent).is_empty());
+        assert!(view(CollectorId::KeystrokeCollector, json!({})).is_empty());
     }
 
     #[test]

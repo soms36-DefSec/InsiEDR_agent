@@ -408,6 +408,34 @@ fn test_protobuf_roundtrip_all_event_types_and_size_reduction() {
 }
 
 #[test]
+fn records_that_list_events_decode_without_invented_zeros() {
+    let mut batch = build_all_event_types_batch("22222222-2222-4222-8222-222222222222");
+    batch.events = [
+        "process-watcher",
+        "network",
+        "dns-monitor",
+        "persistence-monitor",
+    ]
+    .into_iter()
+    .map(|collector| {
+        let payload = json!({"events": [{"event_id": "e-1", "pid": 0}]});
+        make_event(1, 1, collector, "collected", BatchPriority::Normal, payload)
+    })
+    .collect();
+    let decoded = TelemetryBatch::from_protobuf_bytes(&batch.to_protobuf_bytes()).expect("decode");
+    assert_eq!(decoded.events.len(), 4);
+    for (sent, got) in batch.events.iter().zip(&decoded.events) {
+        let fields = got.payload.as_object().expect("object payload");
+        assert_eq!(fields["events"], sent.payload["events"]);
+        assert!(
+            fields.iter().all(|(k, v)| k == "events" || v.is_null()),
+            "{}: {fields:?}",
+            sent.event_type
+        );
+    }
+}
+
+#[test]
 fn test_wire_envelope_proto_aesgcm_and_hpke_roundtrip() {
     let key = [0x42u8; 32];
     let enc = AesGcmEngine::new(&key).expect("aesgcm key");

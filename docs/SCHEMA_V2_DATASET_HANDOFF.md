@@ -74,17 +74,18 @@ Source: `src/bin/insiedr-service.rs:496-506`, `src/collectors/event_view.rs:14-2
 1. **Always Folded into `window-summary`**: Every collected `CollectorResult` is folded into `WindowReducerState::ingest_collector_result()` (`src/core/window.rs:412-1095`), producing one sealed `` `window-summary` `` record every `180` seconds (`WINDOW_DURATION_SECS = 180`).
 2. **Individual Event Extraction (`event_view::event_results`)**:
    - Returns `[]` (emits no individual event rows) if `result.status == "unsupported"` **or** if `raw_events(id, &result.metrics)` is empty.
-   - **Non-event collectors** (`` `usn-monitor` ``, `` `activity-monitor` ``, `` `clipboard-monitor` ``, `` `keystroke-collector` ``, `` `short-Term_EDR_Feature` ``, `` `sensor-health` ``, plus `` `email-monitor` `` without `mail_audit.jsonl`, `` `print-monitor` `` without `PrintService/Operational`, and quiet ticks of polling collectors) emit **0 individual event batches** and reach the server exclusively inside `` `window-summary` ``.
+   - **Non-event collectors** (`` `usn-monitor` ``, `` `activity-monitor` ``, `` `clipboard-monitor` ``, `` `short-Term_EDR_Feature` ``, `` `sensor-health` ``, plus `` `email-monitor` `` without `mail_audit.jsonl`, `` `print-monitor` `` without `PrintService/Operational`, and quiet ticks of polling collectors) emit **0 individual event batches** and reach the server exclusively inside `` `window-summary` ``.
+   - `` `keystroke-biometrics` `` is sent whole whenever keys were typed (`total_keys_sampled > 0`). `` `window-summary` `` keeps only its averages, so the timing pairs are in no other record.
    - **Chunking (`<= 200` events)**: Splits extracted `events` into chunks of `MAX_EVENTS_PER_RESULT = 200` (`event_view.rs:14,210`).
    - **Chunk `0` vs Chunk `> 0`**: On `index == 0` ONLY, top-level scalar/summary fields are preserved while stripping `BULK_KEYS` (`["events", "recent_events", "flow_events", "connections_sample", "recent_queries", "extension_events", "visit_events", "printer_inventory", "changes", "persistence_entries", "integrity_events", "alerts", "sample_threats", "processes", "lifecycle_details", "named_pipes_sample", "drivers_sample", "present_devices"]`) and top-level `"event_id"` (`event_view.rs:17-36,218`). On `index > 0`, top-level `metrics` contains **only** `"events"` (plus stamped `record_*` fields) so scalar counters are never double-counted.
    - **Per-Event Normalization** (`event_view.rs:166-198`): Every element inside `events[]` is normalized with `event_time` (RFC 3339 millis UTC from `["event_time", "timestamp", "first_seen_at", "observed_at"]`, else `collected_at`), `collected_at`, `event_id` (valid UUID `event_id`, else `alert_id`, else new UUID v4), and `event_action` (lowercased from `["action", "op", "outcome", "trigger_reason"]` if not already set).
 
 ### 3.3 `egress_profile = "strict"` vs `"default"`
 Source: `deploy/InsiEDR-Package/agent_config.json:9-13`, `src/bin/insiedr-service.rs:499-506`, `src/core/config.rs`
-- **`egress_profile = "strict"` (Production Package Default)**:
+- **`egress_profile = "strict"`**:
   - Default timers: `collection_interval_secs = 60`, `snapshot_interval_secs = 300`, `window_interval_secs = 180`, `heartbeat_interval_secs = 180`.
   - Non-critical individual `event_results` are suppressed (`insiedr-service.rs:500`). The agent sends **180-second `window-summary` batches** (carrying piggybacked heartbeat + all collector counters, deltas, latched peaks/flags, ending gauges, `source_health`, USB summary, and `evidence_refs`) plus **immediate `"critical"` events** (`ioa-alerts`, triggered `decoy-monitor`, `memory-scanner` threats, suspicious `lsass-monitor`/`wmi-activity`).
-- **`egress_profile = "default"`**:
+- **`egress_profile = "default"` (Package Default)**:
   - Transmits both the 180-second `window-summary` batches **and** per-poll `event_view::event_results` chunks for all collectors that have non-empty normalized `events`. Required during dataset campaigns if granular per-event streams (`processes`, `flow_events`, `recent_queries`, `visit_events`, `integrity_events`, `events[]`) are needed alongside `window-summary`.
 
 ### 3.4 `src/protocol/proto.rs` Protobuf Round-Trip Caveats
@@ -93,11 +94,11 @@ Source: `deploy/InsiEDR-Package/agent_config.json:9-13`, `src/bin/insiedr-servic
 | `event_type` | Protobuf Variant | Critical Round-Trip Caveat |
 |---|---|---|
 | `"process-watcher"` \| `"process"` | `ProcessEvent` | When `"processes"` exists, `consumed = ["process_count"]`; `"processes"`, `"events"`, and `record_*` ride in `extra_json`. **Caveat:** If `process_count` is `0` or `null`, `event_payload_to_json` **omits** `process_count` (`proto.rs:595`). |
-| `"network"` \| `"network-monitor"` | `NetworkEvent` | `connections_opened`, `connections_closed`, `rx_bytes_delta`, `tx_bytes_delta`, `ending_active_connections`, `listening_sockets_count` are typed `uint64`/`uint32`. **Caveat:** `get_u64` converts JSON `null` to `0`, and decode (`proto.rs:632-637`) unconditionally emits all 6 fields — so `rx_bytes_delta: null` / `tx_bytes_delta: null` (when `GetIfTable2` fails) decode as **`0`**, whereas `bytes_received`, `bytes_sent`, `bytes_delta_total` remain `null` in `extra_json`! |
-| `"dns-monitor"` \| `"dns"` | `DnsEvent` | `tunneling_detected` (`bool`) and `total_queries_captured` (`uint64`) are typed. **Caveat:** `total_queries_captured: null` (when ETW inactive) decodes as **`0`** (`proto.rs:363,671`). Check `etw_realtime_active` / `availability_status`. |
+| `"network"` \| `"network-monitor"` | `NetworkEvent` | `connections_opened`, `connections_closed`, `rx_bytes_delta`, `tx_bytes_delta`, `ending_active_connections`, `listening_sockets_count` are typed `uint64`/`uint32`. **Null rule:** a counter that is `null` or missing (chunks after the first carry only `events`) also travels as `null` in `extra_json`, so it decodes as `null`. Records of older agents show `0` there. |
+| `"dns-monitor"` \| `"dns"` | `DnsEvent` | `tunneling_detected` (`bool`) and `total_queries_captured` (`uint64`) are typed. Same null rule as `network`. |
 | `"file-integrity-monitor"` \| `"file"` \| `"usn-monitor"` \| `"data-movement"` | `FileEvent` | When `"integrity_events"` or `"events"` exists, `consumed = &[]`; all keys ride in `extra_json` and promoted scalars are not re-emitted (`proto.rs:677`). |
-| `"persistence-monitor"` \| `"registry"` | `RegistryEvent` | `entries_added`, `entries_removed`, `entries_modified`, `modifications_detected` are typed (`0`/`false` defaults); residual keys (`changes`, `events`, `record_*`) ride in `extra_json`. |
-| `"keystroke-collector"` \| `"keystroke"` | `KeystrokeDynamics` | Typed stats + `timings` (`repeated KeystrokePair`); residual keys (`sessions`, `active_user`, `dwell_sample_count`, `flight_sample_count`, `record_*`) ride in `extra_json`. Note: server `codec.py:216-224` backfills `0.0`/`[]` when policy-disabled omits them. |
+| `"persistence-monitor"` \| `"registry"` | `RegistryEvent` | `entries_added`, `entries_removed`, `entries_modified`, `modifications_detected` are typed, with the same null rule as `network`; residual keys (`changes`, `events`, `record_*`) ride in `extra_json`. |
+| `"keystroke-biometrics"` \| `"keystroke-collector"` \| `"keystroke"` | `KeystrokeDynamics` | Typed stats + `timings` (`repeated KeystrokePair`); residual keys (`sessions`, `active_user`, `dwell_sample_count`, `flight_sample_count`, `record_*`) ride in `extra_json`. Note: server `codec.py:216-224` backfills `0.0`/`[]` when policy-disabled omits them. |
 | `"ioa-alerts"` \| `"alert"` | `AlertPayload` | Entire `payload` JSON travels verbatim in `context_json`; lossless JSON round-trip (`proto.rs:770-774`). |
 | All other 16 `CollectorId`s (`logon`, `devices`, `http`, `activity-monitor`, `clipboard-monitor`, `named-pipe-monitor`, `driver-monitor`, `decoy-monitor`, `short-Term_EDR_Feature`, `email-monitor`, `lsass-monitor`, `wmi-activity`, `memory-scanner`, `sensor-health`, `window-summary`, `print-monitor`) | `GenericCollectorPayload` | `json_bytes: bytes` = exact `serde_json::to_vec(payload)`. **100% lossless JSON round-trip** (`proto.rs:542-544,797-799`), preserving `null`s and types verbatim. |
 
@@ -156,7 +157,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `security_log_gap_detected` `` | `bool` | flag | True if Security EventLog was cleared/reset/wrapped. **Omitted** when unavailable. |
 | `` `security_log_gap_reason` `` | `Option<String>` | text | Gap reason string or `null`. **Omitted** when unavailable. |
 | `` `security_log_cursor` `` | `Option<u32>` | record # | Latest Security EventLog `RecordNumber` or `null`. **Omitted** when unavailable. |
-| `` `recent_events` `` | `Vec<Object>` | events | Stripped by `event_view` into `events`. Fields: `event_id`, `event_time`, `action` (`logon_success`, `logon_failure`, `logoff`, `rdp_reconnect`, `credential_validation_failure`, `account_lockout`, `system_startup`, `system_shutdown`, `event_log_service_shutdown`, `audit_log_cleared`, `rdp_disconnect`), `win_event_id`, `record_number`, plus optional `logon_type`, `user_name`, `workstation`, `source_ip`, `src_ip`, `failure_status`. |
+| `` `recent_events` `` | `Vec<Object>` | events | Stripped by `event_view` into `events`. Fields: `event_id`, `event_time`, `action` (`logon_success`, `logon_failure`, `logoff`, `rdp_reconnect`, `credential_validation_failure`, `account_lockout`, `system_startup`, `system_shutdown`, `event_log_service_shutdown`, `audit_log_cleared`, `rdp_disconnect`), `win_event_id`, `record_number`, plus optional `logon_type`, `user_name`, `workstation`, `source_ip`, `src_ip`, `failure_status`. Windows records no address or workstation for a logoff (`4634`, `4647`), no logon type for `4647`, and no user for `4608` and `1100`. |
 | `` `failed_credential_validations` `` | `Option<u32>` | count | EID `4776` with non-zero status. `null` when unavailable. |
 | `` `account_lockouts` `` | `Option<u32>` | count | EID `4740` count. `null` when unavailable. |
 | `` `failed_logon_unique_users` `` | `Option<usize>` | count | Distinct lowercased usernames in `4625` & failed `4776`. `null` when unavailable. |
@@ -172,31 +173,32 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 ### 4.2 `"network"` (`CollectorId::Network`)
 - **Source**: `src/collectors/network.rs:88-328` | **Tier / Mode**: `Routine` / `Poll` | **Proto**: `NetworkEvent`
 - **`event_view` behavior**: Extracts `` `flow_events` ``, filters out loopback `remote_addr`, adds `local_ip`, `remote_ip`, `dest_port` (`u16`), strips `` `flow_events` `` and `` `connections_sample` ``.
-- **Error / Protobuf caveats**: On `GetExtendedTcpTable` failure, emits `status = "failed"`, `metrics = {}`, `feature_quality = {"sampled_ipv4_tcp_count": "unavailable", "interface_bytes": "unavailable"}`. When `GetIfTable2` fails, `` `rx_bytes_delta` ``/`` `tx_bytes_delta` `` are `null` in JSON, **but Protobuf `NetworkEvent` decodes them as `0`** (`bytes_received`/`bytes_sent`/`bytes_delta_total` stay `null` in `extra_json`).
+- **Errors**: When `GetIfTable2` fails, all byte fields are `null`. When `GetExtendedTcpTable` fails, the record holds only the byte fields and `tcp_available: false`. When both fail, `status = "failed"`, `metrics` holds only `etw_network_events_count`, `feature_quality = {"sampled_ipv4_tcp_count": "unavailable", "interface_bytes": "unavailable"}`.
 
 | JSON Key | Type | Units | Nullability / Availability / Semantics |
 |---|---|---|---|
 | `` `active_connections_count` `` | `usize` | count | Total sampled TCP rows (incl. LISTEN). |
-| `` `ending_active_connections` `` | `usize` | count | Non-LISTEN TCP flows at poll end. |
+| `` `ending_active_connections` `` | `usize` | count | Non-LISTEN TCP flows at poll end, without the closed ones that Windows still lists under PID 0 (`TIME_WAIT`). |
 | `` `listening_sockets_count` `` | `usize` | count | TCP rows with `state == 2` (`MIB_TCP_STATE_LISTEN`). |
-| `` `connections_opened` `` | `u64` | count | New flows since previous poll (`0` on first baseline poll). |
+| `` `connections_opened` `` | `u64` | count | New flows since previous poll (`0` on first baseline poll), including those that opened and closed between the two polls. |
 | `` `connections_closed` `` | `u64` | count | Closed flows since previous poll (`0` on first baseline poll). |
 | `` `external_connection_count` `` | `usize` | count | Rows with non-loopback/non-private/non-link-local/non-multicast/non-unspecified remote IP. |
 | `` `unique_remote_ip_count` `` | `usize` | count | Distinct non-unspecified remote IPs. |
 | `` `sampled_ipv4_tcp_count` `` | `usize` | count | IPv4 rows captured (capped at `2000`). |
 | `` `sampled_ipv6_tcp_count` `` | `usize` | count | IPv6 rows captured (capped at `2000`). |
 | `` `total_table_rows` `` | `usize` | count | Total IPv4 + IPv6 TCP rows before cap. |
-| `` `rx_bytes_delta` `` | `Option<u64>` | bytes | Physical non-loopback RX delta (`0` on baseline/adapter reset; `null` if `GetIfTable2` fails — coerced to `0` on Protobuf decode!). |
-| `` `tx_bytes_delta` `` | `Option<u64>` | bytes | Physical non-loopback TX delta (`0` on baseline/reset; `null` if `GetIfTable2` fails — coerced to `0` on Protobuf decode!). |
+| `` `rx_bytes_delta` `` | `Option<u64>` | bytes | Physical non-loopback RX delta (`0` on baseline/adapter reset; `null` if `GetIfTable2` fails). |
+| `` `tx_bytes_delta` `` | `Option<u64>` | bytes | Physical non-loopback TX delta (`0` on baseline/reset; `null` if `GetIfTable2` fails). |
 | `` `bytes_received` `` | `Option<u64>` | bytes | Duplicate of `rx_bytes_delta` (stays `null` in `extra_json` on failure). |
 | `` `bytes_sent` `` | `Option<u64>` | bytes | Duplicate of `tx_bytes_delta` (stays `null` in `extra_json` on failure). |
 | `` `bytes_delta_total` `` | `Option<u64>` | bytes | `rx_bytes_delta + tx_bytes_delta` (`null` if `GetIfTable2` fails). |
 | `` `truncated` `` | `bool` | flag | True if IPv4 or IPv6 table exceeded `2000` rows. |
 | `` `measurement_scope` `` | `String` | constant | `"sampled_ipv4_ipv6_flow_diff_and_if_deltas"`. |
-| `` `ipv6_covered` `` | `bool` | flag | Always `true`. |
+| `` `ipv6_covered` `` | `bool` | flag | `true` if the IPv6 table could be read. |
+| `` `beaconing_indicator` `` | `bool` | flag | One process opened at least 4 connections to the same external address and port at even intervals (variation below 0.2), none more than 15 minutes apart. A connection that only stays open does not count. |
 | `` `flow_lifecycle_covered` `` | `String` | constant | `"poll_diff"`. |
 | `` `interface_bytes_covered` `` | `bool` | flag | `true` if `GetIfTable2` succeeded, else `false`. |
-| `` `flow_events` `` | `Vec<Object>` | events | Up to 200 per poll; stripped by `event_view`. Fields: `event_id`, `action` (`"connection_opened"`\|`"connection_closed"`), `family` (`"ipv4"`\|`"ipv6"`), `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at` (plus `local_ip`, `remote_ip`, `dest_port` after `event_view`). |
+| `` `flow_events` `` | `Vec<Object>` | events | Up to 200 per poll; stripped by `event_view`. Fields: `event_id`, `action` (`"connection_opened"`\|`"connection_closed"`), `family` (`"ipv4"`\|`"ipv6"`), `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at` (plus `local_ip`, `remote_ip`, `dest_port` after `event_view`). `pid` and the process fields are `null` for a connection that opened and closed between two polls, because Windows no longer names its process. |
 | `` `connections_sample` `` | `Vec<Object>` | inventory | Up to 2000 rows; stripped by `event_view`. Fields: `family`, `local_addr`, `remote_addr`, `pid`, `process_name`, `state` (`u32`). |
 
 ---
@@ -266,9 +268,9 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 
 ---
 
-### 4.5 `"keystroke-collector"` (`CollectorId::KeystrokeCollector`)
+### 4.5 `"keystroke-biometrics"` (`CollectorId::KeystrokeCollector`, named `"keystroke-collector"` before 19 December 2026)
 - **Source**: `src/collectors/keystroke_biometrics.rs:305-432` | **Tier / Mode**: `Routine` / `Subscription` | **Proto**: `KeystrokeDynamics`
-- **`event_view` behavior**: No `"events"` array; emits `[]` (`status == "unsupported"` when `keystroke_biometrics_enabled == false`, default). Folds into `window-summary`.
+- **`event_view` behavior**: Sent whole, without an `"events"` array, when `total_keys_sampled > 0`; its averages also fold into `window-summary`. Emits `[]` when nobody typed and when `keystroke_biometrics_enabled == false` (`status == "unsupported"`; the default is `true`).
 - **Policy-disabled payload (`status = "unsupported"`, `feature_quality = {"keystroke_timings": "policy_disabled"}`)**: `` `coverage_status` `` (`"policy_disabled"`), `` `policy_enabled` `` (`false`), `` `reason` `` (`String`). *(Note: server Protobuf decoder backfills scalar `0.0` / `0` / `[]` for `KeystrokeDynamics` fields if transmitted via Protobuf.)*
 
 | JSON Key (enabled path) | Type | Units | Nullability / Availability / Semantics |
@@ -276,12 +278,12 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `session_id` `` | `u32` | WTS ID | Present when `>= 1` session partition had data; **omitted** in empty fallback. |
 | `` `active_user` `` | `String` | username | Console/primary partition user, or `get_active_console_username()` (`"SYSTEM"` fallback). |
 | `` `keystroke_timings` `` | `Vec<[f64; 2]>` | `[dwell_ms, flight_ms]` | Up to 2000 pairs rounded to 0.01 ms (`1..=500` ms dwell, `0..=2000` ms flight); `[]` if idle. |
-| `` `mean_dwell_time_ms` `` | `f64` | ms | Mean dwell time (`0.0` if empty, 2 decimals). |
-| `` `std_dwell_time_ms` `` | `f64` | ms | Population std dev of dwell (`0.0` if `< 2` samples). |
-| `` `mean_flight_time_ms` `` | `f64` | ms | Mean flight time (`0.0` if empty). |
-| `` `std_flight_time_ms` `` | `f64` | ms | Population std dev of flight (`0.0` if `< 2` samples). |
-| `` `typing_speed_cpm` `` | `f64` | chars/min | `60_000.0 / mean_flight_time_ms` (`0.0` if `mean_flight <= 0.0`, 1 decimal). |
-| `` `backspace_ratio` `` | `f64` | ratio `[0,1]` | `backspace_count / total_keys_sampled` (`0.0` if `0` keys, 3 decimals). |
+| `` `mean_dwell_time_ms` `` | `Option<f64>` | ms | Mean dwell time (`null` without samples, 2 decimals). |
+| `` `std_dwell_time_ms` `` | `Option<f64>` | ms | Population std dev of dwell (`null` if `< 2` samples). |
+| `` `mean_flight_time_ms` `` | `Option<f64>` | ms | Mean flight time (`null` without samples). |
+| `` `std_flight_time_ms` `` | `Option<f64>` | ms | Population std dev of flight (`null` if `< 2` samples). |
+| `` `typing_speed_cpm` `` | `Option<f64>` | chars/min | `60_000.0 / (mean_dwell_time_ms + mean_flight_time_ms)` (`null` without samples, 1 decimal). |
+| `` `backspace_ratio` `` | `Option<f64>` | ratio `[0,1]` | `backspace_count / total_keys_sampled` (`null` if `0` keys, 3 decimals). |
 | `` `backspace_count` `` | `u32` | count | `VK_BACK` count in interval. |
 | `` `total_keys_sampled` `` | `u32` | count | Total keydowns sampled in interval. |
 | `` `dwell_sample_count` `` | `usize` | count | `completed_pairs.len()`. |
@@ -355,10 +357,10 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `total_monitored_keys` `` | `usize` | count | Monitored HKLM/HKU Run/RunOnce/Winlogon + auto-start Services + Scheduled Tasks (excl. `hive:` markers). |
 | `` `entry_count` `` | `usize` | count | Alias of `total_monitored_keys`. |
 | `` `entries_count` `` | `usize` | count | Alias of `total_monitored_keys`. |
-| `` `entries_added` `` | `usize` | count | New entries since previous scan (`0` on first scan). |
-| `` `entries_removed` `` | `usize` | count | Removed entries since previous scan (`0` on first scan). |
-| `` `entries_modified` `` | `usize` | count | Modified entries since previous scan (`0` on first scan). |
-| `` `modifications_detected` `` | `bool` | flag | `(added + removed + modified) > 0`. |
+| `` `entries_added` `` | `usize` | count | New entries since previous scan (`0` on first scan, `null` if a scan was incomplete: see `scan_errors`, `scan_truncated`). |
+| `` `entries_removed` `` | `usize` | count | Removed entries since previous scan (`0` on first scan, `null` if incomplete). |
+| `` `entries_modified` `` | `usize` | count | Modified entries since previous scan (`0` on first scan, `null` if incomplete). |
+| `` `modifications_detected` `` | `bool` | flag | `(added + removed + modified) > 0`, `null` if incomplete. |
 | `` `changes` `` | `Vec<Object>` | events | Up to 100 items; stripped by `event_view` into `events`. Fields: `event_id`, `action` (`"added"`\|`"modified"`\|`"removed"`), `target`, `value` (omitted on `removed`), `old_value` (only on `modified`), `event_time`, `observed_at`. |
 | `` `persistence_entries` `` | `Vec<Object>` | inventory | Capped at 400; stripped by `event_view`. Fields: `kind` (`"registry"`\|`"service"`), `path`, `name`, `command`. |
 
@@ -423,9 +425,9 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `cmd_redaction_enabled` `` | `bool` | flag | Effective `redact_command_lines` setting. |
 | `` `process_count` `` | `Option<usize>` | count | Live ToolHelp running process count (`Option<usize>` when ETW active — `null` if snapshot failed; `usize` in fallback; omitted in Protobuf if `0`/`null`). |
 | `` `etw_realtime_active` `` | `bool` | flag | `hub.is_kernel_process_active()`. |
-| `` `processes` `` | `Vec<Object>` | list | Stripped by `event_view`. **ETW start fields**: `event_id`, `event_time`, `action` (`"process_start"`), `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd` (redacted if enabled), `cmd_redacted` (`bool`), `user_sid`, `user_name`, `session_id`, `session_type`, `signature_status` (`"signed_valid"`\|`"unsigned_or_invalid"`\|`"unknown"`), `source` (`"etw-kernel-realtime"`). **Snapshot fields**: same minus `event_id`/`event_time`/`action`/`cmd_redacted`/`user_sid`, uses `command_line` instead of `cmd`, `source` = `"snapshot-baseline"`\|`"snapshot-fallback"`. |
+| `` `processes` `` | `Vec<Object>` | list | Stripped by `event_view`. **ETW start fields**: `event_id`, `event_time`, `action` (`"process_start"`), `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd` (redacted if enabled; empty if the process exited before it could be read, because the kernel's start event has no command line), `cmd_redacted` (`bool`), `user_sid`, `user_name`, `attribution_confidence` (`"token_exact"`\|`"wts_session"`\|`"etw_sid"`\|`"parent_process"` when the process had already exited and its user is taken from its parent\|`"unknown"`), `session_id`, `session_type`, `signature_status` (`"signed_valid"`\|`"unsigned_or_invalid"`\|`"unknown"`), `source` (`"etw-kernel-realtime"`). **Snapshot fields**: same minus `event_id`/`event_time`/`action`/`cmd_redacted`/`user_sid`, uses `command_line` instead of `cmd`, `source` = `"snapshot-baseline"`\|`"snapshot-fallback"`. |
 | `` `etw_lifecycle_events` `` | `Object` | counts | **Present only when `etw_realtime_active == true`**: `{ "started_count": usize, "stopped_count": usize, "image_loads_count": usize }`. |
-| `` `lifecycle_details` `` | `Object` | lists | **Present only when `etw_realtime_active == true`**; stripped by `event_view`: `{ "starts": Vec<EtwProcessStart>, "stops": Vec<EtwProcessStop> }` (`EtwProcessStart`: `pid`, `parent_pid`, `image_name`, `command_line`, `user_sid`, `timestamp`; `EtwProcessStop`: `pid`, `exit_code`, `timestamp`). |
+| `` `lifecycle_details` `` | `Object` | lists | **Present only when `etw_realtime_active == true`**; stripped by `event_view`: `{ "starts": Vec<EtwProcessStart>, "stops": Vec<EtwProcessStop> }` (`EtwProcessStart`: `pid`, `parent_pid`, `image_name`, `command_line`, `user_sid`, `session_id`, `timestamp`; `EtwProcessStop`: `pid`, `exit_code`, `timestamp`). |
 
 ---
 
@@ -496,21 +498,21 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 ### 4.17 `"dns-monitor"` (`CollectorId::DnsMonitor`)
 - **Source**: `src/collectors/dns.rs:27-135`, `src/collectors/mod.rs:503-512` | **Tier / Mode**: `Routine` / `Subscription` | **Proto**: `DnsEvent`
 - **`event_view` behavior**: Extracts `` `recent_queries` `` into `events`, renames `name` -> `query_name`, `type` -> `query_type`, `results` -> `query_results`, sets `event_action = "dns_query"`, strips `` `recent_queries` ``.
-- **Proto / First-Sample Caveats**: When ETW is inactive, `` `total_queries_captured` `` is `null` in JSON **but Protobuf `DnsEvent` decodes it as `0`** (`proto.rs:363,671`). Always check `` `etw_realtime_active` `` and `` `availability_status` ``. Also, `` `etw_dns_events_seen_window` `` and `` `etw_dns_events_unparsed_window` `` are **`null` on the first sample after agent start** (`interval_delta` semantics).
+- **Proto / First-Sample Caveats**: When ETW is inactive, `` `total_queries_captured` `` and `` `tunneling_detected` `` are `null`. Also, `` `etw_dns_events_seen_window` `` and `` `etw_dns_events_unparsed_window` `` are **`null` on the first sample after agent start** (`interval_delta` semantics).
 
 | JSON Key | Type | Units | Nullability / Availability / Semantics |
 |---|---|---|---|
-| `` `total_queries_captured` `` | `Option<usize>` | count | Drained ETW DNS queries; `null` when `etw_realtime_active == false` (decoded as `0` in Protobuf!). |
+| `` `total_queries_captured` `` | `Option<usize>` | count | Drained ETW DNS queries; `null` when `etw_realtime_active == false`. |
 | `` `dns_failures_count` `` | `Option<u64>` | count | Queries with `status != 0`; `null` when ETW inactive. |
 | `` `suspicious_queries_count` `` | `Option<u64>` | count | Matches `.tk`, `.xyz`, `.top`, `.buzz`, `.onion`, `ngrok.io`, `localtunnel.me`, `duckdns.org`, `tunnel.me`, `chisel`; `null` when ETW inactive. |
 | `` `channel` `` | `String` | text | `"Microsoft-Windows-DNS-Client (Real-Time ETW)"` or `"Microsoft-Windows-DNS-Client (Unavailable - ETW Inactive)"`. |
 | `` `availability_status` `` | `String` | enum | `"available"` or `"unavailable"`. |
-| `` `tunneling_detected` `` | `bool` | flag | `suspicious_queries_count > 0` (`false` when inactive). |
+| `` `tunneling_detected` `` | `Option<bool>` | flag | `suspicious_queries_count > 0`; `null` when ETW inactive. |
 | `` `etw_realtime_active` `` | `bool` | flag | `hub.is_dns_client_active()`. |
 | `` `etw_dns_events_seen_total` `` | `u64` | cumulative | **Omitted** when ETW inactive. |
 | `` `etw_dns_events_unparsed_total` `` | `u64` | cumulative | **Omitted** when ETW inactive. |
 | `` `unique_domains_count` `` | `usize` | count | **Omitted** when ETW inactive. |
-| `` `recent_queries` `` | `Vec<Object>` | events | Up to 20,000 items (`[]` when inactive); stripped by `event_view`. Fields: `event_id`, `timestamp`, `name` (`query_name` after `event_view`), `type` (`query_type`), `results` (`query_results`), `status` (`u32`), `failed` (`bool`), `pid` (`u32`), `process_name`, `process_guid`, `user_name`, `session_id`, `suspicious`, `upload_established` (`false`). |
+| `` `recent_queries` `` | `Vec<Object>` | events | Up to 20,000 items (`[]` when inactive); stripped by `event_view`. Fields: `event_id`, `timestamp`, `name` (`query_name` after `event_view`), `type` (`query_type`), `results` (`query_results`, empty for a failed query), `status` (`u32`), `failed` (`bool`), `pid` (`u32`), `process_name`, `process_guid`, `user_name`, `session_id`, `suspicious`, `upload_established` (`false`). |
 | `` `etw_dns_events_seen_window` `` | `Option<u64>` | delta | `interval_delta("dns.etw_events_seen", ...)`: **`null` on first sample**, `u64` thereafter; **omitted** when ETW inactive. |
 | `` `etw_dns_events_unparsed_window` `` | `Option<u64>` | delta | `interval_delta("dns.etw_events_unparsed", ...)`: **`null` on first sample**, `u64` thereafter; **omitted** when ETW inactive. |
 
@@ -547,7 +549,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `severity` `` | `u8` | score | `85` if lateral, `0` otherwise. |
 | `` `gap_detected` `` | `bool` | flag | True if WMI Operational log had a gap/reset. |
 | `` `gap_reason` `` | `Option<String>` | text | Gap reason or `null`. |
-| `` `events` `` | `Vec<WmiActivityEvent>` | events | Stripped by `event_view`. Fields: `event_id`, `incident_id: Option<String>`, `record_id`, `win_event_id`, `event_time`, `user_name`, `namespace`, `operation`, `consumer`, `client_machine`, `suspicious_lateral`. |
+| `` `events` `` | `Vec<WmiActivityEvent>` | events | Stripped by `event_view`. Fields: `event_id`, `incident_id: Option<String>`, `record_id`, `win_event_id`, `event_time`, `user_name`, `namespace`, `operation`, `consumer`, `client_machine`, `suspicious_lateral`. Windows fills these per event type: `5857` only `operation` (the provider that started); `5858` no `namespace` (it is part of `operation`); `5859` no `client_machine`; `5861` only `namespace` and `consumer`. `consumer` exists only for `5861`, `incident_id` only when `suspicious_lateral` is true. |
 
 ---
 
@@ -639,6 +641,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 ### 4.24 `"data-movement"` (`CollectorId::DataMovement`)
 - **Source**: `src/collectors/data_movement.rs:113-147,921-970,1883-1918` | **Tier / Mode**: `Routine` / `Subscription` | **Proto**: `FileEvent`
 - **`event_view` behavior**: Extracts `` `events` ``; strips `` `events` `` from top-level.
+- **End of a passive transfer**: Windows' close events do not name the file, so a transfer ends once its file has been quiet for 180 s.
 
 | JSON Key | Type | Units | Nullability / Availability / Semantics |
 |---|---|---|---|

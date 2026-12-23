@@ -320,9 +320,15 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
                     crate::core::session::query_process_command_line(start.pid).unwrap_or_default();
             }
         }
-        // DNS lookups and LSASS OpenProcess events are rare among thousands of file events. Through the
-        // shared broadcast channel they could be dropped whenever the consumer lagged, so they go straight
-        // into the hub buffer. They are still broadcast for the IOA engine; the hub consumer skips them.
+        // Files are opened by the hundred thousand and only the hub reads those events. On the shared
+        // channel they pushed out process starts, so they go straight into the hub buffer.
+        if matches!(event, EtwEvent::FileIo(_)) {
+            crate::etw::hub::EtwCollectorHub::global().push_event(event);
+            return;
+        }
+        // DNS lookups and LSASS OpenProcess events are rare. Through the shared broadcast channel they
+        // could be dropped whenever the consumer lagged, so they go straight into the hub buffer too.
+        // They are still broadcast for the IOA engine; the hub consumer skips them.
         if matches!(event, EtwEvent::DnsQuery(_) | EtwEvent::LsassOpenProcess(_)) {
             crate::etw::hub::EtwCollectorHub::global().push_event(event.clone());
         }

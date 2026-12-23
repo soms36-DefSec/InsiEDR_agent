@@ -6,8 +6,9 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{GUID, PWSTR};
+use windows::core::{GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Diagnostics::Etw::{
     TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize, EVENT_RECORD,
     PROPERTY_DATA_DESCRIPTOR, TRACE_EVENT_INFO,
@@ -192,6 +193,50 @@ fn network_path_to_unc(path: &str) -> String {
         }
         _ => path.to_string(),
     }
+}
+
+/// Swaps the volume in `\Device\HarddiskVolume3\a.txt` for its drive letter (`C:\a.txt`), the form every
+/// other source uses. A volume without a letter keeps its device path.
+fn volume_to_drive(path: String, drives: &[(String, String)]) -> String {
+    for (device, letter) in drives {
+        if let Some(rest) = path.get(device.len()..) {
+            if rest.starts_with('\\') && path[..device.len()].eq_ignore_ascii_case(device) {
+                return format!("{letter}{rest}");
+            }
+        }
+    }
+    path
+}
+
+fn mounted_drives() -> Vec<(String, String)> {
+    ('A'..='Z')
+        .filter_map(|c| {
+            let letter = format!("{c}:");
+            let mut device = [0u16; 260];
+            let len = unsafe { QueryDosDeviceW(&HSTRING::from(&letter), Some(&mut device)) };
+            let end = device.iter().position(|&u| u == 0)?;
+            (len > 0).then(|| (String::from_utf16_lossy(&device[..end]), letter))
+        })
+        .collect()
+}
+
+/// Path of a kernel event in the form the other sources use.
+fn kernel_path(path: &str) -> String {
+    type Drives = Option<(Instant, Vec<(String, String)>)>;
+    static DRIVES: Mutex<Drives> = Mutex::new(None);
+    let path = network_path_to_unc(path);
+    if !path.starts_with(r"\Device\") {
+        return path;
+    }
+    let Ok(mut drives) = DRIVES.lock() else {
+        return path;
+    };
+    // Read again every second, so files on a stick that was just plugged in get their drive letter.
+    let (read_at, map) = drives.get_or_insert_with(|| (Instant::now(), mounted_drives()));
+    if read_at.elapsed() > Duration::from_secs(1) {
+        (*read_at, *map) = (Instant::now(), mounted_drives());
+    }
+    volume_to_drive(path, map)
 }
 
 pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent> {
@@ -414,7 +459,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                 let image_name = map
                     .get("ImageFileName")
                     .or_else(|| map.get("ImageName"))
-                    .map(|v| v.as_string())
+                    .map(|v| kernel_path(&v.as_string()))
                     .unwrap_or_default();
                 let command_line = map
                     .get("CommandLine")
@@ -424,6 +469,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                     .get("UserSID")
                     .or_else(|| map.get("UserSid"))
                     .map(|v| v.as_string());
+                let session_id = map.get("SessionID").map(|v| v.as_u32());
 
                 Some(EtwEvent::ProcessStart(EtwProcessStart {
                     pid,
@@ -431,6 +477,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                     image_name,
                     command_line,
                     user_sid,
+                    session_id,
                     timestamp,
                 }))
             }
@@ -521,7 +568,7 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             .get("FileName")
             .or_else(|| map.get("OpenPath"))
             .or_else(|| map.get("FilePath"))
-            .map(|v| network_path_to_unc(&v.as_string()))
+            .map(|v| kernel_path(&v.as_string()))
             .unwrap_or_default();
         let file_key = map.get("FileKey").map(|v| v.as_u64()).unwrap_or(0);
         let file_object = map.get("FileObject").map(|v| v.as_u64()).unwrap_or(0);
@@ -630,6 +677,26 @@ mod tests {
         );
         let local = r"\Device\HarddiskVolume3\a.txt";
         assert_eq!(network_path_to_unc(local), local);
+    }
+
+    #[test]
+    fn kernel_paths_get_their_drive_letter() {
+        let drives = [(r"\Device\HarddiskVolume3".to_string(), "C:".to_string())];
+        let to_drive = |p: &str| volume_to_drive(p.to_string(), &drives);
+        assert_eq!(to_drive(r"\device\harddiskvolume3\a\ü.txt"), r"C:\a\ü.txt");
+        for other in [r"\Device\HarddiskVolume30\a.txt", r"\\srv\share\a.txt", ""] {
+            assert_eq!(to_drive(other), other);
+        }
+
+        // The real mapping of this PC: the system drive is known and its path exists.
+        let (device, letter) = mounted_drives()
+            .into_iter()
+            .find(|(_, l)| std::env::var("SystemDrive").is_ok_and(|s| s.eq_ignore_ascii_case(l)))
+            .expect("system drive");
+        assert_eq!(
+            kernel_path(&format!(r"{device}\Windows")),
+            format!(r"{letter}\Windows")
+        );
     }
 
     #[test]

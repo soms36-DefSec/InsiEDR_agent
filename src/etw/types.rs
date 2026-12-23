@@ -8,6 +8,7 @@ pub struct EtwProcessStart {
     pub image_name: String,
     pub command_line: String,
     pub user_sid: Option<String>,
+    pub session_id: Option<u32>,
     pub timestamp: DateTime<Utc>,
 }
 

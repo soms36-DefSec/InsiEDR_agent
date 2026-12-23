@@ -84,7 +84,8 @@ jobs:
           }
       - name: Run cargo test
         run: |
-          cargo +stable test --locked --workspace 2>&1 | Tee-Object -FilePath step.log
+          # One failing test file must not hide the results of the files after it.
+          cargo +stable test --locked --workspace --no-fail-fast 2>&1 | Tee-Object -FilePath step.log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             # Annotations are readable without signing in to GitHub; logs are not.

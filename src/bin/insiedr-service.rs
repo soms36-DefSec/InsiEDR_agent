@@ -896,6 +896,9 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
     let deadline = Instant::now() + CYCLE_BUDGET;
     let usb_monitor = UsbDeviceMonitor::global();
     let window_id = lock_window(window).active_mut().window_id.clone();
+    if let Ok(mut reg) = insiedr_core::core::session::ProcessRegistry::global().lock() {
+        reg.seed_from_os();
+    }
     // Drain real-time ETW Kernel-File events & reconcile USB PnP state into the open 180s window
     for fio in insiedr_core::etw::EtwCollectorHub::global().drain_file_events() {
         let ts_ms = fio.timestamp.timestamp_millis();
@@ -953,6 +956,8 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
             &window_id,
         );
     }
+    DataMovementEngine::global()
+        .close_idle_transfers(chrono::Utc::now().timestamp_millis(), &window_id);
 
     let _ = usb_monitor.reconcile_from_os();
     let (transitions, mut usb_events) = usb_monitor.drain_transitions();

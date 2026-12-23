@@ -110,8 +110,33 @@ fn get_bool(map: &Map<String, Value>, keys: &[&str]) -> bool {
     false
 }
 
-fn residual_json_bytes(map: &Map<String, Value>, consumed_keys: &[&str]) -> Vec<u8> {
+const NETWORK_COUNTERS: &[&str] = &[
+    "connections_opened",
+    "connections_closed",
+    "rx_bytes_delta",
+    "tx_bytes_delta",
+    "ending_active_connections",
+    "listening_sockets_count",
+];
+const DNS_COUNTERS: &[&str] = &["tunneling_detected", "total_queries_captured"];
+const REGISTRY_COUNTERS: &[&str] = &[
+    "entries_added",
+    "entries_removed",
+    "entries_modified",
+    "modifications_detected",
+];
+
+/// `counters` are decoded as 0 when they are missing. A record that lists only events has none
+/// of them, so each missing one is sent as null.
+fn residual_json_bytes(
+    map: &Map<String, Value>,
+    consumed_keys: &[&str],
+    counters: &[&str],
+) -> Vec<u8> {
     let mut residual = Map::new();
+    for key in counters.iter().filter(|key| !map.contains_key(**key)) {
+        residual.insert(key.to_string(), Value::Null);
+    }
     for (k, v) in map {
         // Always retain explicit JSON nulls so proto3 default values (0 / 0.0 / false)
         // never overwrite unavailable or baseline-null telemetry metrics on decode.
@@ -257,7 +282,7 @@ fn json_to_event_payload(
                     action: get_str(src, &["action"]),
                     exit_code: get_u32(src, &["exit_code"]),
                     process_count: get_i64(map, &["process_count"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, &[]),
                 });
             }
             "network" | "network-monitor" => {
@@ -269,14 +294,7 @@ fn json_to_event_payload(
                     .and_then(|v| v.as_object());
                 let src = first_flow.unwrap_or(map);
                 let consumed: &[&str] = if first_flow.is_some() {
-                    &[
-                        "connections_opened",
-                        "connections_closed",
-                        "rx_bytes_delta",
-                        "tx_bytes_delta",
-                        "ending_active_connections",
-                        "listening_sockets_count",
-                    ]
+                    NETWORK_COUNTERS
                 } else {
                     &[
                         "action",
@@ -312,7 +330,7 @@ fn json_to_event_payload(
                     tx_bytes_delta: get_u64(map, &["tx_bytes_delta"]),
                     ending_active_connections: get_u32(map, &["ending_active_connections"]),
                     listening_sockets_count: get_u32(map, &["listening_sockets_count"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, NETWORK_COUNTERS),
                 });
             }
             "dns-monitor" | "dns" => {
@@ -323,7 +341,7 @@ fn json_to_event_payload(
                     .and_then(|v| v.as_object());
                 let src = first_q.unwrap_or(map);
                 let consumed: &[&str] = if first_q.is_some() {
-                    &["tunneling_detected", "total_queries_captured"]
+                    DNS_COUNTERS
                 } else {
                     &[
                         "query_name",
@@ -358,7 +376,7 @@ fn json_to_event_payload(
                     suspicious: get_bool(src, &["suspicious"]),
                     tunneling_detected: get_bool(map, &["tunneling_detected"]),
                     total_queries_captured: get_u64(map, &["total_queries_captured"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, DNS_COUNTERS),
                 });
             }
             "file-integrity-monitor" | "file" | "usn-monitor" | "data-movement" => {
@@ -400,7 +418,7 @@ fn json_to_event_payload(
                     total_bytes: get_u64(src, &["total_bytes"]),
                     channel: get_str(src, &["channel"]),
                     sensitivity_tag: get_str(src, &["sensitivity_tag"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, &[]),
                 });
             }
             "persistence-monitor" | "registry" => {
@@ -412,12 +430,7 @@ fn json_to_event_payload(
                     .and_then(|v| v.as_object());
                 let src = first_chg.unwrap_or(map);
                 let consumed: &[&str] = if first_chg.is_some() {
-                    &[
-                        "entries_added",
-                        "entries_removed",
-                        "entries_modified",
-                        "modifications_detected",
-                    ]
+                    REGISTRY_COUNTERS
                 } else {
                     &[
                         "action",
@@ -449,7 +462,7 @@ fn json_to_event_payload(
                     entries_removed: get_u32(map, &["entries_removed"]),
                     entries_modified: get_u32(map, &["entries_modified"]),
                     modifications_detected: get_bool(map, &["modifications_detected"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, REGISTRY_COUNTERS),
                 });
             }
             "keystroke-biometrics" | "keystroke-collector" | "keystroke" => {
@@ -493,7 +506,7 @@ fn json_to_event_payload(
                     std_flight_time_ms: get_f64(map, &["std_flight_time_ms"]),
                     typing_speed_cpm: get_f64(map, &["typing_speed_cpm"]),
                     backspace_ratio: get_f64(map, &["backspace_ratio"]),
-                    extra_json: residual_json_bytes(map, consumed),
+                    extra_json: residual_json_bytes(map, consumed, &[]),
                 });
             }
             "ioa-alerts" | "alert" => {
@@ -551,10 +564,16 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             let mut obj = Map::new();
             merge_extra_json(&mut obj, &p.extra_json);
             if !obj.contains_key("processes") {
-                obj.entry("pid".to_string())
-                    .or_insert_with(|| Value::from(p.pid));
-                obj.entry("parent_pid".to_string())
-                    .or_insert_with(|| Value::from(p.parent_pid));
+                // Beside `events` the per-item fields are not sent, so a zero there is only the proto3 default.
+                let single = !obj.contains_key("events");
+                if p.pid != 0 || single {
+                    obj.entry("pid".to_string())
+                        .or_insert_with(|| Value::from(p.pid));
+                }
+                if p.parent_pid != 0 || single {
+                    obj.entry("parent_pid".to_string())
+                        .or_insert_with(|| Value::from(p.parent_pid));
+                }
                 if !p.process_guid.is_empty() {
                     obj.entry("process_guid".to_string())
                         .or_insert_with(|| Value::String(p.process_guid.clone()));
@@ -673,20 +692,27 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
             let mut obj = Map::new();
             merge_extra_json(&mut obj, &d.extra_json);
             if !obj.contains_key("recent_queries") {
+                let single = !obj.contains_key("events");
                 if !d.query_name.is_empty() {
                     obj.entry("query_name".to_string())
                         .or_insert_with(|| Value::String(d.query_name.clone()));
                 }
-                obj.entry("query_type".to_string())
-                    .or_insert_with(|| Value::from(d.query_type));
+                if d.query_type != 0 || single {
+                    obj.entry("query_type".to_string())
+                        .or_insert_with(|| Value::from(d.query_type));
+                }
                 if !d.query_results.is_empty() {
                     obj.entry("query_results".to_string())
                         .or_insert_with(|| Value::String(d.query_results.clone()));
                 }
-                obj.entry("status".to_string())
-                    .or_insert_with(|| Value::from(d.status));
-                obj.entry("failed".to_string())
-                    .or_insert_with(|| Value::Bool(d.failed));
+                if d.status != 0 || single {
+                    obj.entry("status".to_string())
+                        .or_insert_with(|| Value::from(d.status));
+                }
+                if d.failed || single {
+                    obj.entry("failed".to_string())
+                        .or_insert_with(|| Value::Bool(d.failed));
+                }
                 if d.pid != 0 {
                     obj.entry("pid".to_string())
                         .or_insert_with(|| Value::from(d.pid));
@@ -707,8 +733,10 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
                     obj.entry("session_id".to_string())
                         .or_insert_with(|| Value::from(d.session_id));
                 }
-                obj.entry("suspicious".to_string())
-                    .or_insert_with(|| Value::Bool(d.suspicious));
+                if d.suspicious || single {
+                    obj.entry("suspicious".to_string())
+                        .or_insert_with(|| Value::Bool(d.suspicious));
+                }
             }
             obj.entry("tunneling_detected".to_string())
                 .or_insert_with(|| Value::Bool(d.tunneling_detected));
