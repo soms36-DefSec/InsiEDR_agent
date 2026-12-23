@@ -12,7 +12,7 @@ in the copy given to the site. It is never in Git, CI, or SHA256SUMS.txt.
 
 Install or upgrade (the server URL defaults to the one in agent_config.json):
   install.bat                               (when site.key and agent.token are next to install.bat)
-  install.bat --agent-token "<TOKEN>"       (or --enrollment-token "<TOKEN>" when enrollment is enabled)
+  install.bat --agent-token "<TOKEN>"       (instead of the file agent.token)
   Optional: --server-url http://other-server   --aes-key "<BASE64_KEY>" (instead of site.key)
             --tls-ca <path to the CA certificate of a private server>
             --ed25519-pubkey <publisher key for signed updates>

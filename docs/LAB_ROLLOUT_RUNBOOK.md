@@ -96,13 +96,13 @@ try {
 For default HTTP test server (`agent_config.json` defaults to `http://172.16.22.198`):
 
 ```cmd
-install.bat --enrollment-token "<ENROLLMENT_TOKEN>"
+install.bat --agent-token "<AGENT_TOKEN>"
 ```
 
 For HTTPS deployment (once TLS is configured on Nginx):
 
 ```cmd
-install.bat --server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem --enrollment-token "<ENROLLMENT_TOKEN>"
+install.bat --server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem --agent-token "<AGENT_TOKEN>"
 ```
 
 Optional flags supported by `install.bat`:
@@ -162,7 +162,7 @@ Only proceed after Stage 0 (1 PC `>= 1 hour` soak + reboot test) passes and the 
 
 ### Intune / GPO Scale Deployment Notes
 
-- **Install Command:** `install.bat --enrollment-token "<TOKEN>"` (with `site.key` bundled in the secured Intune `.intunewin` / admin-only GPO share).
+- **Install Command:** `install.bat --agent-token "<AGENT_TOKEN>"` (with `site.key` bundled in the secured Intune `.intunewin` / admin-only GPO share).
 - **Detection Rule:** `deploy/InsiEDR-Package/detect.ps1` (exit `0` with output = installed and running).
 - **Uninstall Command:** `uninstall.bat --silent`.
 - **Token Hygiene:** Because command lines can appear in endpoint management logs, **rotate the enrollment token** (`~/insiedr-secrets/enrollment_token` + `INSIEDR_ENROLLMENT_TOKEN`) after completing a rollout wave (`docs/DEPLOYMENT.md:14`).

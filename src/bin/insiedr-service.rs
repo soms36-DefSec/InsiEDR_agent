@@ -38,8 +38,8 @@ use insiedr_core::protocol::payload::{CollectorResult, QualityFlags};
 use insiedr_core::spool::sqlite_spool::SqliteSpooler;
 use insiedr_core::transport::client::InsiTransportClient;
 use insiedr_core::transport::sender::{
-    execute_scheduled_slot, freeze_event_batches, resolve_local_ip, run_unified_sender_loop,
-    HostStatusProvider, SenderCommand, SenderRuntimeState,
+    execute_scheduled_slot, export_spool, freeze_event_batches, resolve_local_ip,
+    run_unified_sender_loop, HostStatusProvider, SenderCommand, SenderRuntimeState,
 };
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -455,6 +455,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = run_self_check() {
             eprintln!("[SelfCheck] Initialization failed: {e}");
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--export") {
+        let out = args.get(i + 1).ok_or("--export needs a file name")?;
+        let (events, unreadable) = export_spool(&AgentConfig::load()?, std::path::Path::new(out))?;
+        println!("[Export] {events} event(s) written to {out}");
+        if unreadable > 0 {
+            return Err(format!("{unreadable} stored batch(es) need another key").into());
         }
         return Ok(());
     }

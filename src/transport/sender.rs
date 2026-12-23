@@ -24,7 +24,9 @@ use base64::{engine::general_purpose::URL_SAFE, Engine as _};
 use chrono::Utc;
 use prost::Message;
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::UdpSocket;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -34,6 +36,10 @@ use uuid::Uuid;
 pub const DEFAULT_MAX_RECOVERY_WINDOWS: usize = 9;
 pub const MAX_WIRE_BATCH_BYTES: usize = 1_900_000; // Conservative cap strictly under 2 MiB server limit
 pub const MAX_DECODED_BATCH_BYTES: usize = 7_500_000; // Conservative cap strictly under 8 MiB server limit
+
+/// Stored batches sent per wake-up under the Default profile. The server limits each PC itself and
+/// answers 429 with a waiting time. With 8, catching up after a day without a server took hours.
+const MAX_BATCHES_PER_WAKE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub enum SenderCommand {
@@ -402,6 +408,57 @@ pub fn build_frozen_batch_wire_for_config(
         decoded_bytes,
         wire_bytes,
     ))
+}
+
+/// Reads a stored batch back, the reverse of `build_frozen_batch_wire_for_config`.
+fn decode_stored_batch(config: &AgentConfig, wire: &[u8]) -> Result<TelemetryBatch, String> {
+    let (envelope, format) = if wire.starts_with(b"{") {
+        let envelope: WireEnvelope = serde_json::from_slice(wire).map_err(|e| e.to_string())?;
+        (envelope, CONTENT_FORMAT_JSON.to_string())
+    } else {
+        WireEnvelope::from_protobuf_bytes(wire)?
+    };
+    let mut plain = AesGcmEngine::new(&config.aes_key_bytes)
+        .and_then(|aes| aes.decrypt(&envelope.nonce, &envelope.ciphertext))
+        .map_err(|e| format!("batch {}: {e}", envelope.payload_id))?;
+    if envelope.compression.is_some() {
+        plain = zstd::stream::decode_all(plain.as_slice()).map_err(|e| e.to_string())?;
+    }
+    if format == CONTENT_FORMAT_JSON {
+        serde_json::from_slice(&plain).map_err(|e| e.to_string())
+    } else {
+        TelemetryBatch::from_protobuf_bytes(&plain)
+    }
+}
+
+/// Writes every event still in the spool to `out`, one JSON object per line, so collected logs can
+/// be read on the PC itself without a server. Returns the written events and the unreadable batches.
+pub fn export_spool(config: &AgentConfig, out: &Path) -> Result<(usize, usize), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", out.display());
+    let mut file = std::io::BufWriter::new(std::fs::File::create(out).map_err(failed)?);
+    let (mut events, mut unreadable) = (0, 0);
+    SqliteSpooler::for_each_batch_readonly(Path::new(&config.spool_db_path), |wire| {
+        let batch = match decode_stored_batch(config, wire) {
+            Ok(batch) => batch,
+            Err(e) => {
+                eprintln!("[Export] Skipped {e}");
+                unreadable += 1;
+                return Ok(());
+            }
+        };
+        for event in &batch.events {
+            let mut line = serde_json::to_value(event).map_err(|e| e.to_string())?;
+            line["agent_id"] = batch.endpoint_id.as_str().into();
+            line["hostname"] = batch.hostname.as_deref().into();
+            line["username"] = batch.username.as_deref().into();
+            line["batch_id"] = batch.batch_id.as_str().into();
+            writeln!(file, "{line}").map_err(failed)?;
+            events += 1;
+        }
+        Ok(())
+    })?;
+    file.flush().map_err(failed)?;
+    Ok((events, unreadable))
 }
 
 /// Computes the monotonic duration until the next deterministic 180s phase slot for this endpoint.
@@ -1365,7 +1422,7 @@ pub async fn execute_scheduled_slot<F>(
         Err(e) => eprintln!("[Sender] Recovery packing deferred: {e}"),
     }
 
-    for _ in 0..8 {
+    for _ in 0..MAX_BATCHES_PER_WAKE {
         let (out, ctrl) =
             drain_spool_slice_inner(config, spooler, transport, state_cache, runtime, None, true)
                 .await;
@@ -1516,7 +1573,7 @@ pub async fn run_unified_sender_loop<F>(
                         if waiting || config.egress_profile == EgressProfile::Strict {
                             continue;
                         }
-                        for _ in 0..8 {
+                        for _ in 0..MAX_BATCHES_PER_WAKE {
                             let (outcome, ctrl) = drain_spool_slice_inner(&config, &spooler, &transport, &state_cache, &mut runtime, None, true).await;
                             if let Some(d) = ctrl {
                                 apply_control_directive(&config, &spooler, &mut runtime, d);

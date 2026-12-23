@@ -1851,16 +1851,40 @@ impl SqliteSpooler {
         max_bytes: usize,
     ) -> Result<SpoolHealthMetrics, String> {
         let p = db_path.as_ref();
+        let conn = Self::open_readonly(p)?;
+        let reserve_bytes = max_bytes / 10;
+        Ok(Self::compute_health_metrics(&conn, Some(p), reserve_bytes))
+    }
+
+    fn open_readonly(p: &Path) -> Result<Connection, String> {
         if !p.exists() {
             return Err("Spool database file does not exist".to_string());
         }
-        let conn = Connection::open_with_flags(
+        Connection::open_with_flags(
             p,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| format!("Read-only spool open failed: {e}"))?;
-        let reserve_bytes = max_bytes / 10;
-        Ok(Self::compute_health_metrics(&conn, Some(p), reserve_bytes))
+        .map_err(|e| format!("Read-only spool open failed: {e}"))
+    }
+
+    /// Hands the encrypted bytes of every stored batch to `each`, oldest first. Read-only like
+    /// `read_health_metrics_readonly`, so it also works while the service is running.
+    pub fn for_each_batch_readonly(
+        db_path: &Path,
+        mut each: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let failed = |e: rusqlite::Error| format!("Read-only spool read failed: {e}");
+        let conn = Self::open_readonly(db_path)?;
+        let mut stmt = conn
+            .prepare("SELECT envelope_json, wire_bytes FROM telemetry_spool ORDER BY id")
+            .map_err(failed)?;
+        let mut rows = stmt.query([]).map_err(failed)?;
+        while let Some(row) = rows.next().map_err(failed)? {
+            let json: String = row.get(0).map_err(failed)?;
+            let binary: Option<Vec<u8>> = row.get(1).map_err(failed)?;
+            each(binary.as_deref().unwrap_or(json.as_bytes()))?;
+        }
+        Ok(())
     }
 
     pub fn pressure(&self, high_pct: u8, crit_pct: u8) -> SpoolPressure {

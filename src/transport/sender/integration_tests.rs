@@ -1,5 +1,6 @@
 //! The sender against a mock server: what happens to stored batches for each server answer,
-//! an expired token, task results across a restart, and a burst of events.
+//! an expired token, an outage, task results across a restart, and a burst of events. Also the
+//! export of stored batches to a file.
 use super::*;
 use std::collections::HashMap as Map;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -272,6 +273,96 @@ async fn expired_token_keeps_the_batch_and_never_enrolls() {
         "the batch waits for a valid token"
     );
     handle.abort();
+}
+
+/// The server goes away while events keep coming, the agent restarts, and the server returns: one
+/// wake-up delivers every batch once, in the order it was stored.
+#[tokio::test]
+async fn an_outage_and_a_restart_lose_and_repeat_nothing() {
+    const BATCHES: usize = 40;
+    let mut fx = Fixture::new(0);
+    for i in 0..BATCHES {
+        freeze_event_batches(&fx.cfg, &fx.spooler, "alice", vec![event(i)]).unwrap();
+    }
+    // Nobody listens on a port that was just closed, so the connection is refused.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap();
+    let outcome = fx
+        .drain(&format!("http://{closed}"), &mut SenderRuntimeState::new())
+        .await;
+    assert!(
+        matches!(outcome, DrainStepOutcome::TransientError { .. }),
+        "{outcome:?}"
+    );
+
+    // The restarted agent opens the same file, which the first spooler has to release before.
+    fx.spooler = SqliteSpooler::new(":memory:", 10).unwrap();
+    let spooler = Arc::new(SqliteSpooler::new(fx.dir.join("spool.db"), 100_000).unwrap());
+    let batches = stored_batches(&spooler);
+    assert_eq!(batches.len(), BATCHES);
+
+    let known = batches.clone();
+    let received = Arc::new(StdMutex::new(Vec::new()));
+    let log = received.clone();
+    let (url, _, handle) = spawn_server(move |_, head| {
+        if let Some((id, _)) = known.iter().find(|(id, _)| head.contains(id.as_str())) {
+            log.lock().unwrap().push(id.clone());
+        }
+        answer_by_id(&known, head)
+    })
+    .await;
+    fx.cfg.egress_profile = EgressProfile::Default;
+    let (tx, rx) = mpsc::channel(8);
+    let sender = tokio::spawn(run_unified_sender_loop(
+        Arc::new(fx.cfg.clone()),
+        spooler.clone(),
+        Arc::new(InsiTransportClient::new(&url)),
+        Arc::new(AsyncMutex::new(TelemetryStateCache::new(300))),
+        HostStatusProvider {
+            local_ip: "127.0.0.1".into(),
+            config_version: "v1".into(),
+        },
+        None::<u64>,
+        rx,
+        || (None, None),
+    ));
+    tx.send(SenderCommand::WakeRoutine).await.unwrap();
+    tx.send(SenderCommand::Shutdown).await.unwrap();
+    sender.await.unwrap();
+    handle.abort();
+
+    let sent: Vec<String> = batches.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(*received.lock().unwrap(), sent);
+    assert_eq!(spooler.queue_depth(), 0);
+}
+
+/// Testers read collected logs on the PC itself: one JSON object per stored event, while the
+/// service keeps the spool open.
+#[test]
+fn stored_events_can_be_exported_as_json_lines() {
+    let mut fx = Fixture::new(2);
+    fx.cfg.serialization_format = SerializationFormat::Protobuf;
+    freeze_event_batches(&fx.cfg, &fx.spooler, "alice", vec![event(2)]).unwrap();
+    fx.cfg.spool_db_path = fx.dir.join("spool.db").display().to_string();
+    let out = fx.dir.join("logs.ndjson");
+    assert_eq!(export_spool(&fx.cfg, &out), Ok((3, 0)));
+
+    let text = std::fs::read_to_string(&out).unwrap();
+    for (i, line) in text.lines().enumerate() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["event_type"], "dns-monitor");
+        assert_eq!(event["agent_id"], fx.cfg.agent_id.as_str());
+        assert_eq!(event["username"], "alice");
+        assert_eq!(
+            event["payload"]["events"][0]["query_name"],
+            format!("host{i}.example")
+        );
+    }
+
+    // Batches stored under another key are reported, not left out silently.
+    fx.cfg.aes_key_bytes = vec![7; 32];
+    assert_eq!(export_spool(&fx.cfg, &out), Ok((0, 2)));
 }
 
 /// Results of server tasks wait in the spool until delivered, also across a service restart.

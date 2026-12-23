@@ -97,16 +97,19 @@ To copy the logs to your test log folder (`C:\InsiEDR_Test_Logs\`):
    ```
 4. Rename or zip `C:\InsiEDR_Test_Logs\` with the test name and date (for example: `Test01_2026-12-19.zip`) and share it with the development team.
 
-### Optional: Export Logs to Readable CSV Files (With Baseline)
-If you want to open the logs in **Excel** or share them as **CSV** files:
-1. Run your normal **`S00` baseline** test first and save it to `C:\InsiEDR_Test_Logs\S00_baseline\`.
-2. Run your attack test (for example `S02`) and save it to `C:\InsiEDR_Test_Logs\S02_run01\`.
-3. Convert each `spool.db` into CSV files using Python (no extra install needed):
+### Optional: Export Logs to Readable Files (With Baseline)
+The events inside `spool.db` are encrypted. Export them on the test computer itself, in the Administrator Command Prompt. The agent may be running or stopped:
+1. Run your normal **`S00` baseline** test first and export it, one event per line:
    ```cmd
-   python -c "import sqlite3, csv, os; db=sqlite3.connect(r'C:\InsiEDR_Test_Logs\S02_run01\spool.db'); [csv.writer(open(rf'C:\InsiEDR_Test_Logs\S02_run01\{t}.csv','w',newline='',encoding='utf-8')).writerows([[c[0] for c in db.execute(f'SELECT * FROM {t}').description]] + db.execute(f'SELECT * FROM {t}').fetchall()) for (t,) in db.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()]"
+   "C:\Program Files\InsiEDR\insiedr-service.exe" --export C:\InsiEDR_Test_Logs\S00_baseline.ndjson
    ```
-   *(Replace `S02_run01` with `S00_baseline` to export your baseline CSVs the same way.)*
-4. Keep the **baseline CSV** (`S00_baseline\`) next to each **attack CSV** (`S02_run01\`) so the team can easily compare normal activity vs. attack activity.
+2. Clean up (Step 6), run your attack test (for example `S02`) and export it the same way to `S02_run01.ndjson`.
+3. To open a file in **Excel**, convert it to CSV (no extra install needed):
+   ```cmd
+   powershell -NoProfile -Command "Get-Content C:\InsiEDR_Test_Logs\S02_run01.ndjson -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } | Select-Object event_time, event_type, status, hostname, username, event_id, @{n='payload'; e={ConvertTo-Json $_.payload -Depth 20 -Compress}} | Export-Csv C:\InsiEDR_Test_Logs\S02_run01.csv -NoTypeInformation -Encoding UTF8"
+   ```
+   *(Replace `S02_run01` with `S00_baseline` to convert your baseline the same way. Excel cuts cells after 32,767 characters; the `.ndjson` file always has the full record.)*
+4. Keep the **baseline file** (`S00_baseline`) next to each **attack file** (`S02_run01`) so the team can easily compare normal activity vs. attack activity.
 
 ---
 

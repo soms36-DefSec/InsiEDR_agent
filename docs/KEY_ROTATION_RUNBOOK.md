@@ -165,7 +165,7 @@ Use this when endpoints are actively shipping telemetry and cannot all be update
    - Place `site.key` in the same folder as `install.bat` (alongside `insiedr-service.exe`, `insiedr-broker.exe`, `insiedr-updater.exe`, `insiedr_amsi.dll`, `agent_config.json`).
    - Run from an elevated prompt:
      ```bat
-     install.bat --enrollment-token "<ENROLLMENT_TOKEN>"
+     install.bat --agent-token "<AGENT_TOKEN>"
      ```
      `install.bat:75-77` reads `site.key` automatically so the AES key never appears in command-line process logs.
    - If passing `--aes-key` directly instead of `site.key`, **double quotes are mandatory** (`--aes-key "<44-char-b64>"`) because base64 keys end in `=`.

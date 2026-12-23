@@ -1,5 +1,6 @@
 # Installs the packaged agent on a CI machine and checks the service from the outside:
-# install, secret encryption, pipe and folder permissions, crash recovery, resource use, uninstall.
+# install, secret encryption, pipe and folder permissions, resource use, what it collects without a
+# server, crash recovery, delivery once a server is there, uninstall.
 # Needs an administrator shell. Each result is printed as a GitHub annotation.
 param(
     [Parameter(Mandatory = $true)][string]$PackageDir,
@@ -8,11 +9,15 @@ param(
 $ErrorActionPreference = 'Stop'
 # An unexpected error would otherwise appear only in the job log, which needs a sign-in to read.
 trap {
+    Show-Passed
     Write-Host "::error title=Service lifecycle::STOPPED at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) [$($_.InvocationInfo.Line.Trim())]"
     exit 1
 }
 $script:failures = 0
-function Pass([string]$what) { Write-Host "::notice title=Service lifecycle::PASS $what" }
+$script:passed = @()
+# GitHub shows ten notes of a kind per step, so the passes go into one.
+function Pass([string]$what) { Write-Host "PASS $what"; $script:passed += $what }
+function Show-Passed { Write-Host "::notice title=Service lifecycle::PASSED $($script:passed.Count): $($script:passed -join ' | ')" }
 function Fail([string]$what) { Write-Host "::error title=Service lifecycle::FAIL $what"; $script:failures++ }
 # Annotations are readable without signing in; job logs are not.
 function Show-Log([string]$title, $lines) {
@@ -37,6 +42,13 @@ function Wait-ServiceState([string]$state, [int]$seconds) {
 }
 function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='InsiEDR'").ProcessId }
 function Read-Config { Get-Content $configPath -Raw | ConvertFrom-Json }
+# Every event still stored on this PC, read the way testers do it (docs/LOCAL_TESTING_GUIDE.md).
+function Read-Spool {
+    $file = Join-Path $env:TEMP 'insiedr_ci_export.ndjson'
+    & $serviceExe --export $file | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "--export exits $LASTEXITCODE" }
+    Get-Content $file -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json }
+}
 
 # Test values for this throwaway machine only. No server listens on this address; the agent spools.
 $bytes = New-Object byte[] 32
@@ -133,7 +145,79 @@ try {
     Remove-Item $probePath, $resultFile -ErrorAction SilentlyContinue
 }
 
-# 4. A crashed service is restarted by SCM and keeps its spool
+# 4. Resource use with some activity. Typing, clipboard and activity need the session helper, which the
+# service starts in every signed-in session.
+$deadline = (Get-Date).AddSeconds(60)
+while (-not (Get-Process insiedr-broker -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+Check ($null -ne (Get-Process insiedr-broker -ErrorAction SilentlyContinue)) 'service starts the session helper'
+$cores = [Environment]::ProcessorCount
+$procId = Get-ServicePid
+$proc = Get-Process -Id $procId
+$startCpu = $proc.TotalProcessorTime
+$start = Get-Date
+$peakMb = 0
+$activity = Join-Path $env:TEMP 'insiedr_ci_activity'
+New-Item -ItemType Directory -Force $activity | Out-Null
+Add-Type -Namespace CI -Name Keyboard -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, IntPtr extra);'
+$document = Join-Path $env:USERPROFILE 'Documents\insiedr_ci.txt'
+New-Item -ItemType Directory -Force (Split-Path $document) | Out-Null
+$connection = $null
+while (((Get-Date) - $start).TotalSeconds -lt $SampleSeconds) {
+    1..20 | ForEach-Object { Set-Content (Join-Path $activity "f$_.txt") (Get-Random) }
+    & cmd.exe /c "whoami >nul"
+    # F13 types nothing, but is timed like every other key: held for 60 ms, 90 ms between keys.
+    1..5 | ForEach-Object {
+        [CI.Keyboard]::keybd_event(0x7C, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 60
+        [CI.Keyboard]::keybd_event(0x7C, 0, 2, [IntPtr]::Zero); Start-Sleep -Milliseconds 90
+    }
+    try { Set-Clipboard "insiedr $(Get-Random)" } catch { Write-Host "clipboard busy: $_" }
+    Resolve-DnsName "insiedr-$(Get-Random).example.com" -ErrorAction SilentlyContinue | Out-Null
+    if (-not $connection -and ((Get-Date) - $start).TotalSeconds -gt 70) {
+        $connection = New-Object Net.Sockets.TcpClient('github.com', 443)
+        Set-Content $document 'live test'
+    }
+    $proc.Refresh()
+    $peakMb = [Math]::Max($peakMb, [Math]::Round($proc.WorkingSet64 / 1MB, 1))
+    Start-Sleep -Seconds 5
+}
+Remove-Item $activity -Recurse -Force
+$proc.Refresh()
+$cpuPct = [Math]::Round(100 * ($proc.TotalProcessorTime - $startCpu).TotalSeconds / ((Get-Date) - $start).TotalSeconds / $cores, 2)
+Write-Host "::notice title=Service lifecycle::Resource use over $SampleSeconds s: average CPU $cpuPct% of $cores cores, peak working set $peakMb MB, handles $($proc.HandleCount)"
+Check ($proc.Id -eq $procId -and -not $proc.HasExited) 'service process did not restart during sampling'
+Check ($cpuPct -lt 5) "average CPU under 5% ($cpuPct%)"
+Check ($peakMb -lt 300) "peak memory under 300 MB ($peakMb MB)"
+
+# 5. Nothing has listened on the server address so far. The events are complete and readable on this PC.
+$deadline = (Get-Date).AddSeconds(200)
+do {
+    Start-Sleep -Seconds 5
+    $events = @(Read-Spool)
+    $windows = @($events | Where-Object event_type -eq 'window-summary' | ForEach-Object { $_.payload.counters })
+} while (-not ($windows | Where-Object { $_.clipboard_changes -gt 0 -and $_.activity_active_samples -gt 0 }) -and (Get-Date) -lt $deadline)
+$counts = $events | Group-Object event_type | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }
+Write-Host "::notice title=Service lifecycle::Records collected without a server: $($counts -join ', ')"
+$last = ($events | Where-Object event_type -eq 'window-summary' | Select-Object -Last 1).payload
+$health = $last.source_health.PSObject.Properties | Group-Object Value | ForEach-Object { "$($_.Name): $($_.Group.Name -join ' ')" }
+Write-Host "::notice title=Service lifecycle::Last window: $(@($last.collectors_observed).Count) collectors reported, $($health -join '; ')"
+$blank = @($events | Where-Object { -not ($_.event_id -and $_.event_time -and $_.event_type -and $_.status -and $_.agent_id -and $_.hostname -and $_.username -and $_.payload) })
+Check ($events.Count -gt 0 -and $blank.Count -eq 0) "exported records are complete ($($events.Count), $($blank.Count) with blank fields)"
+foreach ($type in 'window-summary', 'process-watcher', 'dns-monitor', 'network', 'file-integrity-monitor', 'keystroke-biometrics') {
+    Check ($events.event_type -contains $type) "service reports $type"
+}
+$starts = @($events | Where-Object event_type -eq 'process-watcher' | ForEach-Object { $_.payload.events } | Where-Object event_action -eq 'process_start')
+$named = @($starts | Where-Object { $_.user_name -and $null -ne $_.session_id })
+$paths = @($starts | Where-Object { $_.image_path -match '^([A-Z]:|\\)\\' })
+Check ($starts.Count -gt 50 -and $named.Count -ge 0.9 * $starts.Count) "process starts name their user and session ($($named.Count) of $($starts.Count))"
+Check ($paths.Count -ge 0.9 * $starts.Count) "process starts have a normal path ($($paths.Count) of $($starts.Count))"
+$pairs = @($events | Where-Object event_type -eq 'keystroke-biometrics' | ForEach-Object { $_.payload.keystroke_timings })
+Check ($pairs.Count -gt 50) "typing arrives as timing pairs ($($pairs.Count))"
+Check (@($windows | Where-Object { $_.clipboard_changes -gt 0 -and $_.activity_active_samples -gt 0 }).Count -gt 0) 'clipboard changes and user activity are counted'
+if ($connection) { $connection.Dispose() }
+Remove-Item $document -ErrorAction SilentlyContinue
+
+# 6. A crashed service is restarted by SCM and keeps every stored event
+$stored = @((Read-Spool).event_id)
 $oldPid = Get-ServicePid
 & taskkill.exe /F /PID $oldPid | Out-Null
 Start-Sleep -Seconds 3
@@ -147,33 +231,30 @@ while ((Get-Date) -lt $deadline) {
 Check $restarted "SCM restarts the service after it is killed (old pid $oldPid, new pid $(Get-ServicePid))"
 Start-Sleep -Seconds 15
 Check ((Get-Service InsiEDR).Status -eq 'Running') 'service stays up after the restart'
-Check (Test-Path (Join-Path $dataDir 'spool.db')) 'spool database kept across the crash'
+$kept = @((Read-Spool).event_id)
+$lost = @($stored | Where-Object { $kept -notcontains $_ })
+Check ($stored.Count -gt 0 -and $lost.Count -eq 0) "no stored event is lost in a crash ($($lost.Count) of $($stored.Count))"
 
-# 5. Resource use while idle and with some activity
-$cores = [Environment]::ProcessorCount
-$procId = Get-ServicePid
-$proc = Get-Process -Id $procId
-$startCpu = $proc.TotalProcessorTime
+# 7. The server appears: the service finds it by itself, delivers what is stored once, and goes on
+$received = Join-Path $env:TEMP 'insiedr_ci_received.txt'
+Set-Content $received $null
+$waiting = @((Read-Spool).batch_id | Select-Object -Unique)
+$server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList "`"$PSScriptRoot\mock_server.py`"", 18080, "`"$dataDir\spool.db`"", "`"$received`""
 $start = Get-Date
-$peakMb = 0
-$activity = Join-Path $env:TEMP 'insiedr_ci_activity'
-New-Item -ItemType Directory -Force $activity | Out-Null
-while (((Get-Date) - $start).TotalSeconds -lt $SampleSeconds) {
-    1..20 | ForEach-Object { Set-Content (Join-Path $activity "f$_.txt") (Get-Random) }
+do {
+    Start-Sleep -Seconds 2
     & cmd.exe /c "whoami >nul"
-    $proc.Refresh()
-    $peakMb = [Math]::Max($peakMb, [Math]::Round($proc.WorkingSet64 / 1MB, 1))
-    Start-Sleep -Seconds 5
-}
-Remove-Item $activity -Recurse -Force
-$proc.Refresh()
-$cpuPct = [Math]::Round(100 * ($proc.TotalProcessorTime - $startCpu).TotalSeconds / ((Get-Date) - $start).TotalSeconds / $cores, 2)
-Write-Host "::notice title=Service lifecycle::Resource use over $SampleSeconds s: average CPU $cpuPct% of $cores cores, peak working set $peakMb MB, handles $($proc.HandleCount)"
-Check ($proc.Id -eq $procId -and -not $proc.HasExited) 'service process did not restart during sampling'
-Check ($cpuPct -lt 5) "average CPU under 5% ($cpuPct%)"
-Check ($peakMb -lt 300) "peak memory under 300 MB ($peakMb MB)"
+    $got = @(Get-Content $received)
+    $missing = @($waiting | Where-Object { $got -notcontains $_ })
+    $new = @($got | Where-Object { $waiting -notcontains $_ })
+    $seconds = [int]((Get-Date) - $start).TotalSeconds
+} while (($missing -or -not $new) -and $seconds -lt 300)
+$repeated = @($got | Group-Object | Where-Object Count -gt 1)
+Check ($waiting.Count -gt 0 -and $missing.Count -eq 0 -and $repeated.Count -eq 0) "all $($waiting.Count) stored batches reach the server once ($($missing.Count) missing, $($repeated.Count) repeated)"
+Check ($new.Count -gt 0) "new events follow over the restored connection ($seconds s after the server appeared)"
+Stop-Process -Id $server.Id
 
-# 6. Uninstall removes everything
+# 8. Uninstall removes everything
 $wrapper = Join-Path $env:TEMP 'insiedr_ci_uninstall.cmd'
 Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\uninstall.bat`" --silent"
 $uninstallLog = & cmd.exe /c "$wrapper 2>&1"
@@ -202,9 +283,9 @@ if ($left) {
 }
 Check ($left.Count -eq 0) "program and data folders removed (left: $($left -join ', '))"
 
+Show-Passed
 if ($script:failures -gt 0) {
     Write-Host "::error title=Service lifecycle::$($script:failures) check(s) failed"
     exit 1
 }
-Write-Host '::notice title=Service lifecycle::All checks passed'
 exit 0

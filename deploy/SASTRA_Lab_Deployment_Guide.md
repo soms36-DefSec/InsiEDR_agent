@@ -88,7 +88,7 @@ try {
    ```cmd
    install.bat
    ```
-   *(Or pass `--agent-token "<AGENT_BEARER_TOKEN>"` explicitly, or `--enrollment-token "<ENROLLMENT_TOKEN>"` if server-side enrollment is enabled. If overriding the server URL or using HTTPS with an internal CA, pass `--server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem`.)*
+   *(Or pass `--agent-token "<AGENT_BEARER_TOKEN>"` explicitly. If overriding the server URL or using HTTPS with an internal CA, pass `--server-url https://172.16.22.198 --tls-ca C:\InsiEDR-Package\ca.pem`.)*
 4. `install.bat` automatically:
    - Stops any previous instance, cleans up legacy watchdog artifacts, and copies binaries to `C:\Program Files\InsiEDR`.
    - Applies least-privilege NTFS ACLs to `C:\Program Files\InsiEDR` and `C:\ProgramData\InsiEDR`.
