@@ -77,6 +77,7 @@ pub struct EtwNetworkEvent {
     pub local_addr: String,
     pub remote_addr: String,
     pub remote_port: u16,
+    #[serde(rename = "net_event_type")]
     pub event_type: String,
     pub timestamp: DateTime<Utc>,
 }

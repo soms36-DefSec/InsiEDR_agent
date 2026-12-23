@@ -338,6 +338,36 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                             EtwPropertyValue::Bytes(val_buf)
                         }
                     }
+                    14 => {
+                        // TDH_INTYPE_HEXINT32
+                        if val_buf.len() >= 4 {
+                            let val = u32::from_ne_bytes(val_buf[0..4].try_into().unwrap());
+                            EtwPropertyValue::UInt32(val)
+                        } else {
+                            EtwPropertyValue::Bytes(val_buf)
+                        }
+                    }
+                    15 => {
+                        // TDH_INTYPE_HEXINT64
+                        if val_buf.len() >= 8 {
+                            let val = u64::from_ne_bytes(val_buf[0..8].try_into().unwrap());
+                            EtwPropertyValue::UInt64(val)
+                        } else {
+                            EtwPropertyValue::Bytes(val_buf)
+                        }
+                    }
+                    16 | 21 => {
+                        // TDH_INTYPE_POINTER (16) / TDH_INTYPE_SIZET (21)
+                        if val_buf.len() >= 8 {
+                            let val = u64::from_ne_bytes(val_buf[0..8].try_into().unwrap());
+                            EtwPropertyValue::UInt64(val)
+                        } else if val_buf.len() >= 4 {
+                            let val = u32::from_ne_bytes(val_buf[0..4].try_into().unwrap());
+                            EtwPropertyValue::UInt64(val as u64)
+                        } else {
+                            EtwPropertyValue::Bytes(val_buf)
+                        }
+                    }
                     19 => {
                         // TDH_INTYPE_SID - Binary Windows SID parser
                         if let Some(sid) = parse_sid_bytes(&val_buf) {

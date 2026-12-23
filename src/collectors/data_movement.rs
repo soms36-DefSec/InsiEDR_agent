@@ -1179,7 +1179,7 @@ impl DataMovementEngine {
                         ds == ss
                     } else {
                         s.filename_lower == dst_name
-                            || (tr.expected_total_bytes.is_some()
+                            || (tr.expected_total_bytes.is_some_and(|b| b > 0)
                                 && tr.expected_total_bytes == s.total_bytes)
                     }
                 })
@@ -1203,7 +1203,7 @@ impl DataMovementEngine {
             } else if unique_paths.len() > 1 {
                 return ResolvedSourceMatch {
                     source_path: None,
-                    source_sha256: tr.dest_sha256.clone(),
+                    source_sha256: None,
                     candidate_sources: unique_paths,
                     sensitivity_provenance: tr.sensitivity_provenance.clone(),
                     relationship_basis: "ambiguous".to_string(),
@@ -1225,8 +1225,9 @@ impl DataMovementEngine {
                 } else {
                     s.filename_lower == dst_name
                         && (tr.expected_total_bytes.is_none()
-                            || tr.expected_total_bytes == s.total_bytes
-                            || s.total_bytes == Some(tr.observed_bytes))
+                            || (tr.expected_total_bytes.is_some_and(|b| b > 0)
+                                && tr.expected_total_bytes == s.total_bytes)
+                            || (tr.observed_bytes > 0 && s.total_bytes == Some(tr.observed_bytes)))
                 }
             })
             .collect();
@@ -1249,7 +1250,7 @@ impl DataMovementEngine {
         } else if unique_corr_paths.len() > 1 {
             return ResolvedSourceMatch {
                 source_path: None,
-                source_sha256: tr.dest_sha256.clone(),
+                source_sha256: None,
                 candidate_sources: unique_corr_paths,
                 sensitivity_provenance: tr.sensitivity_provenance.clone(),
                 relationship_basis: "ambiguous".to_string(),
@@ -1264,7 +1265,7 @@ impl DataMovementEngine {
         };
         ResolvedSourceMatch {
             source_path: None,
-            source_sha256: tr.dest_sha256.clone(),
+            source_sha256: None,
             candidate_sources: Vec::new(),
             sensitivity_provenance: tr.sensitivity_provenance.clone(),
             relationship_basis: basis,
@@ -1815,6 +1816,9 @@ fn watch_volume_loop(
                 break;
             }
             if returned == 0 {
+                DataMovementEngine::global().record_coverage_gap(format!(
+                    "ReadDirectoryChangesW buffer overflow on {dir_path}; some file events may be dropped"
+                ));
                 continue;
             }
             let mut offset = 0usize;
@@ -1824,11 +1828,20 @@ fn watch_volume_loop(
                 }
                 let info = &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION);
                 let name_bytes = info.FileNameLength as usize;
-                let name_words = name_bytes / 2;
                 let name_ptr = info.FileName.as_ptr();
+                let name_offset = name_ptr as usize - buf.as_ptr() as usize;
+                if name_offset.saturating_add(name_bytes) > returned as usize {
+                    DataMovementEngine::global().record_coverage_gap(format!(
+                        "ReadDirectoryChangesW truncated entry on {dir_path}"
+                    ));
+                    break;
+                }
+                let name_words = name_bytes / 2;
                 let rel_name =
                     String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_words));
-                let full_path = format!(r"{drive_root}\{rel_name}");
+                let root_trimmed = drive_root.trim_end_matches('\\');
+                let rel_trimmed = rel_name.trim_start_matches('\\');
+                let full_path = format!(r"{root_trimmed}\{rel_trimmed}");
                 let now_ms = Utc::now().timestamp_millis();
                 let current_window_id = window_id_ref.read().map(|w| w.clone()).unwrap_or_default();
                 let window_id = current_window_id.as_str();
@@ -1914,7 +1927,11 @@ fn watch_volume_loop(
                 if info.NextEntryOffset == 0 {
                     break;
                 }
-                offset += info.NextEntryOffset as usize;
+                let next_offset = offset.saturating_add(info.NextEntryOffset as usize);
+                if next_offset <= offset || next_offset >= returned as usize {
+                    break;
+                }
+                offset = next_offset;
             }
         }
         let _ = CloseHandle(handle);

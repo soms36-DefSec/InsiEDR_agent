@@ -902,11 +902,21 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
         let ts_iso = fio
             .timestamp
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        // A removable drive or a network share.
+        let proc_name_hint = insiedr_core::core::session::ProcessRegistry::global()
+            .lock()
+            .ok()
+            .and_then(|reg| reg.resolve_at(fio.pid, ts_ms).map(|inst| inst.image_path.clone()));
+        // Classify removable USB, network/UNC shares, mapped drives, Bluetooth, cloud-sync staging, and archive staging.
         let leaves_pc = fio.file_path.starts_with(r"\\")
             || usb_monitor
                 .resolve_path_to_usb(&fio.file_path, Some(&ts_iso))
-                .is_some();
+                .is_some()
+            || insiedr_core::collectors::data_movement::classify_non_usb_destination_with(
+                &fio.file_path,
+                proc_name_hint.as_deref(),
+                insiedr_core::collectors::data_movement::resolve_mapped_drive_unc,
+            )
+            .is_some();
         let op_mapped = match (leaves_pc, fio.op) {
             (true, insiedr_core::etw::types::EtwFileOp::Create) => {
                 DataMovementOp::DestinationCreate
@@ -919,8 +929,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
                 DataMovementOp::DestinationDelete
             }
             (true, insiedr_core::etw::types::EtwFileOp::Close) => DataMovementOp::DestinationClose,
-            (false, insiedr_core::etw::types::EtwFileOp::Read)
-            | (false, insiedr_core::etw::types::EtwFileOp::Create) => DataMovementOp::SourceRead,
+            (false, insiedr_core::etw::types::EtwFileOp::Read) => DataMovementOp::SourceRead,
             _ => continue,
         };
         DataMovementEngine::global().ingest(
@@ -933,7 +942,7 @@ fn collect_cycle(ctx: &CycleContext, inv_mem_due: bool) {
                 new_path: None,
                 file_key: (fio.file_key != 0).then_some(fio.file_key),
                 pid: Some(fio.pid),
-                process_name_hint: None,
+                process_name_hint: proc_name_hint,
                 bytes_delta: fio.io_size,
                 total_bytes: None,
                 sha256: None,
