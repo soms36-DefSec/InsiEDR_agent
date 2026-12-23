@@ -5,7 +5,7 @@
 //! WTS session ID across concurrent Console + RDP sessions and across 180s window boundaries,
 //! never substituting the active console user for RDP or background service writes.
 
-use crate::etw::types::EtwProcessStart;
+use crate::etw::types::{EtwProcessDetails, EtwProcessStart};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -499,6 +499,25 @@ pub struct ProcessInstance {
     pub stop_unix_ms: Option<i64>,
 }
 
+impl ProcessInstance {
+    /// Fills in what the kernel's own record of the start knows better.
+    fn complete(&mut self, details: &EtwProcessDetails) {
+        if self.command_line.is_empty() {
+            self.command_line = details.command_line.clone();
+        }
+        // A token that could be read says the same as the record. Everything else was a guess.
+        if self.attribution_confidence != "token_exact" {
+            let sid = &details.user_sid;
+            let (sid, name) = resolve_sid_bytes_to_account(sid.as_ptr().cast(), sid.len());
+            if sid.is_some() {
+                self.user_sid = sid;
+                self.user_name = name.or_else(|| self.user_name.take());
+                self.attribution_confidence = "kernel_event".to_string();
+            }
+        }
+    }
+}
+
 pub fn compute_process_guid(
     boot_id: &str,
     pid: u32,
@@ -542,6 +561,8 @@ pub struct ProcessRegistry {
     boot_id: String,
     by_guid: HashMap<String, ProcessInstance>,
     by_pid: HashMap<u32, Vec<String>>,
+    /// Records of starts that are not known here yet.
+    early_details: HashMap<u32, EtwProcessDetails>,
 }
 
 static GLOBAL_PROCESS_REGISTRY: OnceLock<Arc<Mutex<ProcessRegistry>>> = OnceLock::new();
@@ -552,6 +573,7 @@ impl ProcessRegistry {
             boot_id: boot_id.into(),
             by_guid: HashMap::new(),
             by_pid: HashMap::new(),
+            early_details: HashMap::new(),
         }
     }
 
@@ -719,7 +741,7 @@ impl ProcessRegistry {
         } else {
             "unknown".to_string()
         };
-        self.record_start(
+        let mut started = self.record_start(
             ps.pid,
             ps.parent_pid,
             ps.image_name.clone(),
@@ -730,7 +752,38 @@ impl ProcessRegistry {
             ident.session_id,
             ident.session_type,
             &confidence,
-        )
+        );
+        if let Some(details) = self.early_details.remove(&ps.pid) {
+            self.add_details(&details);
+            if let Some(completed) = self.by_guid.get(&started.process_guid) {
+                started = completed.clone();
+            }
+        }
+        started
+    }
+
+    /// Completes a start with the kernel's own record of it. The two come from different trace sessions,
+    /// so either can be first.
+    pub fn add_details(&mut self, details: &EtwProcessDetails) {
+        let at = details.timestamp.timestamp_millis();
+        let distance = |p: &ProcessInstance| (p.start_unix_ms - at).abs();
+        let guid = self
+            .by_pid
+            .get(&details.pid)
+            .into_iter()
+            .flatten()
+            .filter_map(|guid| self.by_guid.get(guid))
+            .filter(|p| distance(p) < 1_000)
+            .min_by_key(|p| distance(p))
+            .map(|p| p.process_guid.clone());
+        match guid.and_then(|guid| self.by_guid.get_mut(&guid)) {
+            Some(started) => started.complete(details),
+            None => {
+                self.early_details
+                    .retain(|_, d| at - d.timestamp.timestamp_millis() < 10_000);
+                self.early_details.insert(details.pid, details.clone());
+            }
+        }
     }
 
     pub fn record_stop(&mut self, pid: u32, stop_unix_ms: i64) {
@@ -1266,6 +1319,27 @@ mod tests {
         assert_eq!(other.session_id, Some(9));
         assert_eq!(other.user_name, None);
         assert_eq!(other.attribution_confidence, "unknown");
+
+        // The kernel's own record names the account and the command line, before or after the start.
+        let mut details = EtwProcessDetails {
+            pid: 4_000_000_004,
+            user_sid: vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0], // SYSTEM
+            command_line: "route print".into(),
+            timestamp: start.timestamp,
+        };
+        reg.add_details(&details);
+        let late = reg.resolve_at(4_000_000_004, 2_000).unwrap();
+        assert_eq!(late.command_line, "route print");
+        assert_eq!(late.user_sid.as_deref(), Some("S-1-5-18"));
+        assert!(late.user_name.is_some());
+        assert_eq!(late.attribution_confidence, "kernel_event");
+
+        start.pid = 4_000_000_008;
+        details.pid = start.pid;
+        reg.add_details(&details);
+        let early = reg.ingest_etw_start(&start);
+        assert_eq!(early.command_line, "route print");
+        assert_eq!(early.user_sid.as_deref(), Some("S-1-5-18"));
     }
 
     #[test]

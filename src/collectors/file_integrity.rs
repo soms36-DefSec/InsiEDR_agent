@@ -2,19 +2,36 @@ use super::Collector;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::time::Instant;
 use uuid::Uuid;
 
-/// Hashes of the previous scan and when it ran (Unix ms).
-type FimBaseline = Option<(HashMap<String, String>, i64)>;
+/// Files watched on one PC, all profiles together.
+const MAX_WATCHED_FILES: usize = 20_000;
+/// Only the start of a file is hashed.
+const HASH_SCOPE: u64 = 1024 * 1024;
+/// OFFLINE | RECALL_ON_DATA_ACCESS: reading such a file would download it from the cloud.
+const CLOUD_ONLY: u32 = 0x1000 | 0x0040_0000;
 
-const MAX_TRACKED_FILES: usize = 500;
+/// What the previous scan saw of a file.
+struct Seen {
+    len: u64,
+    written: u64,
+    hash: Option<String>,
+}
 
-static PREV_FIM_HASHES: OnceLock<Mutex<FimBaseline>> = OnceLock::new();
+struct Baseline {
+    files: HashMap<PathBuf, Seen>,
+    scanned_ms: i64,
+    complete: bool,
+}
+
+static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
 
 /// A file's own time if it falls between two scans, otherwise the scan time.
 fn change_time(
@@ -29,8 +46,52 @@ fn change_time(
         .unwrap_or_else(|| now.to_string())
 }
 
-fn prev_fim() -> &'static Mutex<FimBaseline> {
-    PREV_FIM_HASHES.get_or_init(|| Mutex::new(None))
+/// The Documents folder of every user profile.
+fn document_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let docs = PathBuf::from(&user_profile).join("Documents");
+        if docs.exists() {
+            folders.push(docs);
+        }
+    }
+    if let Ok(entries) = fs::read_dir("C:\\Users") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if !name.starts_with("default") && name != "public" && name != "all users" {
+                    let docs = p.join("Documents");
+                    if docs.exists() && !folders.contains(&docs) {
+                        folders.push(docs);
+                    }
+                }
+            }
+        }
+    }
+    folders
+}
+
+/// Adds the files below `folders`, upper levels first. Links are not followed. Returns false if there
+/// are more than `MAX_WATCHED_FILES`.
+fn list_files(folders: Vec<PathBuf>, files: &mut Vec<(PathBuf, fs::Metadata)>) -> bool {
+    let mut open = VecDeque::from(folders);
+    while let Some(folder) = open.pop_front() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                open.push_back(entry.path());
+            } else if meta.is_file() {
+                if files.len() >= MAX_WATCHED_FILES {
+                    return false;
+                }
+                files.push((entry.path(), meta));
+            }
+        }
+    }
+    true
 }
 
 pub struct FileIntegrityCollector;
@@ -40,181 +101,147 @@ impl FileIntegrityCollector {
         Self
     }
 
-    fn hash_file(path: &PathBuf) -> Option<String> {
-        if let Ok(mut file) = fs::File::open(path) {
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            let mut bytes_read_total = 0;
-            while let Ok(n) = file.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..n]);
-                bytes_read_total += n;
-                if bytes_read_total >= 1024 * 1024 {
-                    break;
-                }
+    fn hash_file(path: &Path) -> Option<String> {
+        let mut hasher = Sha256::new();
+        let mut start = fs::File::open(path).ok()?.take(HASH_SCOPE);
+        let mut buffer = [0u8; 65536];
+        loop {
+            match start.read(&mut buffer).ok()? {
+                0 => return Some(format!("{:x}", hasher.finalize())),
+                n => hasher.update(&buffer[..n]),
             }
-            Some(format!("{:x}", hasher.finalize()))
-        } else {
-            None
         }
     }
-}
 
-impl Default for FileIntegrityCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    /// Compares the hosts file and all files below `folders` with the previous scan. The first scan only
+    /// records what exists.
+    fn scan(
+        &self,
+        baseline: &Mutex<Option<Baseline>>,
+        hosts: &Path,
+        folders: Vec<PathBuf>,
+    ) -> CollectorResult {
+        let scan_start = chrono::Utc::now();
+        let now = scan_start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-impl Collector for FileIntegrityCollector {
-    fn id(&self) -> crate::collectors::CollectorId {
-        crate::collectors::CollectorId::FileIntegrityMonitor
-    }
+        // These feed counters whose meaning the server's model knows: the hosts file and the first 20
+        // entries of up to 4 Documents folders.
+        let mut audited: Vec<PathBuf> = folders
+            .iter()
+            .take(4)
+            .flat_map(|f| fs::read_dir(f).into_iter().flatten().flatten().take(20))
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        let mut files = Vec::new();
+        if let Ok(meta) = fs::metadata(hosts) {
+            audited.push(hosts.to_path_buf());
+            files.push((hosts.to_path_buf(), meta));
+        }
+        let complete = list_files(folders, &mut files);
 
-    fn collect(&self) -> CollectorResult {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let first = guard.is_none();
+        let (mut old, previous_ms, was_complete) = match guard.take() {
+            Some(b) => (b.files, b.scanned_ms, b.complete),
+            None => (HashMap::new(), 0, false),
+        };
+
+        let hashing = Instant::now();
         let mut integrity_events = Vec::new();
-        let mut curr_hashes: HashMap<String, String> = HashMap::new();
-
-        // 1. Audit critical system network configuration file (hosts)
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let hosts_path = PathBuf::from(&sys_root).join("System32\\drivers\\etc\\hosts");
-        if hosts_path.exists() {
-            if let Some(hash) = Self::hash_file(&hosts_path) {
-                let path_str = hosts_path.to_string_lossy().to_string();
-                curr_hashes.insert(path_str.clone(), hash.clone());
-                integrity_events.push(json!({
-                    "event_id": Uuid::new_v4().to_string(),
-                    "path": path_str,
-                    "sha256": hash,
-                    "target_type": "critical_system_file",
-                    "op": "AUDIT"
-                }));
-            }
-        }
-
-        // 2. Audit user document paths across all user profiles
-        let mut target_dirs = Vec::new();
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            let docs = PathBuf::from(&user_profile).join("Documents");
-            if docs.exists() {
-                target_dirs.push(docs);
-            }
-        }
-        if let Ok(entries) = fs::read_dir("C:\\Users") {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if !name.starts_with("default") && name != "public" && name != "all users" {
-                        let docs = p.join("Documents");
-                        if docs.exists() && !target_dirs.contains(&docs) {
-                            target_dirs.push(docs);
-                        }
-                    }
-                }
-            }
-        }
-
-        for dir in target_dirs.into_iter().take(4) {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten().take(20) {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Some(hash) = Self::hash_file(&path) {
-                            let path_str = path.to_string_lossy().to_string();
-                            curr_hashes.insert(path_str.clone(), hash.clone());
-                            integrity_events.push(json!({
-                                "event_id": Uuid::new_v4().to_string(),
-                                "path": path_str,
-                                "sha256": hash,
-                                "target_type": "user_document",
-                                "op": "AUDIT"
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Diff against previous FIM baseline to emit real MODIFIED/CREATED/DELETED events cleanly
         let (mut modified_cnt, mut added_cnt, mut deleted_cnt) = (0usize, 0usize, 0usize);
-        if let Ok(mut lock) = prev_fim().lock() {
-            if let Some((ref prev, previous_ms)) = *lock {
-                // The listing covers only some files. One that left it, or is locked by
-                // another program, still exists and was not deleted.
-                for (path, old_hash) in prev {
-                    if !curr_hashes.contains_key(path)
-                        && curr_hashes.len() < MAX_TRACKED_FILES
-                        && Path::new(path).exists()
-                    {
-                        let hash = Self::hash_file(&PathBuf::from(path))
-                            .unwrap_or_else(|| old_hash.clone());
-                        curr_hashes.insert(path.clone(), hash);
-                    }
-                }
-                for (path, hash) in &curr_hashes {
-                    match prev.get(path) {
-                        None => {
-                            let created = fs::metadata(path).and_then(|m| m.created());
-                            // An older file that only now entered the listing is not new.
-                            if created.as_ref().is_ok_and(|t| {
-                                chrono::DateTime::<chrono::Utc>::from(*t).timestamp_millis()
-                                    < previous_ms - 1_000
-                            }) {
-                                continue;
-                            }
-                            added_cnt += 1;
-                            integrity_events.push(json!({
-                                "event_id": Uuid::new_v4().to_string(),
-                                "path": path,
-                                "sha256": hash,
-                                "op": "CREATED",
-                                "event_time": change_time(created, previous_ms, &now),
-                                "observed_at": now,
-                            }));
-                        }
-                        Some(old_hash) if old_hash != hash => {
-                            modified_cnt += 1;
-                            integrity_events.push(json!({
-                                "event_id": Uuid::new_v4().to_string(),
-                                "path": path,
-                                "old_sha256": old_hash,
-                                "sha256": hash,
-                                "op": "MODIFIED",
-                                "event_time": change_time(
-                                    fs::metadata(path).and_then(|m| m.modified()),
-                                    previous_ms,
-                                    &now,
-                                ),
-                                "observed_at": now,
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
-                for path in prev.keys() {
-                    if !curr_hashes.contains_key(path) && !Path::new(path).exists() {
-                        deleted_cnt += 1;
+        let mut current = HashMap::with_capacity(files.len());
+        for (path, meta) in files {
+            let (len, written) = (meta.len(), meta.last_write_time());
+            let before = old.remove(&path);
+            let same = before
+                .as_ref()
+                .is_some_and(|b| (b.len, b.written) == (len, written));
+            let mut hash = before
+                .as_ref()
+                .filter(|_| same)
+                .and_then(|b| b.hash.clone());
+            // Known files are hashed little by little, so that a later change can name the old content.
+            let seconds = if first || same { 2 } else { 20 };
+            if hash.is_none()
+                && meta.file_attributes() & CLOUD_ONLY == 0
+                && hashing.elapsed().as_secs() < seconds
+            {
+                hash = Self::hash_file(&path);
+            }
+            match &before {
+                _ if first => {}
+                None => {
+                    let created = meta.created();
+                    // After an incomplete listing, an older file may only now have come into view.
+                    let older = created.as_ref().is_ok_and(|t| {
+                        chrono::DateTime::<chrono::Utc>::from(*t).timestamp_millis()
+                            < previous_ms - 1_000
+                    });
+                    if was_complete || !older {
+                        added_cnt += 1;
                         integrity_events.push(json!({
                             "event_id": Uuid::new_v4().to_string(),
-                            "path": path,
-                            "op": "DELETED",
+                            "path": path.to_string_lossy(),
+                            "sha256": hash,
+                            "size": len,
+                            "op": "CREATED",
+                            "event_time": change_time(created, previous_ms, &now),
                             "observed_at": now,
                         }));
                     }
                 }
+                // Saved again without a change is no modification. Beyond the hashed part only the time tells.
+                Some(b)
+                    if !same
+                        && (b.len != len
+                            || b.hash != hash
+                            || hash.is_none()
+                            || len > HASH_SCOPE) =>
+                {
+                    modified_cnt += 1;
+                    integrity_events.push(json!({
+                        "event_id": Uuid::new_v4().to_string(),
+                        "path": path.to_string_lossy(),
+                        "old_sha256": b.hash,
+                        "sha256": hash,
+                        "size": len,
+                        "op": "MODIFIED",
+                        "event_time": change_time(meta.modified(), previous_ms, &now),
+                        "observed_at": now,
+                    }));
+                }
+                _ => {}
             }
-            *lock = Some((curr_hashes.clone(), chrono::Utc::now().timestamp_millis()));
+            current.insert(path, Seen { len, written, hash });
         }
+        for (path, seen) in old {
+            // A file the listing did not reach still exists and was not deleted.
+            if path.exists() {
+                current.insert(path, seen);
+                continue;
+            }
+            deleted_cnt += 1;
+            integrity_events.push(json!({
+                "event_id": Uuid::new_v4().to_string(),
+                "path": path.to_string_lossy(),
+                "op": "DELETED",
+                "observed_at": now,
+            }));
+        }
+        let watched = current.len();
+        *guard = Some(Baseline {
+            files: current,
+            scanned_ms: scan_start.timestamp_millis(),
+            complete,
+        });
+        drop(guard);
 
-        let audited_count = curr_hashes.len();
+        let audited_count = audited.len();
         let file_entropy: Option<f64> = if audited_count > 0 {
             let mut ext_counts: HashMap<String, usize> = HashMap::new();
-            for p in curr_hashes.keys() {
-                let ext = Path::new(p)
+            for p in &audited {
+                let ext = p
                     .extension()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_ascii_lowercase())
@@ -244,18 +271,38 @@ impl Collector for FileIntegrityCollector {
                 "files_modified": modified_cnt,
                 "files_added": added_cnt,
                 "files_deleted": deleted_cnt,
+                "files_watched": watched,
+                "watch_complete": complete,
                 "integrity_events": integrity_events,
                 "event_count": audited_count,
                 "hash_scope": "first_1_mib",
                 "monitor_active": true,
             }),
             QualityFlags {
-                exact: true,
-                partial: false,
+                exact: complete,
+                partial: !complete,
                 elevated: false,
                 heuristic: false,
             },
         )
+    }
+}
+
+impl Default for FileIntegrityCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Collector for FileIntegrityCollector {
+    fn id(&self) -> crate::collectors::CollectorId {
+        crate::collectors::CollectorId::FileIntegrityMonitor
+    }
+
+    fn collect(&self) -> CollectorResult {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let hosts = PathBuf::from(sys_root).join("System32\\drivers\\etc\\hosts");
+        self.scan(&BASELINE, &hosts, document_folders())
     }
 }
 
@@ -270,5 +317,54 @@ mod tests {
         assert_eq!(res.name, "file-integrity-monitor");
         assert!(res.success);
         assert!(res.metrics.get("files_modified").is_some());
+    }
+
+    #[test]
+    fn every_change_below_a_folder_is_reported_once() {
+        let base = std::env::temp_dir().join(format!("insiedr-fim-{}", Uuid::new_v4()));
+        let (root, outside) = (base.join("Documents"), base.join("outside"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for i in 0..30 {
+            fs::write(root.join(format!("old {i:02}.txt")), "old").unwrap();
+        }
+        fs::write(outside.join("moved.txt"), "moved").unwrap();
+        let baseline = Mutex::new(None);
+        let scan = || {
+            let metrics = FileIntegrityCollector::new()
+                .scan(&baseline, Path::new("no hosts file"), vec![root.clone()])
+                .metrics;
+            assert_eq!(metrics["file_access_count"], 20.0);
+            let mut seen: Vec<String> = metrics["integrity_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let path = Path::new(e["path"].as_str().unwrap());
+                    let name = path.strip_prefix(&root).unwrap().display();
+                    format!("{} {name}", e["op"].as_str().unwrap())
+                })
+                .collect();
+            seen.sort();
+            seen
+        };
+        assert!(scan().is_empty());
+
+        fs::write(root.join("sub").join("new.txt"), "new").unwrap();
+        fs::write(root.join("old 29.txt"), "longer").unwrap();
+        fs::write(root.join("old 28.txt"), "old").unwrap(); // saved without a change
+        fs::remove_file(root.join("old 27.txt")).unwrap();
+        fs::rename(outside.join("moved.txt"), root.join("moved.txt")).unwrap();
+        assert_eq!(
+            scan(),
+            [
+                "CREATED moved.txt",
+                r"CREATED sub\new.txt",
+                "DELETED old 27.txt",
+                "MODIFIED old 29.txt",
+            ]
+        );
+        assert!(scan().is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 }

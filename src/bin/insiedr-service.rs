@@ -1531,7 +1531,6 @@ async fn run_sensor_runtime(
                                                 if let Some((verified_sid, verified_user)) = verify_broker_session(&server, &val, "keystrokes") {
                                                     if let Some(pairs_val) = val.get("pairs").and_then(|p| p.as_array()) {
                                                         let backspace_count = val.get("backspace_count").and_then(|b| b.as_u64()).unwrap_or(0) as u32;
-                                                        let total_keys = val.get("total_keys").and_then(|t| t.as_u64()).unwrap_or(0) as u32;
 
                                                         let mut pairs = Vec::new();
                                                         for item in pairs_val {
@@ -1543,7 +1542,11 @@ async fn run_sensor_runtime(
                                                                 }
                                                             }
                                                         }
-                                                        if !pairs.is_empty() {
+                                                        let total_keys = val
+                                                            .get("total_keys")
+                                                            .and_then(|t| t.as_u64())
+                                                            .unwrap_or(pairs.len() as u64) as u32;
+                                                        if !pairs.is_empty() || total_keys > 0 {
                                                             println!(
                                                                 "[Broker-IPC] Ingested {} keystroke pairs from verified session {} for user '{}' (backspaces: {}, total_keys: {})",
                                                                 pairs.len(), verified_sid, verified_user, backspace_count, total_keys

@@ -299,7 +299,7 @@ fn main() {
                                 (Vec::new(), 0, 0)
                             }
                         };
-                        if !pairs.is_empty() {
+                        if !pairs.is_empty() || total_keys > 0 {
                             let pair_count = pairs.len();
                             let payload = serde_json::json!({
                                 "source": "insiedr-broker-keystrokes",

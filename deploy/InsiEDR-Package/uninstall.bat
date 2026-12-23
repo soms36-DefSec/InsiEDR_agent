@@ -43,6 +43,8 @@ reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v "InsiEDR" /f 
 
 taskkill /F /IM insiedr-service.exe >nul 2>&1
 taskkill /F /IM insiedr-broker.exe >nul 2>&1
+:: A killed service leaves its trace sessions running.
+for %%S in (InsiEDR-Kernel-Trace InsiEDR-Process-Trace InsiEDR-File-Trace) do logman stop %%S -ets >nul 2>&1
 taskkill /F /IM insiedr-watchdog.exe >nul 2>&1
 taskkill /F /IM insiedr-updater.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul

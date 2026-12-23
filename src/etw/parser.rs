@@ -1,9 +1,10 @@
 use crate::etw::types::{
-    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
-    EtwProcessStart, EtwProcessStop,
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwLsassOpenProcess, EtwNetworkEvent,
+    EtwProcessDetails, EtwProcessStart, EtwProcessStop,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, HSTRING, PWSTR};
@@ -26,6 +27,10 @@ pub const KERNEL_FILE_GUID: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c25
 pub const KERNEL_AUDIT_API_CALLS_GUID: GUID =
     GUID::from_u128(0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
 pub const KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID: u16 = 5;
+pub const KERNEL_NETWORK_GUID: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
+/// Process records of a system logger, defined by the WMI class `Process` instead of a manifest.
+pub const SYSTEM_LOGGER_PROCESS_GUID: GUID =
+    GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 
 static LSASS_PID_CACHE: OnceLock<Mutex<(u32, Instant)>> = OnceLock::new();
 
@@ -111,6 +116,9 @@ pub const DNS_QUERY_COMPLETED_EVENT_ID: u16 = 3008;
 /// at all (provider not delivering) versus events that arrive but cannot be decoded.
 pub static DNS_EVENTS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static DNS_EVENTS_UNPARSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Libraries loaded since the last reading. Every program loads dozens, and as events of their own they
+/// pushed out the program starts.
+pub static IMAGE_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum EtwPropertyValue {
@@ -239,6 +247,136 @@ fn kernel_path(path: &str) -> String {
     volume_to_drive(path, map)
 }
 
+fn event_time(rec: &EVENT_RECORD) -> DateTime<Utc> {
+    const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+    let ft = rec.EventHeader.TimeStamp;
+    if ft > UNIX_EPOCH_FILETIME {
+        let since_unix_100ns = ft - UNIX_EPOCH_FILETIME;
+        let secs = since_unix_100ns / 10_000_000;
+        let nsecs = ((since_unix_100ns % 10_000_000) * 100) as u32;
+        DateTime::<Utc>::from_timestamp(secs, nsecs).unwrap_or_else(Utc::now)
+    } else {
+        Utc::now()
+    }
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+fn utf16_at(data: &[u8], at: usize) -> Option<String> {
+    let text: Vec<u16> = data
+        .get(at..)?
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&text))
+}
+
+/// The Kernel-File events that carry a path, in the layout of 64-bit Windows 8 and later. Opens and new
+/// files: request, file object, thread, options, attributes, sharing, path. Deletes and renames: request,
+/// file object, file key, extra information, thread, information class, path.
+fn parse_file_event(
+    id: u16,
+    version: u8,
+    pid: u32,
+    data: &[u8],
+    timestamp: DateTime<Utc>,
+) -> Option<EtwFileIo> {
+    let (op, path_at) = match id {
+        30 => (EtwFileOp::Create, 32),
+        // Any open, most often for reading. Only 30 means a new file.
+        12 => (EtwFileOp::Read, 32),
+        27 => (EtwFileOp::Rename, 40),
+        26 => (EtwFileOp::Delete, 40),
+        _ => return None,
+    };
+    let path = utf16_at(data, path_at).filter(|path| version > 0 && !path.is_empty())?;
+    Some(EtwFileIo {
+        pid,
+        op,
+        file_path: kernel_path(&path),
+        file_key: if path_at == 40 { u64_at(data, 16)? } else { 0 },
+        file_object: u64_at(data, 8)?,
+        io_size: 0,
+        timestamp,
+    })
+}
+
+/// Kernel-Network events 12 and 28 (connect), 15 and 31 (accept), 13 and 29 (close), the second of each
+/// for IPv6. All begin with process id, size, remote address, local address, remote port and local port,
+/// the last four in network byte order.
+fn parse_connection(id: u16, data: &[u8], timestamp: DateTime<Utc>) -> Option<EtwNetworkEvent> {
+    let v6 = match id {
+        12 | 13 | 15 => false,
+        28 | 29 | 31 => true,
+        _ => return None,
+    };
+    let width = if v6 { 16 } else { 4 };
+    let address = |at: usize| -> Option<IpAddr> {
+        let raw = data.get(at..at + width)?;
+        Some(if v6 {
+            IpAddr::from(<[u8; 16]>::try_from(raw).ok()?)
+        } else {
+            IpAddr::from(<[u8; 4]>::try_from(raw).ok()?)
+        })
+    };
+    let port = |at: usize| -> Option<u16> {
+        Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    };
+    let ports = 8 + 2 * width;
+    let local = SocketAddr::new(address(8 + width)?, port(ports + 2)?);
+    Some(EtwNetworkEvent {
+        pid: u32_at(data, 0)?,
+        protocol: if v6 { "ipv6" } else { "ipv4" }.to_string(),
+        local_addr: local.to_string(),
+        remote_addr: address(8)?.to_string(),
+        remote_port: port(ports)?,
+        event_type: if matches!(id, 13 | 29) {
+            "connection_closed"
+        } else {
+            "connection_opened"
+        }
+        .to_string(),
+        timestamp,
+    })
+}
+
+/// Start records `Process_V3` and `Process_V4` as 64-bit Windows writes them: key (8 bytes), process id,
+/// parent, session, exit code, page table (8), flags (V4 only), account, program name, command line.
+fn parse_process_record(
+    version: u8,
+    data: &[u8],
+    timestamp: DateTime<Utc>,
+) -> Option<EtwProcessDetails> {
+    let mut at = match version {
+        0..=2 => return None,
+        3 => 32,
+        _ => 36,
+    };
+    // The account is 0, or two pointers followed by the SID.
+    let mut user_sid = Vec::new();
+    if u32_at(data, at)? == 0 {
+        at += 4;
+    } else {
+        let sid = data.get(at + 16..)?;
+        user_sid = sid.get(..8 + 4 * usize::from(*sid.get(1)?))?.to_vec();
+        at += 16 + user_sid.len();
+    }
+    at += data.get(at..)?.iter().position(|&b| b == 0)? + 1;
+    Some(EtwProcessDetails {
+        pid: u32_at(data, 8)?,
+        user_sid,
+        command_line: utf16_at(data, at)?,
+        timestamp,
+    })
+}
+
 pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent> {
     if record.is_null() {
         return None;
@@ -246,10 +384,40 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
     let rec = &*record;
     let provider_id = rec.EventHeader.ProviderId;
     let event_id = rec.EventHeader.EventDescriptor.Id;
+    let timestamp = event_time(rec);
 
+    if provider_id == KERNEL_PROCESS_GUID && event_id == 5 {
+        IMAGE_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    // Events with a fixed layout are read directly. The generic decoder below asks Windows for every single
+    // field, which is too slow for the tens of thousands of file events in a busy minute.
+    if [
+        KERNEL_NETWORK_GUID,
+        KERNEL_FILE_GUID,
+        SYSTEM_LOGGER_PROCESS_GUID,
+    ]
+    .contains(&provider_id)
+    {
+        if rec.UserData.is_null() {
+            return None;
+        }
+        let data =
+            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize);
+        let kind = rec.EventHeader.EventDescriptor;
+        return if provider_id == KERNEL_NETWORK_GUID {
+            parse_connection(event_id, data, timestamp).map(EtwEvent::NetworkEvent)
+        } else if provider_id == KERNEL_FILE_GUID {
+            let pid = rec.EventHeader.ProcessId;
+            parse_file_event(event_id, kind.Version, pid, data, timestamp).map(EtwEvent::FileIo)
+        } else if kind.Opcode == 1 {
+            parse_process_record(kind.Version, data, timestamp).map(EtwEvent::ProcessDetails)
+        } else {
+            None
+        };
+    }
     if provider_id != KERNEL_PROCESS_GUID
         && provider_id != DNS_CLIENT_GUID
-        && provider_id != KERNEL_FILE_GUID
         && provider_id != KERNEL_AUDIT_API_CALLS_GUID
     {
         return None;
@@ -279,11 +447,6 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
 
     // One lookup raises several DNS-Client events. Only 3008 (query completed) has the result.
     if provider_id == DNS_CLIENT_GUID && event_id != 3008 {
-        return None;
-    }
-
-    // These file events carry no path, and nothing downstream can use them without one.
-    if provider_id == KERNEL_FILE_GUID && !matches!(event_id, 12 | 26 | 27 | 30) {
         return None;
     }
 
@@ -428,19 +591,6 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
         }
     }
 
-    let timestamp = {
-        const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
-        let ft = rec.EventHeader.TimeStamp;
-        if ft > UNIX_EPOCH_FILETIME {
-            let since_unix_100ns = ft - UNIX_EPOCH_FILETIME;
-            let secs = since_unix_100ns / 10_000_000;
-            let nsecs = ((since_unix_100ns % 10_000_000) * 100) as u32;
-            chrono::DateTime::<Utc>::from_timestamp(secs, nsecs).unwrap_or_else(Utc::now)
-        } else {
-            Utc::now()
-        }
-    };
-
     // Map according to Provider and Event ID
     if provider_id == KERNEL_PROCESS_GUID {
         match event_id {
@@ -496,29 +646,6 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
                     timestamp,
                 }))
             }
-            5 => {
-                // Image Load
-                let pid = map
-                    .get("ProcessID")
-                    .or_else(|| map.get("ProcessId"))
-                    .map(|v| v.as_u32())
-                    .unwrap_or(rec.EventHeader.ProcessId);
-                let file_name = map
-                    .get("FileName")
-                    .or_else(|| map.get("ImageName"))
-                    .map(|v| v.as_string())
-                    .unwrap_or_default();
-                let image_base = map.get("ImageBase").map(|v| v.as_u64()).unwrap_or(0);
-                let image_size = map.get("ImageSize").map(|v| v.as_u64()).unwrap_or(0);
-
-                Some(EtwEvent::ImageLoad(EtwImageLoad {
-                    pid,
-                    file_name,
-                    image_base,
-                    image_size,
-                    timestamp,
-                }))
-            }
             _ => None,
         }
     } else if provider_id == DNS_CLIENT_GUID {
@@ -552,43 +679,6 @@ pub unsafe fn parse_event_record(record: *const EVENT_RECORD) -> Option<EtwEvent
             DNS_EVENTS_UNPARSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
         }
-    } else if provider_id == KERNEL_FILE_GUID {
-        let op = match event_id {
-            30 => EtwFileOp::Create,
-            // 12 is any open, most often for reading. Only 30 means a new file.
-            12 | 15 => EtwFileOp::Read,
-            16 => EtwFileOp::Write,
-            19 | 27 => EtwFileOp::Rename,
-            26 => EtwFileOp::Delete,
-            14 | 25 => EtwFileOp::Close,
-            _ => return None,
-        };
-        let pid = rec.EventHeader.ProcessId;
-        let file_path = map
-            .get("FileName")
-            .or_else(|| map.get("OpenPath"))
-            .or_else(|| map.get("FilePath"))
-            .map(|v| kernel_path(&v.as_string()))
-            .unwrap_or_default();
-        let file_key = map.get("FileKey").map(|v| v.as_u64()).unwrap_or(0);
-        let file_object = map.get("FileObject").map(|v| v.as_u64()).unwrap_or(0);
-        let io_size = map
-            .get("IoSize")
-            .or_else(|| map.get("TransferSize"))
-            .map(|v| v.as_u64())
-            .unwrap_or(0);
-        if file_path.is_empty() {
-            return None;
-        }
-        Some(EtwEvent::FileIo(EtwFileIo {
-            pid,
-            op,
-            file_path,
-            file_key,
-            file_object,
-            io_size,
-            timestamp,
-        }))
     } else if provider_id == KERNEL_AUDIT_API_CALLS_GUID
         && event_id == KERNEL_AUDIT_API_OPENPROCESS_EVENT_ID
     {
@@ -652,6 +742,7 @@ mod tests {
                 "microsoft-windows-kernel-audit-api-calls",
                 KERNEL_AUDIT_API_CALLS_GUID,
             ),
+            ("microsoft-windows-kernel-network", KERNEL_NETWORK_GUID),
         ] {
             let id = format!("{id:?}").to_lowercase();
             assert!(
@@ -697,6 +788,77 @@ mod tests {
             kernel_path(&format!(r"{device}\Windows")),
             format!(r"{letter}\Windows")
         );
+    }
+
+    #[test]
+    fn connections_and_process_records_are_decoded() {
+        let at = Utc::now();
+        // 203.0.113.9:443 from 10.0.0.5:50001, process 4200
+        let mut v4 = 4200u32.to_le_bytes().to_vec();
+        v4.extend([
+            0, 0, 0, 0, 203, 0, 113, 9, 10, 0, 0, 5, 0x01, 0xBB, 0xC3, 0x51,
+        ]);
+        let ev = parse_connection(12, &v4, at).unwrap();
+        assert_eq!((ev.pid, ev.remote_port), (4200, 443));
+        assert_eq!(ev.local_addr, "10.0.0.5:50001");
+        assert_eq!(ev.remote_addr, "203.0.113.9");
+        assert_eq!(ev.event_type, "connection_opened");
+        assert_eq!(
+            parse_connection(13, &v4, at).unwrap().event_type,
+            "connection_closed"
+        );
+        assert!(parse_connection(10, &v4, at).is_none()); // a packet
+        assert!(parse_connection(12, &v4[..18], at).is_none());
+        let mut v6 = 7u32.to_le_bytes().to_vec();
+        v6.extend([0u8; 4]);
+        v6.extend(std::net::Ipv6Addr::LOCALHOST.octets());
+        v6.extend(
+            "2001:db8::5"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        v6.extend([0, 53, 0, 80]);
+        let ev = parse_connection(31, &v6, at).unwrap();
+        assert_eq!(ev.local_addr, "[2001:db8::5]:80");
+        assert_eq!((ev.remote_addr.as_str(), ev.remote_port), ("::1", 53));
+
+        let file = |numbers: usize, path: &str| {
+            let mut r: Vec<u8> = (0..numbers as u8).collect();
+            r.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            r
+        };
+        let unc = r"\\srv\share\a.txt";
+        let ev = parse_file_event(30, 1, 9, &file(32, unc), at).unwrap();
+        assert_eq!(
+            (ev.pid, ev.op, ev.file_path.as_str()),
+            (9, EtwFileOp::Create, unc)
+        );
+        let ev = parse_file_event(26, 1, 9, &file(40, unc), at).unwrap();
+        assert_eq!((ev.op, ev.file_path.as_str()), (EtwFileOp::Delete, unc));
+        assert_eq!(ev.file_key.to_le_bytes(), [16, 17, 18, 19, 20, 21, 22, 23]);
+        assert!(parse_file_event(14, 1, 9, &file(32, unc), at).is_none()); // a close has no path
+        assert!(parse_file_event(12, 1, 9, &file(32, ""), at).is_none());
+
+        let record = |flags: usize, account: &[u8]| {
+            let mut r = vec![0xFFu8; 32 + flags];
+            r[8..12].copy_from_slice(&4711u32.to_le_bytes());
+            r.extend(account);
+            r.extend(b"net.exe\0");
+            r.extend("net use \u{fc}\0".encode_utf16().flat_map(u16::to_le_bytes));
+            r.extend([0, 0]); // package name
+            r
+        };
+        let sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let account = [&[9u8; 16][..], &sid[..]].concat();
+        for (version, flags) in [(3, 0), (4, 4)] {
+            let d = parse_process_record(version, &record(flags, &account), at).unwrap();
+            assert_eq!((d.pid, d.command_line.as_str()), (4711, "net use \u{fc}"));
+            assert_eq!(parse_sid_bytes(&d.user_sid).as_deref(), Some("S-1-5-18"));
+        }
+        let d = parse_process_record(4, &record(4, &[0; 4]), at).unwrap();
+        assert!(d.user_sid.is_empty() && d.command_line.starts_with("net use"));
+        assert!(parse_process_record(4, &[0; 20], at).is_none());
     }
 
     #[test]

@@ -119,8 +119,9 @@ impl KeystrokeState {
             });
 
         entry.backspace_count += backspace_count;
-        let count = pairs.len() as u32;
-        entry.total_keys += total_keys.max(count);
+        // A key can be pressed in one report and completed in the next, so a report may hold more pairs than
+        // keys. Taking the larger number counted such a key twice.
+        entry.total_keys += total_keys;
         entry.completed_pairs.extend(pairs);
         if entry.completed_pairs.len() > 2_000 {
             let excess = entry.completed_pairs.len() - 2_000;
@@ -674,6 +675,14 @@ mod tests {
         assert_eq!(active_res.metrics["policy_enabled"], true);
         assert_eq!(active_res.metrics["coverage_status"], "active");
         assert_eq!(active_res.metrics["dwell_sample_count"], 2);
+        assert_eq!(active_res.metrics["total_keys_sampled"], 10);
+
+        // A key pressed in one report and released in the next is one key.
+        ingest_broker_keystroke_telemetry(1, "alice".to_string(), vec![[80.0, 110.0]], 0, 2);
+        ingest_broker_keystroke_telemetry(1, "alice".to_string(), vec![[80.0, 110.0]], 0, 0);
+        let split = collector.collect().metrics;
+        assert_eq!(split["total_keys_sampled"], 2);
+        assert_eq!(split["dwell_sample_count"], 2);
 
         flag.store(false, Ordering::SeqCst);
         let disabled_res = collector.collect();

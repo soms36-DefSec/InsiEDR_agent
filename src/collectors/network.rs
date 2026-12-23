@@ -1,9 +1,10 @@
 use super::{Collector, CollectorId};
 use crate::core::session::ProcessRegistry;
+use crate::etw::types::EtwNetworkEvent;
 use crate::protocol::payload::{CollectorResult, QualityFlags};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -12,7 +13,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 
 const MAX_TCP_SAMPLE_ROWS: usize = 2000;
-const MAX_FLOW_EVENTS_PER_POLL: usize = 200;
+const MAX_FLOW_EVENTS_PER_POLL: usize = 10_000;
 const BEHAVIOR_STATE_TTL_SECS: i64 = 900;
 const BEHAVIOR_STATE_MAX_KEYS: usize = 2_000;
 
@@ -84,6 +85,8 @@ pub struct NetworkFlowTracker {
     initialized_flows: bool,
     active_flows: HashSet<FlowKey>,
     last_poll_ms: i64,
+    /// Openings and closings reported lately: when, and whether a poll found them.
+    reported: HashMap<String, (i64, bool)>,
     if_baselines: HashMap<(u32, u32), (u64, u64)>, // (InterfaceIndex, Type) -> 64-bit (in_octets, out_octets)
 }
 
@@ -106,7 +109,93 @@ fn flow_tracker() -> &'static Mutex<NetworkFlowTracker> {
     GLOBAL_FLOW_TRACKER.get_or_init(|| Mutex::new(NetworkFlowTracker::default()))
 }
 
+/// One opened or closed connection. `event_time` is known only if the kernel reported it.
+#[allow(clippy::too_many_arguments)]
+fn flow_event(
+    proc_reg: Option<&ProcessRegistry>,
+    action: &str,
+    family: &str,
+    local_addr: &str,
+    remote_addr: &str,
+    pid: u32,
+    seen_ms: i64,
+    event_time: Option<String>,
+    observed_at: &str,
+) -> serde_json::Value {
+    let p_info = proc_reg.and_then(|r| r.resolve_at(pid, seen_ms));
+    json!({
+        "event_id": Uuid::new_v4().to_string(),
+        "action": action,
+        "family": family,
+        "local_addr": local_addr,
+        "remote_addr": remote_addr,
+        "pid": (pid != 0).then_some(pid),
+        "process_name": p_info.as_ref().map(|p| p.process_name.clone()),
+        "process_guid": p_info.as_ref().map(|p| p.process_guid.clone()),
+        "user_name": p_info.as_ref().and_then(|p| p.user_name.clone()),
+        "session_id": p_info.as_ref().and_then(|p| p.session_id),
+        "event_time": event_time,
+        "observed_at": observed_at,
+    })
+}
+
 impl NetworkFlowTracker {
+    /// Adds what the kernel reported to the result of a poll. Its events carry the exact time and the
+    /// owning program, also for connections that came and went between two polls. A poll only adds what
+    /// the kernel did not report, and nothing is reported by both.
+    pub fn add_kernel_events(
+        &mut self,
+        diff: &mut NetworkDiffOutcome,
+        events: &[EtwNetworkEvent],
+        now_rfc: &str,
+        proc_reg: Option<&ProcessRegistry>,
+    ) {
+        let now_ms = self.last_poll_ms;
+        // One source can be a poll later than the other.
+        self.reported.retain(|_, (at, _)| now_ms - *at < 150_000);
+        let mut merged = Vec::new();
+        for ev in events {
+            let Ok(ip) = ev.remote_addr.parse::<IpAddr>() else {
+                continue;
+            };
+            let remote = SocketAddr::new(ip, ev.remote_port).to_string();
+            let key = format!("{} {} {remote}", ev.event_type, ev.local_addr);
+            if let Some((_, true)) = self.reported.insert(key, (now_ms, false)) {
+                continue;
+            }
+            let time = ev
+                .timestamp
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            merged.push(flow_event(
+                proc_reg,
+                &ev.event_type,
+                &ev.protocol,
+                &ev.local_addr,
+                &remote,
+                ev.pid,
+                ev.timestamp.timestamp_millis(),
+                Some(time),
+                now_rfc,
+            ));
+        }
+        for polled in std::mem::take(&mut diff.flow_events) {
+            let text = |key: &str| polled[key].as_str().unwrap_or_default().to_string();
+            let key = [text("action"), text("local_addr"), text("remote_addr")].join(" ");
+            if let std::collections::hash_map::Entry::Vacant(new) = self.reported.entry(key) {
+                new.insert((now_ms, true));
+                merged.push(polled);
+            }
+        }
+        let opened = merged
+            .iter()
+            .filter(|e| e["action"] == "connection_opened")
+            .count();
+        diff.connections_opened = opened as u64;
+        diff.connections_closed = (merged.len() - opened) as u64;
+        merged.truncate(MAX_FLOW_EVENTS_PER_POLL);
+        diff.flow_events = merged;
+    }
+
     pub fn update(
         &mut self,
         rows: &[TcpFlowRow],
@@ -136,20 +225,17 @@ impl NetworkFlowTracker {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let last_poll_ms = std::mem::replace(&mut self.last_poll_ms, now_ms);
         let build_flow_ev = |action: &str, k: &FlowKey, seen_ms: i64| {
-            let p_info = proc_reg.and_then(|r| r.resolve_at(k.pid, seen_ms));
-            json!({
-                "event_id": Uuid::new_v4().to_string(),
-                "action": action,
-                "family": k.family,
-                "local_addr": k.local_addr,
-                "remote_addr": k.remote_addr,
-                "pid": (k.pid != 0).then_some(k.pid),
-                "process_name": p_info.as_ref().map(|p| p.process_name.clone()),
-                "process_guid": p_info.as_ref().map(|p| p.process_guid.clone()),
-                "user_name": p_info.as_ref().and_then(|p| p.user_name.clone()),
-                "session_id": p_info.as_ref().and_then(|p| p.session_id),
-                "observed_at": now_rfc,
-            })
+            flow_event(
+                proc_reg,
+                action,
+                k.family,
+                &k.local_addr,
+                &k.remote_addr,
+                k.pid,
+                seen_ms,
+                None,
+                now_rfc,
+            )
         };
 
         if !self.initialized_flows {
@@ -280,7 +366,11 @@ impl NetworkCollector {
                     let proc_guard = ProcessRegistry::global().lock().ok();
                     let proc_ref = proc_guard.as_deref();
                     if let Ok(mut tr) = tracker.lock() {
-                        tr.update(&snap.rows, &if_counters, &now, proc_ref)
+                        let mut diff = tr.update(&snap.rows, &if_counters, &now, proc_ref);
+                        if etw_net_active {
+                            tr.add_kernel_events(&mut diff, &etw_net_events, &now, proc_ref);
+                        }
+                        diff
                     } else {
                         NetworkDiffOutcome::default()
                     }
@@ -320,7 +410,12 @@ impl NetworkCollector {
                     .to_string(),
                 );
                 feature_quality.insert("ipv6_connections".to_string(), "sampled".to_string());
-                feature_quality.insert("flow_lifecycle".to_string(), "poll_diff".to_string());
+                let flow_lifecycle = if etw_net_active {
+                    "etw_plus_poll_reconciled"
+                } else {
+                    "poll_diff"
+                };
+                feature_quality.insert("flow_lifecycle".to_string(), flow_lifecycle.to_string());
                 feature_quality.insert(
                     "interface_bytes".to_string(),
                     if if_ok { "delta" } else { "unavailable" }.to_string(),
@@ -341,7 +436,6 @@ impl NetworkCollector {
                     established_connections_count,
                     resolved_process_count,
                 ) = {
-                    use std::net::IpAddr;
                     let now_ts = chrono::Utc::now().timestamp();
                     let mut uniq_ips: HashSet<String> = HashSet::new();
                     let mut uniq_remote_ports: HashSet<u16> = HashSet::new();
@@ -496,6 +590,10 @@ impl NetworkCollector {
                     }
                     // Reconcile sub-interval ETW network events (deduplicated against polled snapshot)
                     for ev in &etw_net_events {
+                        // A connection counts when it opens, not once more when it closes.
+                        if ev.event_type != "connection_opened" {
+                            continue;
+                        }
                         if seen_etw_dedup.contains(&(
                             ev.pid,
                             ev.remote_addr.clone(),
@@ -649,7 +747,7 @@ impl NetworkCollector {
                     "ipv6_covered": ipv6_covered,
                     "etw_network_active": etw_net_active,
                     "etw_network_events_count": etw_net_count,
-                    "flow_lifecycle_covered": if etw_net_active { "etw_plus_poll_reconciled" } else { "poll_diff" },
+                    "flow_lifecycle_covered": flow_lifecycle,
                     "interface_bytes_covered": if_ok,
                     "flow_events": diff.flow_events,
                     "connections_sample": sample_json,
@@ -692,7 +790,7 @@ impl NetworkCollector {
                     metrics,
                     QualityFlags {
                         exact: !snap.truncated && if_ok,
-                        partial: true, // sub-interval ephemeral sockets closed between polls require Kernel-Network ETW
+                        partial: !etw_net_active, // a poll alone misses connections that open and close in between
                         elevated: true,
                         heuristic: heuristic_used,
                     },
@@ -1135,6 +1233,83 @@ mod tests {
         );
         assert!(poll(&waiting).is_empty());
         assert!(poll(&[]).is_empty());
+    }
+
+    #[test]
+    fn kernel_and_poll_report_each_connection_once() {
+        let row = |local: &str, pid, state| TcpFlowRow {
+            family: "ipv4",
+            local_addr: local.into(),
+            remote_addr: "203.0.113.9:443".into(),
+            pid,
+            state,
+        };
+        let kernel = |action: &str, local: &str| EtwNetworkEvent {
+            pid: 4200,
+            protocol: "ipv4".into(),
+            local_addr: local.into(),
+            remote_addr: "203.0.113.9".into(),
+            remote_port: 443,
+            event_type: action.into(),
+            timestamp: chrono::Utc::now(),
+        };
+        let mut tracker = NetworkFlowTracker::default();
+        let mut poll = |rows: &[TcpFlowRow], events: &[EtwNetworkEvent]| {
+            let mut diff = tracker.update(rows, &[], "t", None);
+            tracker.add_kernel_events(&mut diff, events, "t", None);
+            let mut seen: Vec<String> = diff
+                .flow_events
+                .iter()
+                .map(|e| {
+                    let by = if e["event_time"].is_string() {
+                        "kernel"
+                    } else {
+                        "poll"
+                    };
+                    let local = e["local_addr"].as_str().unwrap();
+                    format!("{by} {} {}", e["action"].as_str().unwrap(), &local[9..])
+                })
+                .collect();
+            seen.sort();
+            let total = diff.connections_opened + diff.connections_closed;
+            assert_eq!(total, seen.len() as u64);
+            seen
+        };
+        poll(&[], &[]);
+        // 1 stays open. 2 came and went, and is still listed without its owner. 3 left no trace in the
+        // table. 4 was seen by the poll, but its kernel event is still on the way.
+        let rows = [
+            row("10.0.0.5:1", 4200, 5),
+            row("10.0.0.5:2", 0, 11),
+            row("10.0.0.5:4", 4200, 5),
+        ];
+        let events = [
+            kernel("connection_opened", "10.0.0.5:1"),
+            kernel("connection_opened", "10.0.0.5:2"),
+            kernel("connection_closed", "10.0.0.5:2"),
+            kernel("connection_opened", "10.0.0.5:3"),
+            kernel("connection_closed", "10.0.0.5:3"),
+        ];
+        assert_eq!(
+            poll(&rows, &events),
+            [
+                "kernel connection_closed 2",
+                "kernel connection_closed 3",
+                "kernel connection_opened 1",
+                "kernel connection_opened 2",
+                "kernel connection_opened 3",
+                "poll connection_opened 4",
+            ]
+        );
+        let late = [
+            kernel("connection_opened", "10.0.0.5:4"),
+            kernel("connection_closed", "10.0.0.5:1"),
+        ];
+        assert_eq!(
+            poll(&rows[1..], &late),
+            ["kernel connection_closed 1"],
+            "the late event of 4 is no second connection"
+        );
     }
 
     #[test]

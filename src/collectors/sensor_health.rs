@@ -59,7 +59,7 @@ impl Collector for SensorHealthCollector {
                 "ioa_lagged_events": etw.ioa_lagged_events,
                 "dropped_process_starts": etw.dropped_process_starts,
                 "dropped_process_stops": etw.dropped_process_stops,
-                "dropped_image_loads": etw.dropped_image_loads,
+                "dropped_image_loads": 0, // counted at the source, so none can be dropped
                 "dropped_dns_queries": etw.dropped_dns_queries,
                 "dropped_file_ios": etw.dropped_file_ios,
                 "total_dropped_events": etw.total_dropped_events,

@@ -905,7 +905,10 @@ impl DataMovementEngine {
             }
 
             let mut count_attempt_now = false;
+            // A second report of the same creation is no second attempt.
+            let repeated = tr.attempted && ev.op == DataMovementOp::DestinationCreate;
             if !tr.attempt_counted_in_window
+                && !repeated
                 && matches!(
                     ev.op,
                     DataMovementOp::DestinationCreate
@@ -1352,7 +1355,15 @@ impl DataMovementEngine {
         Vec<String>,
     ) {
         if let Ok(mut st) = self.state.lock() {
-            let events = std::mem::take(&mut st.pending_events);
+            // The folder watcher is faster than the kernel, but only the kernel knows the process. An event
+            // without one waits for the kernel's report of the same file, at most until the next cycle.
+            let kernel = crate::etw::EtwCollectorHub::global().is_kernel_file_active();
+            let wait = chrono::Duration::seconds(if kernel { 90 } else { 0 });
+            let ready = (Utc::now() - wait).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let (events, waiting) = std::mem::take(&mut st.pending_events)
+                .into_iter()
+                .partition(|e| e.process_guid.is_some() || e.event_time <= ready);
+            st.pending_events = waiting;
             let metrics = std::mem::take(&mut st.window_metrics);
             let gaps = std::mem::take(&mut st.coverage_gaps);
             for tr in st.active_by_id.values_mut() {

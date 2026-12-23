@@ -82,7 +82,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
         }
         foreach ($i in 1..2) {
             & schtasks.exe /create /tn "$run-task-$i" /tr notepad.exe /sc once /st 23:59 /f | Out-Null; Did 'autostart' "$run-task-$i"
-            & sc.exe create "$run-service-$i" binPath= 'C:\Windows\System32\notepad.exe' start= demand | Out-Null; Did 'autostart' "$run-service-$i"
+            & sc.exe create "$run-service-$i" binPath= 'C:\Windows\System32\notepad.exe' start= auto | Out-Null; Did 'autostart' "$run-service-$i"
         }
         foreach ($i in 1..3) {
             $pipes += New-Object IO.Pipes.NamedPipeServerStream("msagent_$run-$i")
@@ -132,9 +132,9 @@ function Events([string]$type, [string]$action) { @($log[$type] | Where-Object {
 function Sum-Of($objects, [string]$name) { [int](($objects | ForEach-Object { [int]$_.$name } | Measure-Object -Sum).Sum) }
 function Seconds-Off($done, $event) { [Math]::Abs(([DateTime]::Parse($event.event_time).ToUniversalTime() - $done.At).TotalSeconds) }
 
-# $keyOf names the action an event belongs to, $wrongIn lists what is wrong in it. Programs are found by process id,
-# which Windows reuses, so only an event within $near seconds counts.
-function Compare-Log([string]$kind, $events, [scriptblock]$keyOf, [scriptblock]$wrongIn, [double]$near = 0) {
+# $keyOf names the action an event belongs to, $wrongIn lists what is wrong in it. A program without a command line
+# is found by its process id. Windows reuses those, so the time has to match as well.
+function Compare-Log([string]$kind, $events, [scriptblock]$keyOf, [scriptblock]$wrongIn, [string]$title = $kind) {
     $found = @{}
     foreach ($event in $events) {
         $key = & $keyOf $event
@@ -143,18 +143,20 @@ function Compare-Log([string]$kind, $events, [scriptblock]$keyOf, [scriptblock]$
         [void]$found["$key"].Add($event)
     }
     $done = @([Load]::Log | Where-Object Kind -eq $kind)
-    $once = 0; $repeated = 0; $missing = @{}; $wrong = @{}
+    $once = 0; $repeated = 0; $missing = @{}; $wrong = @{}; $names = @()
     foreach ($one in $done) {
-        $hits = @($found[$(if ($near) { "$($one.Pid)" } else { $one.Key })] | Where-Object { $_ -and (-not $near -or (Seconds-Off $one $_) -le $near) })
-        if ($hits.Count -eq 0) { $missing[$one.Phase]++; continue }
+        $hits = @($found[$one.Key] | Where-Object { $_ })
+        if (-not $hits) { $hits = @($found["pid $($one.Pid)"] | Where-Object { $_ -and (Seconds-Off $one $_) -lt 0.2 } | Select-Object -First 1) }
+        if ($hits.Count -eq 0) { $missing[$one.Phase]++; $names += $one.Key; continue }
         if ($hits.Count -eq 1) { $once++ } else { $repeated++ }
         foreach ($what in @(& $wrongIn $one $hits[0])) { if ($what) { $wrong[$what]++ } }
     }
-    $text = "${kind}: $($done.Count) done, $once reported once"
+    $text = "${title}: $($done.Count) done, $once reported once"
     if ($repeated) { $text += ", $repeated repeated" }
     foreach ($set in @(@('missing', $missing), @('wrong', $wrong))) {
         if ($set[1].Count) { $text += ", $($set[0]) " + (($set[1].GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ' ') }
     }
+    if ($names -and $names.Count -le 4) { $text += " ($($names -join ', '))" }
     Report ($once -eq $done.Count -and $wrong.Count -eq 0) $text
 }
 $whoAndWhen = {
@@ -163,19 +165,27 @@ $whoAndWhen = {
     if ($event.user_name -ne $me) { 'user' }
     if ((Seconds-Off $one $event) -gt 2) { 'time' }
 }
-Compare-Log 'program' (Events 'process-watcher' 'process_start') { param($e) $e.pid } {
+Compare-Log 'program' (Events 'process-watcher' 'process_start') { param($e) if ($e.cmd -match "$run-\w+-\d+$") { $Matches[0] } else { "pid $($e.pid)" } } {
     param($one, $event)
+    if ($event.pid -ne $one.Pid) { 'pid' }
+    if ((Seconds-Off $one $event) -gt 2) { 'time' }
     if ($event.user_name -ne $me) { 'user' }
     if ($event.session_id -ne $session) { 'session' }
     if ($event.ppid -ne $PID) { 'parent' }
     if ($event.image_path -ne "$env:SystemRoot\System32\cmd.exe") { 'path' }
     if ($event.cmd -notlike "*$($one.Key)*") { 'command-line' }
-} 3
+}
 Compare-Log 'lookup' @(Events 'dns-monitor' | Where-Object query_type -eq 1) { param($e) $e.query_name } $whoAndWhen
 Compare-Log 'failed logon' (Events 'logon' 'logon_failure') { param($e) $e.user_name } { param($one, $event) if ((Seconds-Off $one $event) -gt 2) { 'time' } }
 Compare-Log 'connection' (Events 'network' 'connection_opened') { param($e) "$($e.local_addr)>$($e.remote_addr)" } $whoAndWhen
+Compare-Log 'connection' (Events 'network' 'connection_closed') { param($e) "$($e.local_addr)>$($e.remote_addr)" } $whoAndWhen 'connection end'
 foreach ($change in @(@('file created', 'created'), @('file changed', 'modified'), @('file deleted', 'deleted'))) {
-    Compare-Log $change[0] (Events 'file-integrity-monitor' $change[1]) { param($e) $e.path } { }
+    Compare-Log $change[0] (Events 'file-integrity-monitor' $change[1]) { param($e) $e.path } {
+        param($one, $event)
+        if ($event.op -eq 'DELETED') { return } # noticed at the next scan
+        if (-not $event.sha256) { 'hash' }
+        if ((Seconds-Off $one $event) -gt 2) { 'time' }
+    }
 }
 Compare-Log 'cloud file' @(Events 'data-movement' | Where-Object event_action -ne 'staged_for_sync') { param($e) $e.destination_path } { param($one, $event) if ($event.user_name -ne $me) { 'user' } }
 Compare-Log 'autostart' (Events 'persistence-monitor') { param($e) if ($e.target -match "$run-\w+-\d") { $Matches[0] } } { }
@@ -184,8 +194,9 @@ Compare-Log 'suspicious pipe' (Events 'named-pipe-monitor') { param($e) $e.pipe_
 $typed = @([Load]::Log | Where-Object Kind -eq 'key').Count
 $typing = @($records | Where-Object event_type -eq 'keystroke-biometrics' | ForEach-Object { $_.payload })
 $keys = Sum-Of $typing 'total_keys_sampled'
-$held = @($typing | ForEach-Object { $_.keystroke_timings } | ForEach-Object { $_[0] } | Where-Object { $_ -lt 55 -or $_ -gt 110 }).Count
-Report ($keys -eq $typed -and $held -eq 0) "typing: $typed keys, $keys reported, $held with a wrong hold time"
+$pairs = @($typing | ForEach-Object { $_.keystroke_timings })
+$held = @($pairs | Where-Object { $_[0] -lt 55 -or $_[0] -gt 110 }).Count
+Report ($keys -eq $typed -and $pairs.Count -eq $typed -and $held -eq 0) "typing: $typed keys, $keys reported with $($pairs.Count) timings, $held with a wrong hold time"
 $windows = @($records | Where-Object event_type -eq 'window-summary' | ForEach-Object { $_.payload })
 $copies = Sum-Of $windows.counters 'clipboard_changes'
 Report ($copies -ge $Rounds) "clipboard: $Rounds copies, $copies changes counted"

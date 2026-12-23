@@ -3,22 +3,167 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use tokio::sync::broadcast;
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-    CONTROLTRACE_HANDLE, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
 };
 
 use crate::etw::parser::{
     parse_event_record, DNS_CLIENT_GUID, KERNEL_AUDIT_API_CALLS_GUID, KERNEL_FILE_GUID,
-    KERNEL_PROCESS_GUID,
+    KERNEL_NETWORK_GUID, KERNEL_PROCESS_GUID,
 };
 use crate::etw::types::EtwEvent;
 
 const SESSION_NAME_W: PCWSTR = windows::core::w!("InsiEDR-Kernel-Trace");
+/// Only a system logger reports the command line and the account of every new program.
+const PROCESS_SESSION_NAME_W: PCWSTR = windows::core::w!("InsiEDR-Process-Trace");
+/// Files are opened by the thousand. In a session of their own they cannot push out other events.
+const FILE_SESSION_NAME_W: PCWSTR = windows::core::w!("InsiEDR-File-Trace");
+
+/// Settings of a real-time session, followed by room for its name.
+fn trace_properties(system_logger: bool) -> Vec<u8> {
+    let size =
+        std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 2 * (260 * std::mem::size_of::<u16>());
+    let mut buffer = vec![0u8; size];
+    let props = buffer.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    unsafe {
+        (*props).Wnode.BufferSize = size as u32;
+        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*props).Wnode.ClientContext = 1; // QPC timestamp
+        (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        if system_logger {
+            (*props).Wnode.Guid = GUID::from_u128(0x5b0c6f0e_3a52_4f0b_9d3e_6a1f2c7d8e94);
+            (*props).LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
+            (*props).EnableFlags = EVENT_TRACE_FLAG_PROCESS;
+        }
+        // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
+        // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
+        (*props).BufferSize = 64;
+        (*props).MinimumBuffers = 32;
+        (*props).MaximumBuffers = 256;
+        (*props).FlushTimer = 1; // seconds; the shortest delay ETW offers
+        (*props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    }
+    buffer
+}
+
+fn stop_trace(session: CONTROLTRACE_HANDLE, name: PCWSTR) {
+    let mut props = trace_properties(false);
+    unsafe {
+        let _ = ControlTraceW(
+            session,
+            name,
+            props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+}
+
+/// Starts a session. One left behind by a crash is stopped first.
+fn start_trace(name: PCWSTR, system_logger: bool) -> Result<CONTROLTRACE_HANDLE, String> {
+    let mut session = CONTROLTRACE_HANDLE::default();
+    let mut start = || {
+        let mut props = trace_properties(system_logger);
+        let props = props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+        unsafe { StartTraceW(&mut session, name, props) }
+    };
+    let mut status = start();
+    if status == ERROR_ALREADY_EXISTS {
+        info!("Existing ETW trace session found; stopping prior session...");
+        stop_trace(CONTROLTRACE_HANDLE::default(), name);
+        status = start();
+    }
+    if status.0 != 0 {
+        return Err(format!(
+            "StartTraceW failed with Win32 error code: {status:?}"
+        ));
+    }
+    Ok(session)
+}
+
+/// Reads a session on a thread of its own until the session is stopped.
+fn read_trace(
+    name: PCWSTR,
+    tx: &broadcast::Sender<EtwEvent>,
+    is_running: Arc<AtomicBool>,
+) -> Result<(PROCESSTRACE_HANDLE, JoinHandle<()>), String> {
+    let tx_raw = Box::into_raw(Box::new(tx.clone()));
+    let mut logfile = EVENT_TRACE_LOGFILEW::default();
+    logfile.LoggerName = windows::core::PWSTR(name.as_ptr() as *mut u16);
+    logfile.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(etw_event_callback);
+    logfile.Context = tx_raw as *mut core::ffi::c_void;
+
+    let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+    if trace_handle.Value == 0 || trace_handle.Value == !0 {
+        drop(unsafe { Box::from_raw(tx_raw) });
+        return Err("OpenTraceW returned invalid trace handle".to_string());
+    }
+
+    let tx_raw_addr = tx_raw as usize;
+    let thread = std::thread::Builder::new()
+        .name("insiedr-etw-pump".to_string())
+        .spawn(move || {
+            debug!("ETW ProcessTrace pump thread started");
+            let mut handles = [trace_handle];
+            let p_res = unsafe { ProcessTrace(&mut handles, None, None) };
+            debug!("ETW ProcessTrace pump thread terminated with status: {p_res:?}");
+            is_running.store(false, Ordering::SeqCst);
+            // Free the boxed sender when the trace loop exits
+            drop(unsafe { Box::from_raw(tx_raw_addr as *mut broadcast::Sender<EtwEvent>) });
+        })
+        .map_err(|e| format!("Failed to spawn ETW pump thread: {e}"))?;
+    Ok((trace_handle, thread))
+}
+
+/// A session beside the main one.
+struct SideTrace {
+    name: PCWSTR,
+    session: CONTROLTRACE_HANDLE,
+    reader: PROCESSTRACE_HANDLE,
+    thread: JoinHandle<()>,
+}
+
+impl SideTrace {
+    /// Reads file events, or else the process records of a system logger.
+    fn start(
+        name: PCWSTR,
+        file_events: bool,
+        tx: &broadcast::Sender<EtwEvent>,
+    ) -> Result<Self, String> {
+        let session = start_trace(name, !file_events)?;
+        if file_events {
+            // Only events with a path (Create | DeletePath | RenamePath | CreateNewFile)
+            let status =
+                unsafe { EnableTraceEx2(session, &KERNEL_FILE_GUID, 1, 4, 0x1C80, 0, 0, None) };
+            if status.0 != 0 {
+                stop_trace(session, name);
+                return Err(format!("EnableTraceEx2 returned {status:?}"));
+            }
+        }
+        let (reader, thread) =
+            read_trace(name, tx, Arc::default()).inspect_err(|_| stop_trace(session, name))?;
+        Ok(Self {
+            name,
+            session,
+            reader,
+            thread,
+        })
+    }
+
+    fn stop(self) {
+        stop_trace(self.session, self.name);
+        let _ = unsafe { CloseTrace(self.reader) };
+        let _ = self.thread.join();
+    }
+}
 
 pub struct EtwSession {
     session_handle: CONTROLTRACE_HANDLE,
@@ -28,7 +173,10 @@ pub struct EtwSession {
     dns_client_active: Arc<AtomicBool>,
     kernel_file_active: Arc<AtomicBool>,
     kernel_audit_api_active: Arc<AtomicBool>,
+    kernel_network_active: bool,
     worker_handle: Option<JoinHandle<()>>,
+    process_log: Option<SideTrace>,
+    file_trace: Option<SideTrace>,
     event_tx: broadcast::Sender<EtwEvent>,
 }
 
@@ -40,77 +188,15 @@ impl EtwSession {
         // File activity comes in bursts; a small channel would lose process starts with it.
         let (tx, _) = broadcast::channel(16_384);
 
-        // 1. Prepare EVENT_TRACE_PROPERTIES buffer
-        // Size must accommodate properties + 2 * MAX_PATH * sizeof(u16)
-        let buffer_size =
-            std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 2 * (260 * std::mem::size_of::<u16>());
-        let mut prop_buffer = vec![0u8; buffer_size];
-        let p_props = prop_buffer.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-
-        unsafe {
-            (*p_props).Wnode.BufferSize = buffer_size as u32;
-            (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-            (*p_props).Wnode.ClientContext = 1; // QPC timestamp
-            (*p_props).FlushTimer = 1; // seconds; the shortest delay ETW offers
-            (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-            // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
-            // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
-            (*p_props).BufferSize = 64;
-            (*p_props).MinimumBuffers = 32;
-            (*p_props).MaximumBuffers = 256;
-            (*p_props).FlushTimer = 1;
-            (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-            (*p_props).LogFileNameOffset = 0;
-        }
-
-        let mut session_handle = CONTROLTRACE_HANDLE::default();
-
-        // Try starting trace session
-        let mut status = unsafe { StartTraceW(&mut session_handle, SESSION_NAME_W, p_props) };
-
-        // If session already exists from previous crash, stop it first and retry
-        if status == ERROR_ALREADY_EXISTS {
-            info!("Existing ETW trace session found; stopping prior session...");
-            unsafe {
-                let _ = ControlTraceW(
-                    CONTROLTRACE_HANDLE::default(),
-                    SESSION_NAME_W,
-                    p_props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            // Re-initialize buffer
-            unsafe {
-                (*p_props).Wnode.ClientContext = 1;
-                (*p_props).FlushTimer = 1;
-                (*p_props).Wnode.BufferSize = buffer_size as u32;
-                (*p_props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-                (*p_props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-                // Larger buffers so bursts of file events do not make ETW discard events (DNS included)
-                // before the callback catches up. Sizes in KB: 64 KB x 32..256 buffers.
-                (*p_props).BufferSize = 64;
-                (*p_props).MinimumBuffers = 32;
-                (*p_props).MaximumBuffers = 256;
-                (*p_props).FlushTimer = 1;
-                (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-            }
-            status = unsafe { StartTraceW(&mut session_handle, SESSION_NAME_W, p_props) };
-        }
-
-        if status.0 != 0 {
-            return Err(format!(
-                "StartTraceW failed with Win32 error code: {:?}",
-                status
-            ));
-        }
-
+        let session_handle = start_trace(SESSION_NAME_W, false)?;
         info!(
             "ETW Kernel Session started successfully (Handle: {:?})",
             session_handle
         );
 
-        // 2. Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-File, Kernel-Audit-API-Calls
-        let (k_proc_ok, dns_ok, k_file_ok, k_audit_ok) = unsafe {
+        // Enable Providers: Kernel-Process (PROCESS | IMAGE = 0x50), DNS-Client, Kernel-Audit-API-Calls,
+        // Kernel-Network
+        let (k_proc_ok, dns_ok, k_audit_ok, k_net_ok) = unsafe {
             // Kernel-Process Provider (WINEVENT_KEYWORD_PROCESS=0x10 | WINEVENT_KEYWORD_IMAGE=0x40)
             let k_res = EnableTraceEx2(
                 session_handle,
@@ -137,14 +223,6 @@ impl EtwSession {
                 info!("Enabled Microsoft-Windows-DNS-Client ETW provider");
             }
 
-            // Kernel-File Provider: only events with a path (Create | DeletePath | RenamePath | CreateNewFile)
-            let f_res = EnableTraceEx2(session_handle, &KERNEL_FILE_GUID, 1, 4, 0x1C80, 0, 0, None);
-            if f_res.0 != 0 {
-                warn!("EnableTraceEx2 for Kernel-File returned: {:?}", f_res);
-            } else {
-                info!("Enabled Microsoft-Windows-Kernel-File ETW provider");
-            }
-
             // Kernel-Audit-API-Calls Provider: zero-SACL OpenProcess monitoring for LSASS protection
             let a_res = EnableTraceEx2(
                 session_handle,
@@ -164,73 +242,59 @@ impl EtwSession {
             } else {
                 info!("Enabled Microsoft-Windows-Kernel-Audit-API-Calls ETW provider");
             }
-            (k_res.0 == 0, d_res.0 == 0, f_res.0 == 0, a_res.0 == 0)
+
+            // Kernel-Network Provider (IPV4=0x10 | IPV6=0x20). It also reports every packet, so only
+            // connects, accepts and closes are let through. Laid out as EVENT_FILTER_EVENT_ID:
+            // FilterIn, number of events, events.
+            let ids: [u16; 8] = [1, 6, 12, 13, 15, 28, 29, 31];
+            let mut filter = EVENT_FILTER_DESCRIPTOR {
+                Ptr: ids.as_ptr() as u64,
+                Size: std::mem::size_of_val(&ids) as u32,
+                Type: EVENT_FILTER_TYPE_EVENT_ID,
+            };
+            let params = ENABLE_TRACE_PARAMETERS {
+                Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+                EnableFilterDesc: &mut filter,
+                FilterDescCount: 1,
+                ..Default::default()
+            };
+            let params: *const ENABLE_TRACE_PARAMETERS = &params;
+            let n_res = EnableTraceEx2(
+                session_handle,
+                &KERNEL_NETWORK_GUID,
+                1,
+                4,
+                0x30,
+                0,
+                0,
+                Some(params),
+            );
+            if n_res.0 != 0 {
+                warn!("EnableTraceEx2 for Kernel-Network returned: {:?}", n_res);
+            } else {
+                info!("Enabled Microsoft-Windows-Kernel-Network ETW provider");
+            }
+            (k_res.0 == 0, d_res.0 == 0, a_res.0 == 0, n_res.0 == 0)
         };
 
-        if !k_proc_ok && !dns_ok && !k_file_ok && !k_audit_ok {
-            unsafe {
-                let _ = ControlTraceW(
-                    session_handle,
-                    SESSION_NAME_W,
-                    p_props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
+        if !k_proc_ok && !dns_ok && !k_audit_ok {
+            stop_trace(session_handle, SESSION_NAME_W);
             return Err(
                 "No ETW providers could be enabled (elevation or Performance Log Users required)"
                     .to_string(),
             );
         }
 
-        // 3. Prepare OpenTraceW
-        let tx_box = Box::new(tx.clone());
-        let tx_raw = Box::into_raw(tx_box);
-
-        let mut logfile = EVENT_TRACE_LOGFILEW::default();
-        logfile.LoggerName = windows::core::PWSTR(SESSION_NAME_W.as_ptr() as *mut u16);
-        logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(etw_event_callback);
-        logfile.Context = tx_raw as *mut core::ffi::c_void;
-
-        let trace_handle = unsafe { OpenTraceW(&mut logfile) };
-        if trace_handle.Value == 0 || trace_handle.Value == !0 {
-            // Cleanup on failure
-            unsafe {
-                let _ = ControlTraceW(
-                    session_handle,
-                    SESSION_NAME_W,
-                    p_props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-                let _ = Box::from_raw(tx_raw);
-            }
-            return Err("OpenTraceW returned invalid trace handle".to_string());
-        }
-
         let is_running = Arc::new(AtomicBool::new(true));
-        let is_running_clone = is_running.clone();
+        let (trace_handle, worker_handle) = read_trace(SESSION_NAME_W, &tx, is_running.clone())
+            .inspect_err(|_| stop_trace(session_handle, SESSION_NAME_W))?;
 
-        let tx_raw_addr = tx_raw as usize;
-
-        // 4. Spawn background pump thread
-        let worker_handle = std::thread::Builder::new()
-            .name("insiedr-etw-pump".to_string())
-            .spawn(move || {
-                debug!("ETW ProcessTrace pump thread started");
-                let mut handles = [trace_handle];
-                let p_res = unsafe { ProcessTrace(&mut handles, None, None) };
-                debug!(
-                    "ETW ProcessTrace pump thread terminated with status: {:?}",
-                    p_res
-                );
-                is_running_clone.store(false, Ordering::SeqCst);
-                // Free the Boxed sender when trace loop exits
-                unsafe {
-                    let _ = Box::from_raw(tx_raw_addr as *mut broadcast::Sender<EtwEvent>);
-                }
-            })
-            .map_err(|e| format!("Failed to spawn ETW pump thread: {}", e))?;
+        let process_log = SideTrace::start(PROCESS_SESSION_NAME_W, false, &tx)
+            .inspect_err(|e| warn!("Programs that end at once will have no command line: {e}"))
+            .ok();
+        let file_trace = SideTrace::start(FILE_SESSION_NAME_W, true, &tx)
+            .inspect_err(|e| warn!("File activity will not be seen: {e}"))
+            .ok();
 
         Ok(Self {
             session_handle,
@@ -238,9 +302,12 @@ impl EtwSession {
             is_running,
             kernel_process_active: Arc::new(AtomicBool::new(k_proc_ok)),
             dns_client_active: Arc::new(AtomicBool::new(dns_ok)),
-            kernel_file_active: Arc::new(AtomicBool::new(k_file_ok)),
+            kernel_file_active: Arc::new(AtomicBool::new(file_trace.is_some())),
             kernel_audit_api_active: Arc::new(AtomicBool::new(k_audit_ok)),
+            kernel_network_active: k_net_ok,
             worker_handle: Some(worker_handle),
+            process_log,
+            file_trace,
             event_tx: tx,
         })
     }
@@ -257,6 +324,15 @@ impl EtwSession {
         self.kernel_audit_api_active.load(Ordering::SeqCst)
     }
 
+    pub fn is_kernel_network_active(&self) -> bool {
+        self.kernel_network_active
+    }
+
+    /// Whether command lines and accounts of new programs come from the kernel itself.
+    pub fn is_process_log_active(&self) -> bool {
+        self.process_log.is_some()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<EtwEvent> {
         self.event_tx.subscribe()
     }
@@ -270,25 +346,16 @@ impl EtwSession {
             return;
         }
 
-        let buffer_size =
-            std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 2 * (260 * std::mem::size_of::<u16>());
-        let mut prop_buffer = vec![0u8; buffer_size];
-        let p_props = prop_buffer.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-
-        unsafe {
-            (*p_props).Wnode.BufferSize = buffer_size as u32;
-            (*p_props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-            let _ = ControlTraceW(
-                self.session_handle,
-                SESSION_NAME_W,
-                p_props,
-                EVENT_TRACE_CONTROL_STOP,
-            );
-            let _ = CloseTrace(self.trace_handle);
-        }
-
+        stop_trace(self.session_handle, SESSION_NAME_W);
+        let _ = unsafe { CloseTrace(self.trace_handle) };
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
+        }
+        for side in [self.process_log.take(), self.file_trace.take()]
+            .into_iter()
+            .flatten()
+        {
+            side.stop();
         }
 
         info!("ETW Kernel Session stopped cleanly");
@@ -321,8 +388,12 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
             }
         }
         // Files are opened by the hundred thousand and only the hub reads those events. On the shared
-        // channel they pushed out process starts, so they go straight into the hub buffer.
-        if matches!(event, EtwEvent::FileIo(_)) {
+        // channel they pushed out process starts, so they go straight into the hub buffer. Nobody else
+        // reads the connections and process details either.
+        if matches!(
+            event,
+            EtwEvent::FileIo(_) | EtwEvent::NetworkEvent(_) | EtwEvent::ProcessDetails(_)
+        ) {
             crate::etw::hub::EtwCollectorHub::global().push_event(event);
             return;
         }

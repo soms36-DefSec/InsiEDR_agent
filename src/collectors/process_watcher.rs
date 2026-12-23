@@ -749,8 +749,18 @@ impl Collector for ProcessWatcherCollector {
         let proc_guard = ProcessRegistry::global().lock().ok();
 
         if etw_active {
-            let (mut starts, stops, images) = hub.drain_process_events();
+            let (mut starts, stops) = hub.drain_process_events();
+            let image_loads =
+                crate::etw::parser::IMAGE_LOADS.swap(0, std::sync::atomic::Ordering::Relaxed);
             for start in &mut starts {
+                let start_ms = start.timestamp.timestamp_millis();
+                let p_inst = proc_guard
+                    .as_deref()
+                    .and_then(|r| r.resolve_at(start.pid, start_ms));
+                // A program that ended at once could not be asked, but the kernel's own record has it.
+                if let Some(p) = p_inst.as_ref().filter(|_| start.command_line.is_empty()) {
+                    start.command_line = p.command_line.clone();
+                }
                 if redact_enabled && !start.command_line.is_empty() {
                     start.command_line = redact_command_line(&start.command_line);
                 }
@@ -767,10 +777,6 @@ impl Collector for ProcessWatcherCollector {
                     tunneling_count += 1;
                 }
 
-                let start_ms = start.timestamp.timestamp_millis();
-                let p_inst = proc_guard
-                    .as_deref()
-                    .and_then(|r| r.resolve_at(start.pid, start_ms));
                 let sid_ref = start
                     .user_sid
                     .as_deref()
@@ -842,7 +848,7 @@ impl Collector for ProcessWatcherCollector {
                     "etw_lifecycle_events": {
                         "started_count": starts.len(),
                         "stopped_count": stops.len(),
-                        "image_loads_count": images.len(),
+                        "image_loads_count": image_loads,
                     },
                     "lifecycle_details": {
                         "starts": starts,

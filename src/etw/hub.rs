@@ -9,8 +9,8 @@ use tokio::sync::broadcast;
 use crate::core::session::ProcessRegistry;
 use crate::etw::session::EtwSession;
 use crate::etw::types::{
-    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwImageLoad, EtwLsassOpenProcess,
-    EtwNetworkEvent, EtwProcessStart, EtwProcessStop,
+    EtwDnsQuery, EtwEvent, EtwFileIo, EtwFileOp, EtwLsassOpenProcess, EtwNetworkEvent,
+    EtwProcessStart, EtwProcessStop,
 };
 
 pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
@@ -19,7 +19,6 @@ pub const MAX_ETW_BUFFER_LEN: usize = 20_000;
 pub struct EtwBuffers {
     pub process_starts: Vec<EtwProcessStart>,
     pub process_stops: Vec<EtwProcessStop>,
-    pub image_loads: Vec<EtwImageLoad>,
     pub dns_queries: Vec<EtwDnsQuery>,
     pub network_events: Vec<EtwNetworkEvent>,
     pub file_ios: Vec<EtwFileIo>,
@@ -38,7 +37,6 @@ pub struct EtwHealthSnapshot {
     pub ioa_lagged_events: u64,
     pub dropped_process_starts: u64,
     pub dropped_process_stops: u64,
-    pub dropped_image_loads: u64,
     pub dropped_dns_queries: u64,
     pub dropped_file_ios: u64,
     pub total_dropped_events: u64,
@@ -54,11 +52,12 @@ pub struct EtwCollectorHub {
     dns_client_active: Arc<AtomicBool>,
     kernel_file_active: Arc<AtomicBool>,
     kernel_audit_api_active: Arc<AtomicBool>,
+    kernel_network_active: Arc<AtomicBool>,
+    process_log_active: Arc<AtomicBool>,
     hub_lagged_events: Arc<AtomicU64>,
     ioa_lagged_events: Arc<AtomicU64>,
     dropped_process_starts: Arc<AtomicU64>,
     dropped_process_stops: Arc<AtomicU64>,
-    dropped_image_loads: Arc<AtomicU64>,
     dropped_dns_queries: Arc<AtomicU64>,
     dropped_file_ios: Arc<AtomicU64>,
     last_event_unix_ms: Arc<AtomicI64>,
@@ -74,11 +73,12 @@ impl Clone for EtwCollectorHub {
             dns_client_active: self.dns_client_active.clone(),
             kernel_file_active: self.kernel_file_active.clone(),
             kernel_audit_api_active: self.kernel_audit_api_active.clone(),
+            kernel_network_active: self.kernel_network_active.clone(),
+            process_log_active: self.process_log_active.clone(),
             hub_lagged_events: self.hub_lagged_events.clone(),
             ioa_lagged_events: self.ioa_lagged_events.clone(),
             dropped_process_starts: self.dropped_process_starts.clone(),
             dropped_process_stops: self.dropped_process_stops.clone(),
-            dropped_image_loads: self.dropped_image_loads.clone(),
             dropped_dns_queries: self.dropped_dns_queries.clone(),
             dropped_file_ios: self.dropped_file_ios.clone(),
             last_event_unix_ms: self.last_event_unix_ms.clone(),
@@ -98,11 +98,12 @@ impl EtwCollectorHub {
             dns_client_active: Arc::new(AtomicBool::new(false)),
             kernel_file_active: Arc::new(AtomicBool::new(false)),
             kernel_audit_api_active: Arc::new(AtomicBool::new(false)),
+            kernel_network_active: Arc::new(AtomicBool::new(false)),
+            process_log_active: Arc::new(AtomicBool::new(false)),
             hub_lagged_events: Arc::new(AtomicU64::new(0)),
             ioa_lagged_events: Arc::new(AtomicU64::new(0)),
             dropped_process_starts: Arc::new(AtomicU64::new(0)),
             dropped_process_stops: Arc::new(AtomicU64::new(0)),
-            dropped_image_loads: Arc::new(AtomicU64::new(0)),
             dropped_dns_queries: Arc::new(AtomicU64::new(0)),
             dropped_file_ios: Arc::new(AtomicU64::new(0)),
             last_event_unix_ms: Arc::new(AtomicI64::new(0)),
@@ -145,6 +146,12 @@ impl EtwCollectorHub {
         self.kernel_audit_api_active.store(active, Ordering::SeqCst);
     }
 
+    /// `process_log`: command lines and accounts of new programs arrive as events of their own.
+    pub fn set_connection_and_process_log_status(&self, network: bool, process_log: bool) {
+        self.kernel_network_active.store(network, Ordering::SeqCst);
+        self.process_log_active.store(process_log, Ordering::SeqCst);
+    }
+
     fn set_gap_reason(&self, reason: String) {
         if let Ok(mut guard) = self.last_gap_reason.lock() {
             *guard = Some(reason);
@@ -163,6 +170,11 @@ impl EtwCollectorHub {
             EtwEvent::ProcessStop(ps) => {
                 if let Ok(mut reg) = ProcessRegistry::global().lock() {
                     reg.record_stop(ps.pid, ps.timestamp.timestamp_millis());
+                }
+            }
+            EtwEvent::ProcessDetails(details) => {
+                if let Ok(mut reg) = ProcessRegistry::global().lock() {
+                    reg.add_details(details);
                 }
             }
             _ => {}
@@ -185,14 +197,6 @@ impl EtwCollectorHub {
                         self.set_gap_reason("process_stops buffer capacity exceeded".to_string());
                     }
                 }
-                EtwEvent::ImageLoad(il) => {
-                    if buf.image_loads.len() < MAX_ETW_BUFFER_LEN {
-                        buf.image_loads.push(il);
-                    } else {
-                        self.dropped_image_loads.fetch_add(1, Ordering::Relaxed);
-                        self.set_gap_reason("image_loads buffer capacity exceeded".to_string());
-                    }
-                }
                 EtwEvent::DnsQuery(dq) => {
                     if buf.dns_queries.len() < MAX_ETW_BUFFER_LEN {
                         buf.dns_queries.push(dq);
@@ -204,8 +208,11 @@ impl EtwCollectorHub {
                 EtwEvent::NetworkEvent(ne) => {
                     if buf.network_events.len() < MAX_ETW_BUFFER_LEN {
                         buf.network_events.push(ne);
+                    } else {
+                        self.set_gap_reason("network_events buffer capacity exceeded".to_string());
                     }
                 }
+                EtwEvent::ProcessDetails(_) => {}
                 EtwEvent::FileIo(fio) => {
                     // Programs open the same files over and over. One open per process and file is enough to
                     // find the source of a copy, and half the buffer stays free for creates, renames and deletes.
@@ -290,14 +297,12 @@ impl EtwCollectorHub {
         let ioa_lag = self.ioa_lagged_events.load(Ordering::Relaxed);
         let dp_start = self.dropped_process_starts.load(Ordering::Relaxed);
         let dp_stop = self.dropped_process_stops.load(Ordering::Relaxed);
-        let dp_img = self.dropped_image_loads.load(Ordering::Relaxed);
         let dp_dns = self.dropped_dns_queries.load(Ordering::Relaxed);
         let dp_file = self.dropped_file_ios.load(Ordering::Relaxed);
         let total_dropped = hub_lag
             .saturating_add(ioa_lag)
             .saturating_add(dp_start)
             .saturating_add(dp_stop)
-            .saturating_add(dp_img)
             .saturating_add(dp_dns)
             .saturating_add(dp_file);
         let last_gap_reason = self.last_gap_reason.lock().ok().and_then(|g| g.clone());
@@ -310,7 +315,6 @@ impl EtwCollectorHub {
             ioa_lagged_events: ioa_lag,
             dropped_process_starts: dp_start,
             dropped_process_stops: dp_stop,
-            dropped_image_loads: dp_img,
             dropped_dns_queries: dp_dns,
             dropped_file_ios: dp_file,
             total_dropped_events: total_dropped,
@@ -325,14 +329,12 @@ impl EtwCollectorHub {
         let ioa_lag = self.ioa_lagged_events.swap(0, Ordering::Relaxed);
         let dp_start = self.dropped_process_starts.swap(0, Ordering::Relaxed);
         let dp_stop = self.dropped_process_stops.swap(0, Ordering::Relaxed);
-        let dp_img = self.dropped_image_loads.swap(0, Ordering::Relaxed);
         let dp_dns = self.dropped_dns_queries.swap(0, Ordering::Relaxed);
         let dp_file = self.dropped_file_ios.swap(0, Ordering::Relaxed);
         let total_dropped = hub_lag
             .saturating_add(ioa_lag)
             .saturating_add(dp_start)
             .saturating_add(dp_stop)
-            .saturating_add(dp_img)
             .saturating_add(dp_dns)
             .saturating_add(dp_file);
         let last_gap_reason = if total_dropped > 0 {
@@ -349,7 +351,6 @@ impl EtwCollectorHub {
             ioa_lagged_events: ioa_lag,
             dropped_process_starts: dp_start,
             dropped_process_stops: dp_stop,
-            dropped_image_loads: dp_img,
             dropped_dns_queries: dp_dns,
             dropped_file_ios: dp_file,
             total_dropped_events: total_dropped,
@@ -380,16 +381,20 @@ impl EtwCollectorHub {
             .expect("Failed to spawn ETW Hub thread");
     }
 
-    pub fn drain_process_events(
-        &self,
-    ) -> (Vec<EtwProcessStart>, Vec<EtwProcessStop>, Vec<EtwImageLoad>) {
+    pub fn drain_process_events(&self) -> (Vec<EtwProcessStart>, Vec<EtwProcessStop>) {
         if let Ok(mut buf) = self.buffers.lock() {
-            let starts = std::mem::take(&mut buf.process_starts);
+            // The command line of a new program follows up to a second later, so the newest starts wait
+            // for the next call.
+            let wait = i64::from(self.process_log_active.load(Ordering::SeqCst)) * 2;
+            let ready = Utc::now() - chrono::Duration::seconds(wait);
+            let (starts, newest) = std::mem::take(&mut buf.process_starts)
+                .into_iter()
+                .partition(|start| start.timestamp <= ready);
+            buf.process_starts = newest;
             let stops = std::mem::take(&mut buf.process_stops);
-            let images = std::mem::take(&mut buf.image_loads);
-            (starts, stops, images)
+            (starts, stops)
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new())
         }
     }
 
@@ -401,10 +406,8 @@ impl EtwCollectorHub {
         }
     }
 
-    /// shortcut: no network provider is enabled in `EtwSession::start`, so connections come from polling
-    /// alone. Return that provider's state here once one is enabled.
     pub fn is_network_etw_active(&self) -> bool {
-        false
+        self.is_active() && self.kernel_network_active.load(Ordering::SeqCst)
     }
 
     pub fn drain_network_events(&self) -> Vec<EtwNetworkEvent> {
@@ -443,9 +446,12 @@ pub fn initialize_etw() -> Option<EtwSession> {
             hub.start_consumer(rx);
             hub.set_provider_status(k_proc, dns, k_file);
             hub.set_kernel_audit_api_active(k_audit);
+            let network = session.is_kernel_network_active();
+            let process_log = session.is_process_log_active();
+            hub.set_connection_and_process_log_status(network, process_log);
             info!(
-                "ETW real-time streaming attached to Collector Hub (kernel_process={}, dns_client={}, kernel_file={}, kernel_audit_api={})",
-                k_proc, dns, k_file, k_audit
+                "ETW real-time streaming attached to Collector Hub (kernel_process={}, dns_client={}, kernel_file={}, kernel_audit_api={}, kernel_network={}, process_log={})",
+                k_proc, dns, k_file, k_audit, network, process_log
             );
             Some(session)
         }
@@ -490,7 +496,7 @@ mod tests {
         assert!(snap.coverage_gap);
         assert!(snap.last_event_at.is_some());
 
-        let (starts, _, _) = hub.drain_process_events();
+        let (starts, _) = hub.drain_process_events();
         assert_eq!(starts.len(), MAX_ETW_BUFFER_LEN);
 
         // Draining resets interval drop counters cleanly.

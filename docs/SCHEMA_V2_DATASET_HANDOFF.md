@@ -180,7 +180,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `active_connections_count` `` | `usize` | count | Total sampled TCP rows (incl. LISTEN). |
 | `` `ending_active_connections` `` | `usize` | count | Non-LISTEN TCP flows at poll end, without the closed ones that Windows still lists under PID 0 (`TIME_WAIT`). |
 | `` `listening_sockets_count` `` | `usize` | count | TCP rows with `state == 2` (`MIB_TCP_STATE_LISTEN`). |
-| `` `connections_opened` `` | `u64` | count | New flows since previous poll (`0` on first baseline poll), including those that opened and closed between the two polls. |
+| `` `connections_opened` `` | `u64` | count | New flows since previous poll (`0` on first baseline poll). With `flow_lifecycle_covered = "etw_plus_poll_reconciled"` it includes every connection the kernel reported, also those too short for a poll, so it is higher than in `"poll_diff"` records. |
 | `` `connections_closed` `` | `u64` | count | Closed flows since previous poll (`0` on first baseline poll). |
 | `` `external_connection_count` `` | `usize` | count | Rows with non-loopback/non-private/non-link-local/non-multicast/non-unspecified remote IP. |
 | `` `unique_remote_ip_count` `` | `usize` | count | Distinct non-unspecified remote IPs. |
@@ -196,9 +196,9 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `measurement_scope` `` | `String` | constant | `"sampled_ipv4_ipv6_flow_diff_and_if_deltas"`. |
 | `` `ipv6_covered` `` | `bool` | flag | `true` if the IPv6 table could be read. |
 | `` `beaconing_indicator` `` | `bool` | flag | One process opened at least 4 connections to the same external address and port at even intervals (variation below 0.2), none more than 15 minutes apart. A connection that only stays open does not count. |
-| `` `flow_lifecycle_covered` `` | `String` | constant | `"poll_diff"`. |
+| `` `flow_lifecycle_covered` `` | `String` | label | `"etw_plus_poll_reconciled"` while the kernel reports connections (`Microsoft-Windows-Kernel-Network`), otherwise `"poll_diff"`. |
 | `` `interface_bytes_covered` `` | `bool` | flag | `true` if `GetIfTable2` succeeded, else `false`. |
-| `` `flow_events` `` | `Vec<Object>` | events | Up to 200 per poll; stripped by `event_view`. Fields: `event_id`, `action` (`"connection_opened"`\|`"connection_closed"`), `family` (`"ipv4"`\|`"ipv6"`), `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at` (plus `local_ip`, `remote_ip`, `dest_port` after `event_view`). `pid` and the process fields are `null` for a connection that opened and closed between two polls, because Windows no longer names its process. |
+| `` `flow_events` `` | `Vec<Object>` | events | Up to 10,000 per poll; stripped by `event_view`. Fields: `event_id`, `event_time` (exact, only for connections the kernel reported), `action` (`"connection_opened"`\|`"connection_closed"`), `family` (`"ipv4"`\|`"ipv6"`), `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at` (plus `local_ip`, `remote_ip`, `dest_port` after `event_view`). `pid` and the process fields are `null` for a connection that only a poll saw after it had closed, because Windows no longer names its process then. |
 | `` `connections_sample` `` | `Vec<Object>` | inventory | Up to 2000 rows; stripped by `event_view`. Fields: `family`, `local_addr`, `remote_addr`, `pid`, `process_name`, `state` (`u32`). |
 
 ---
@@ -425,7 +425,7 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 | `` `cmd_redaction_enabled` `` | `bool` | flag | Effective `redact_command_lines` setting. |
 | `` `process_count` `` | `Option<usize>` | count | Live ToolHelp running process count (`Option<usize>` when ETW active — `null` if snapshot failed; `usize` in fallback; omitted in Protobuf if `0`/`null`). |
 | `` `etw_realtime_active` `` | `bool` | flag | `hub.is_kernel_process_active()`. |
-| `` `processes` `` | `Vec<Object>` | list | Stripped by `event_view`. **ETW start fields**: `event_id`, `event_time`, `action` (`"process_start"`), `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd` (redacted if enabled; empty if the process exited before it could be read, because the kernel's start event has no command line), `cmd_redacted` (`bool`), `user_sid`, `user_name`, `attribution_confidence` (`"token_exact"`\|`"wts_session"`\|`"etw_sid"`\|`"parent_process"` when the process had already exited and its user is taken from its parent\|`"unknown"`), `session_id`, `session_type`, `signature_status` (`"signed_valid"`\|`"unsigned_or_invalid"`\|`"unknown"`), `source` (`"etw-kernel-realtime"`). **Snapshot fields**: same minus `event_id`/`event_time`/`action`/`cmd_redacted`/`user_sid`, uses `command_line` instead of `cmd`, `source` = `"snapshot-baseline"`\|`"snapshot-fallback"`. |
+| `` `processes` `` | `Vec<Object>` | list | Stripped by `event_view`. **ETW start fields**: `event_id`, `event_time`, `action` (`"process_start"`), `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd` (redacted if enabled; for a process that ended before it could be asked, it comes from the kernel's own process record; empty only if the second trace session `InsiEDR-Process-Trace` could not start), `cmd_redacted` (`bool`), `user_sid`, `user_name`, `attribution_confidence` (`"token_exact"`\|`"kernel_event"` when the user comes from the kernel's own process record\|`"wts_session"`\|`"etw_sid"`\|`"parent_process"` when the process had already exited and its user is taken from its parent\|`"unknown"`), `session_id`, `session_type`, `signature_status` (`"signed_valid"`\|`"unsigned_or_invalid"`\|`"unknown"`), `source` (`"etw-kernel-realtime"`). **Snapshot fields**: same minus `event_id`/`event_time`/`action`/`cmd_redacted`/`user_sid`, uses `command_line` instead of `cmd`, `source` = `"snapshot-baseline"`\|`"snapshot-fallback"`. |
 | `` `etw_lifecycle_events` `` | `Object` | counts | **Present only when `etw_realtime_active == true`**: `{ "started_count": usize, "stopped_count": usize, "image_loads_count": usize }`. |
 | `` `lifecycle_details` `` | `Object` | lists | **Present only when `etw_realtime_active == true`**; stripped by `event_view`: `{ "starts": Vec<EtwProcessStart>, "stops": Vec<EtwProcessStop> }` (`EtwProcessStart`: `pid`, `parent_pid`, `image_name`, `command_line`, `user_sid`, `session_id`, `timestamp`; `EtwProcessStop`: `pid`, `exit_code`, `timestamp`). |
 
@@ -433,18 +433,21 @@ All 25 `CollectorId` variants from `src/collectors/mod.rs:104-160` are documente
 
 ### 4.14 `"file-integrity-monitor"` (`CollectorId::FileIntegrityMonitor`)
 - **Source**: `src/collectors/file_integrity.rs:72-253` | **Tier / Mode**: `Routine` / `Poll` | **Proto**: `FileEvent`
-- **`event_view` behavior**: Extracts `` `integrity_events` `` filtered to `op != "AUDIT"` (`CREATED`/`MODIFIED`/`DELETED`); strips `` `integrity_events` ``.
+- **`event_view` behavior**: Extracts `` `integrity_events` `` (`CREATED`/`MODIFIED`/`DELETED`); strips `` `integrity_events` ``.
+- **Coverage**: the hosts file and every file below the `Documents` folder of every user profile, subfolders included, up to 20,000 files. Links are not followed, and files that exist only in the cloud are not read.
 
 | JSON Key | Type | Units | Nullability / Availability / Semantics |
 |---|---|---|---|
-| `` `file_access_count` `` | `f64` | count | Audited files count (hosts + up to 20 Documents per up to 4 profiles, capped at 500 tracked). |
+| `` `file_access_count` `` | `f64` | count | Size of a fixed sample: hosts + the first 20 entries of up to 4 Documents folders. It does not grow with the coverage above, because the server's model knows it this way. |
+| `` `files_watched` `` | `usize` | count | Files compared in this scan. |
+| `` `watch_complete` `` | `bool` | flag | `false` if there were more than 20,000 files; then the upper folder levels are covered. |
 | `` `daily_unique_filename_count` `` | `f64` | count | Alias of `file_access_count`. |
 | `` `daily_new_filename_count` `` | `f64` | count | `files_added as f64` (`0.0` on first baseline poll). |
 | `` `daily_file_access_entropy` `` | `Option<f64>` | bits | Shannon entropy of file extensions (3 decimals); `null` if `audited_count == 0`. |
-| `` `files_modified` `` | `usize` | count | SHA-256 hash changes vs previous scan (`0` on first scan). |
-| `` `files_added` `` | `usize` | count | Newly created files since previous scan (`0` on first scan). |
+| `` `files_modified` `` | `usize` | count | Files whose size or content changed since the previous scan (`0` on first scan). Saving without a change does not count. |
+| `` `files_added` `` | `usize` | count | Files created in or moved into a watched folder since the previous scan (`0` on first scan). |
 | `` `files_deleted` `` | `usize` | count | Previously tracked files missing (`0` on first scan). |
-| `` `integrity_events` `` | `Vec<Object>` | events | Stripped by `event_view`. Fields: `event_id`, `path`, `op` (`"AUDIT"`\|`"CREATED"`\|`"MODIFIED"`\|`"DELETED"`), `sha256` (omitted on `DELETED`), `old_sha256` (only `MODIFIED`), `target_type` (only `AUDIT`), `event_time` (`CREATED`/`MODIFIED`), `observed_at` (`CREATED`/`MODIFIED`/`DELETED`). |
+| `` `integrity_events` `` | `Vec<Object>` | events | Stripped by `event_view`. Fields: `event_id`, `path`, `op` (`"CREATED"`\|`"MODIFIED"`\|`"DELETED"`), `sha256` and `size` (omitted on `DELETED`; `sha256` is `null` for a file that is locked or exists only in the cloud), `old_sha256` (only `MODIFIED`), `event_time` (`CREATED`/`MODIFIED`), `observed_at` (`CREATED`/`MODIFIED`/`DELETED`). |
 | `` `event_count` `` | `usize` | count | `audited_count`. |
 | `` `hash_scope` `` | `String` | constant | `"first_1_mib"`. |
 | `` `monitor_active` `` | `bool` | flag | Always `true`. |

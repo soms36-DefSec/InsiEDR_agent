@@ -20,15 +20,6 @@ pub struct EtwProcessStop {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EtwImageLoad {
-    pub pid: u32,
-    pub file_name: String,
-    pub image_base: u64,
-    pub image_size: u64,
-    pub timestamp: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EtwDnsQuery {
     pub pid: u32,
     pub query_name: String,
@@ -71,11 +62,25 @@ pub struct EtwLsassOpenProcess {
     pub timestamp: DateTime<Utc>,
 }
 
+/// The kernel's own record of a new program: command line and account, also of one that ended before
+/// anybody could ask for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtwProcessDetails {
+    pub pid: u32,
+    /// Binary SID, empty if the record has none.
+    pub user_sid: Vec<u8>,
+    pub command_line: String,
+    pub timestamp: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EtwNetworkEvent {
     pub pid: u32,
+    /// "ipv4" or "ipv6"
     pub protocol: String,
+    /// Address and port
     pub local_addr: String,
+    /// Address only
     pub remote_addr: String,
     pub remote_port: u16,
     #[serde(rename = "net_event_type")]
@@ -88,9 +93,9 @@ pub struct EtwNetworkEvent {
 pub enum EtwEvent {
     ProcessStart(EtwProcessStart),
     ProcessStop(EtwProcessStop),
-    ImageLoad(EtwImageLoad),
     DnsQuery(EtwDnsQuery),
     FileIo(EtwFileIo),
     LsassOpenProcess(EtwLsassOpenProcess),
     NetworkEvent(EtwNetworkEvent),
+    ProcessDetails(EtwProcessDetails),
 }
