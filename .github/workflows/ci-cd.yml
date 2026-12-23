@@ -129,9 +129,38 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable audit
 
+  stress:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$((rustc +stable --version).Split(' ')[1])" >> $env:GITHUB_OUTPUT
+      - name: Cache Cargo downloads and compiled outputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - run: cargo +stable build --release --locked --workspace
+      - name: Load the installed agent and compare its log with what really happened
+        shell: powershell
+        run: |
+          Copy-Item target/release/insiedr-*.exe, target/release/insiedr_amsi.dll deploy/InsiEDR-Package -Force
+          ./tests/ci/service_stress.ps1 -PackageDir (Resolve-Path deploy/InsiEDR-Package).Path
+
   release-notes:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [secrets, windows]
+    needs: [secrets, windows, stress]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
