@@ -157,6 +157,14 @@ unsafe fn try_enable_wmi_channel(
     Ok(())
 }
 
+fn decode_xml_entities(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let open_attr = format!("<{tag} ");
@@ -170,11 +178,11 @@ fn extract_tag(xml: &str, tag: &str) -> Option<String> {
         return None;
     };
     let end_rel = xml[start..].find(&close)?;
-    let v = xml[start..start + end_rel].trim();
+    let v = decode_xml_entities(xml[start..start + end_rel].trim());
     if v.is_empty() {
         None
     } else {
-        Some(v.to_string())
+        Some(v)
     }
 }
 
@@ -184,12 +192,20 @@ fn extract_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
     let gt = xml[i..].find('>')?;
     let slice = &xml[i..i + gt];
     let ak = format!("{attr}=");
-    let ai = slice.find(&ak)?;
+    let mut search_from = 0;
+    let ai = loop {
+        let pos = slice[search_from..].find(&ak)? + search_from;
+        let prev = slice[..pos].chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_whitespace()) {
+            break pos;
+        }
+        search_from = pos + ak.len();
+    };
     let rest = &slice[ai + ak.len()..];
     let q = rest.chars().next()?;
     let inner = &rest[1..];
     let end = inner.find(q)?;
-    Some(inner[..end].to_string())
+    Some(decode_xml_entities(&inner[..end]))
 }
 
 pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
@@ -198,10 +214,20 @@ pub fn parse_wmi_operational_event_xml(xml: &str) -> Option<WmiActivityEvent> {
     let event_time = extract_attr(xml, "TimeCreated", "SystemTime")
         .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     let user_name = extract_tag(xml, "User").or_else(|| extract_tag(xml, "UserName"));
-    let namespace = extract_tag(xml, "NamespaceName").or_else(|| extract_tag(xml, "Namespace"));
-    let operation = extract_tag(xml, "Operation").or_else(|| extract_tag(xml, "Query"));
-    let client_machine =
-        extract_tag(xml, "ClientMachine").or_else(|| extract_tag(xml, "MachineName"));
+    let namespace = extract_tag(xml, "NamespaceName")
+        .or_else(|| extract_tag(xml, "Namespace"));
+    let operation = extract_tag(xml, "Operation")
+        .or_else(|| extract_tag(xml, "Query"))
+        .or_else(|| {
+            extract_tag(xml, "ProviderName").map(|p| {
+                match extract_tag(xml, "ProviderPath") {
+                    Some(path) => format!("provider_start:{p} ({path})"),
+                    None => format!("provider_start:{p}"),
+                }
+            })
+        });
+    let client_machine = extract_tag(xml, "ClientMachine")
+        .or_else(|| extract_tag(xml, "MachineName"));
     // Windows writes this field of event 5861 in capitals.
     let consumer = extract_tag(xml, "CONSUMER")
         .or_else(|| extract_tag(xml, "Consumer"))
@@ -253,10 +279,11 @@ fn load_wmi_cursor(st: &mut WmiState, spooler: Option<&SqliteSpooler>) {
     if st.cursor_loaded {
         return;
     }
-    st.cursor_loaded = true;
     let Some(spool) = spooler else {
+        // Do not latch cursor_loaded when invoked without a spooler so later spooled calls resume cleanly.
         return;
     };
+    st.cursor_loaded = true;
     if let Ok(Some(cur)) = spool.load_cursor("wmi-activity", "WMI-Activity/Operational") {
         if let Ok(rid) = cur.cursor_value.parse::<u64>() {
             st.last_record_id = rid;
@@ -400,7 +427,10 @@ unsafe fn query_latest_wmi_record_id(api: WevtApi, chan_w: &[u16]) -> Option<u64
         }
         let _ = (api.close)(handle);
     } else {
-        latest = Some(0);
+        const ERROR_NO_MORE_ITEMS: u32 = 259;
+        if GetLastError() == ERROR_NO_MORE_ITEMS {
+            latest = Some(0);
+        }
     }
     let _ = (api.close)(h_res);
     latest
@@ -475,6 +505,13 @@ fn read_wmi_operational_events_with_spool(
         let mut gap_detected = false;
         let mut gap_reason = None;
         let mut log_reset = false;
+        // On a cold start with no saved cursor, anchor near the tail of the log so startup
+        // never replays thousands of ancient historical events as current-window bursts.
+        if last_rid == 0 {
+            if let Some(latest_any) = query_latest_wmi_record_id(api, &chan_w) {
+                last_rid = latest_any.saturating_sub(25);
+            }
+        }
 
         let xpath = if last_rid > 0 {
             format!(
@@ -564,6 +601,7 @@ impl Collector for WmiActivityCollector {
                         "channel": "Microsoft-Windows-WMI-Activity/Operational",
                         "coverage_status": "available",
                         "total_queries_captured": events.len(),
+                        "events_truncated": events.len() >= 500,
                         "lateral_movement_suspected": lateral,
                         "severity": if lateral { 85 } else { 0 },
                         "gap_detected": gap_detected,

@@ -113,7 +113,9 @@ fn get_bool(map: &Map<String, Value>, keys: &[&str]) -> bool {
 fn residual_json_bytes(map: &Map<String, Value>, consumed_keys: &[&str]) -> Vec<u8> {
     let mut residual = Map::new();
     for (k, v) in map {
-        if !consumed_keys.contains(&k.as_str()) {
+        // Always retain explicit JSON nulls so proto3 default values (0 / 0.0 / false)
+        // never overwrite unavailable or baseline-null telemetry metrics on decode.
+        if !consumed_keys.contains(&k.as_str()) || v.is_null() {
             residual.insert(k.clone(), v.clone());
         }
     }
@@ -132,12 +134,6 @@ fn merge_extra_json(obj: &mut Map<String, Value>, extra_json: &[u8]) {
         for (k, v) in extra {
             obj.insert(k, v);
         }
-    }
-}
-
-fn insert_non_empty(obj: &mut Map<String, Value>, key: &str, val: &str) {
-    if !val.is_empty() {
-        obj.insert(key.to_string(), Value::String(val.to_string()));
     }
 }
 
@@ -456,7 +452,7 @@ fn json_to_event_payload(
                     extra_json: residual_json_bytes(map, consumed),
                 });
             }
-            "keystroke-collector" | "keystroke" => {
+            "keystroke-biometrics" | "keystroke-collector" | "keystroke" => {
                 let mut timings = Vec::new();
                 if let Some(arr) = map.get("keystroke_timings").and_then(|v| v.as_array()) {
                     for pair in arr {
@@ -816,37 +812,38 @@ fn event_payload_to_json(payload: Option<&telemetry_event_proto::Payload>) -> Va
         }
         Some(telemetry_event_proto::Payload::Keystroke(k)) => {
             let mut obj = Map::new();
+            merge_extra_json(&mut obj, &k.extra_json);
             if k.session_id != 0 {
-                obj.insert("session_id".into(), Value::from(k.session_id));
+                obj.entry("session_id")
+                    .or_insert_with(|| Value::from(k.session_id));
             }
-            insert_non_empty(&mut obj, "username", &k.username);
+            if !k.username.is_empty() {
+                obj.entry("username")
+                    .or_insert_with(|| Value::String(k.username.clone()));
+            }
             let timings: Vec<Value> = k
                 .timings
                 .iter()
                 .map(|p| Value::Array(vec![Value::from(p.dwell_ms), Value::from(p.flight_ms)]))
                 .collect();
-            obj.insert("keystroke_timings".into(), Value::Array(timings));
-            obj.insert("backspace_count".into(), Value::from(k.backspace_count));
-            obj.insert(
-                "total_keys_sampled".into(),
-                Value::from(k.total_keys_sampled),
-            );
-            obj.insert(
-                "mean_dwell_time_ms".into(),
-                Value::from(k.mean_dwell_time_ms),
-            );
-            obj.insert("std_dwell_time_ms".into(), Value::from(k.std_dwell_time_ms));
-            obj.insert(
-                "mean_flight_time_ms".into(),
-                Value::from(k.mean_flight_time_ms),
-            );
-            obj.insert(
-                "std_flight_time_ms".into(),
-                Value::from(k.std_flight_time_ms),
-            );
-            obj.insert("typing_speed_cpm".into(), Value::from(k.typing_speed_cpm));
-            obj.insert("backspace_ratio".into(), Value::from(k.backspace_ratio));
-            merge_extra_json(&mut obj, &k.extra_json);
+            obj.entry("keystroke_timings")
+                .or_insert_with(|| Value::Array(timings));
+            obj.entry("backspace_count")
+                .or_insert_with(|| Value::from(k.backspace_count));
+            obj.entry("total_keys_sampled")
+                .or_insert_with(|| Value::from(k.total_keys_sampled));
+            obj.entry("mean_dwell_time_ms")
+                .or_insert_with(|| Value::from(k.mean_dwell_time_ms));
+            obj.entry("std_dwell_time_ms")
+                .or_insert_with(|| Value::from(k.std_dwell_time_ms));
+            obj.entry("mean_flight_time_ms")
+                .or_insert_with(|| Value::from(k.mean_flight_time_ms));
+            obj.entry("std_flight_time_ms")
+                .or_insert_with(|| Value::from(k.std_flight_time_ms));
+            obj.entry("typing_speed_cpm")
+                .or_insert_with(|| Value::from(k.typing_speed_cpm));
+            obj.entry("backspace_ratio")
+                .or_insert_with(|| Value::from(k.backspace_ratio));
             Value::Object(obj)
         }
         Some(telemetry_event_proto::Payload::Alert(a)) => {
