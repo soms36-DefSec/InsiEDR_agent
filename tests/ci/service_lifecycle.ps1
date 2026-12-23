@@ -149,7 +149,15 @@ try {
 # service starts in every signed-in session.
 $deadline = (Get-Date).AddSeconds(60)
 while (-not (Get-Process insiedr-broker -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-Check ($null -ne (Get-Process insiedr-broker -ErrorAction SilentlyContinue)) 'service starts the session helper'
+if (Get-Process insiedr-broker -ErrorAction SilentlyContinue) {
+    Pass 'service starts the session helper'
+} else {
+    # It is started only where a user is at the screen. Without one, the test does what the logon task does.
+    $why = "sessions: $((& cmd.exe /c 'quser 2>&1') -join ' / '); log: $((Select-String 'Broker' "$dataDir\logs\insiedr-service.log" | Select-Object -Last 4).Line -join ' / ')"
+    if ($why -match '\bActive\b') { Fail "service starts the session helper ($why)" }
+    else { Write-Host "::notice title=Service lifecycle::Nobody is signed in here, so the test starts the session helper ($why)" }
+    Start-Process (Join-Path $installDir 'insiedr-broker.exe') -WindowStyle Hidden
+}
 $cores = [Environment]::ProcessorCount
 $procId = Get-ServicePid
 $proc = Get-Process -Id $procId
