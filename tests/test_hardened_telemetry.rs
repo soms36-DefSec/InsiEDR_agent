@@ -1952,7 +1952,7 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
     use insiedr_core::collectors::browser_history::{
         classify_account_tenant, ingest_browser_extension_event, BrowserHistoryCollector,
     };
-    use insiedr_core::collectors::clipboard::ClipboardCollector;
+    use insiedr_core::collectors::clipboard::{ClipboardCollector, BROKER_STALE_AFTER_MS};
     use insiedr_core::collectors::data_movement::DataMovementCollector;
     use insiedr_core::collectors::driver_monitor::DriverMonitorCollector;
     use insiedr_core::collectors::file_integrity::FileIntegrityCollector;
@@ -1981,8 +1981,15 @@ fn test_stage5_upgraded_collector_families_and_window_integration() {
         store.record_clipboard(2, r"CORP\rdp_u", 5, Some("powershell.exe".into()), now_ms);
         store.record_activity(2, r"CORP\rdp_u", 1.5, true, 2000, 0, now_ms);
     }
-    let clip_res = ClipboardCollector::new().collect();
+    // From the store itself: what the real clipboard answers depends on the machine.
+    let clip_res = ClipboardCollector::new().collect_session_zero_from_store(
+        BrokerSessionStore::global(),
+        chrono::Utc::now().to_rfc3339(),
+        now_ms,
+        BROKER_STALE_AFTER_MS,
+    );
     assert!(clip_res.success);
+    assert_eq!(clip_res.metrics["clipboard_changes"], 7);
 
     // 2. Verify Keystroke policy-gating is opt-in (defaults off)
     let ks_off = KeystrokeBiometricsCollector::with_enabled(false).collect();

@@ -40,7 +40,7 @@ enum TrackerState {
 pub enum SequenceObservation {
     /// First reading ever; establishes baseline without claiming zero changes occurred.
     BaselineInitialized { current_seq: u32 },
-    /// Normal observed delta between two valid non-zero readings.
+    /// Changes since the previous reading. The first copy of a session counts as one.
     Observed {
         previous_seq: u32,
         current_seq: u32,
@@ -68,7 +68,13 @@ impl SequenceTracker {
     /// Record a new reading and return the classified observation.
     pub fn observe(&mut self, current_seq: u32) -> SequenceObservation {
         if current_seq == 0 {
-            self.state = TrackerState::AccessLost;
+            // The counter is 0 until the first copy of a session. Only one that was above 0 lost access.
+            self.state = match self.state {
+                TrackerState::Uninitialized | TrackerState::Active { last_seq: 0 } => {
+                    TrackerState::Active { last_seq: 0 }
+                }
+                _ => TrackerState::AccessLost,
+            };
             return SequenceObservation::AccessLost;
         }
 
@@ -86,7 +92,7 @@ impl SequenceTracker {
                 SequenceObservation::BaselineReestablished { current_seq }
             }
             TrackerState::Active { last_seq } => {
-                let delta = current_seq.wrapping_sub(last_seq);
+                let delta = sequence_delta(last_seq, current_seq);
                 self.state = TrackerState::Active {
                     last_seq: current_seq,
                 };
@@ -493,6 +499,18 @@ mod tests {
         let next = collector.collect_interactive_with(&tracker, ts(), || 124);
         assert_eq!(next.metrics["clipboard_changes"], 4);
         assert!(next.quality.exact);
+    }
+
+    #[test]
+    fn the_first_copy_of_a_session_counts() {
+        let collector = ClipboardCollector::new();
+        let tracker = Mutex::new(SequenceTracker::new());
+        for _ in 0..2 {
+            let before = collector.collect_interactive_with(&tracker, ts(), || 0);
+            assert_eq!(before.status, "unsupported");
+        }
+        let first = collector.collect_interactive_with(&tracker, ts(), || 12);
+        assert_eq!(first.metrics["clipboard_changes"], 1);
     }
 
     #[test]

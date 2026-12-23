@@ -42,15 +42,15 @@ function Read-Config { Get-Content $configPath -Raw | ConvertFrom-Json }
 $bytes = New-Object byte[] 32
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
 $aesKey = [Convert]::ToBase64String($bytes)
-$enrollToken = 'ci-enroll-' + [guid]::NewGuid().ToString('N')
+$agentToken = 'ci-agent-' + [guid]::NewGuid().ToString('N')
 
 # 1. Install
 $env:INSIEDR_CI_AES = $aesKey
-$env:INSIEDR_CI_TOKEN = $enrollToken
+$env:INSIEDR_CI_TOKEN = $agentToken
 # Quoted as the instructions say: base64 keys end in '=', which batch files treat as a separator.
 # A wrapper file avoids cmd /c stripping quotes from the command line.
 $wrapper = Join-Path $env:TEMP 'insiedr_ci_install.cmd'
-Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key `"%INSIEDR_CI_AES%`" --enrollment-token `"%INSIEDR_CI_TOKEN%`""
+Set-Content -Path $wrapper -Encoding ascii -Value "@call `"$PackageDir\install.bat`" --server-url http://127.0.0.1:18080 --aes-key `"%INSIEDR_CI_AES%`" --agent-token `"%INSIEDR_CI_TOKEN%`""
 $installLog = & cmd.exe /c "$wrapper 2>&1"
 $installCode = $LASTEXITCODE
 $installLog | Write-Host
@@ -74,9 +74,9 @@ $cfg = Read-Config
 if (-not ($cfg.aes_key_base64 -like 'dpapi:*')) {
     # Random test values on a throwaway machine; only the first characters are shown.
     $head = { param($v) if ($v) { ([string]$v).Substring(0, [Math]::Min(6, ([string]$v).Length)) } else { '<empty>' } }
-    Show-Log 'seal diagnostics' (@("exit $sealCode", "aes starts '$(& $head $cfg.aes_key_base64)'", "token starts '$(& $head $cfg.enrollment_token)'", "file $((Get-Item $configPath).LastWriteTime.ToString('HH:mm:ss.fff')) now $((Get-Date).ToString('HH:mm:ss.fff'))") + @($sealOut))
+    Show-Log 'seal diagnostics' (@("exit $sealCode", "aes starts '$(& $head $cfg.aes_key_base64)'", "token starts '$(& $head $cfg.agent_token)'", "file $((Get-Item $configPath).LastWriteTime.ToString('HH:mm:ss.fff')) now $((Get-Date).ToString('HH:mm:ss.fff'))") + @($sealOut))
 }
-Check ($cfg.aes_key_base64 -like 'dpapi:*' -and $cfg.enrollment_token -like 'dpapi:*') 'key and enrollment token are stored encrypted'
+Check ($cfg.aes_key_base64 -like 'dpapi:*' -and $cfg.agent_token -like 'dpapi:*') 'key and agent token are stored encrypted'
 Check (-not ((Get-Content $configPath -Raw).Contains($aesKey))) 'plain key no longer appears in the file'
 Start-Service InsiEDR
 Start-Sleep -Seconds 20
@@ -84,7 +84,7 @@ Check ((Get-Service InsiEDR).Status -eq 'Running') 'service runs on the encrypte
 Stop-Service InsiEDR
 & $serviceExe --unseal-config
 $cfg = Read-Config
-Check ($LASTEXITCODE -eq 0 -and $cfg.aes_key_base64 -eq $aesKey -and $cfg.enrollment_token -eq $enrollToken) '--unseal-config restores the original values'
+Check ($LASTEXITCODE -eq 0 -and $cfg.aes_key_base64 -eq $aesKey -and $cfg.agent_token -eq $agentToken) '--unseal-config restores the original values'
 & $serviceExe --seal-config | Out-Null
 Start-Service InsiEDR
 Check (Wait-ServiceState 'Running' 30) 'service running again after sealing'

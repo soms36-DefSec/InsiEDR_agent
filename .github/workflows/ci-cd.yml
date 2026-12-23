@@ -89,11 +89,15 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             # Annotations are readable without signing in to GitHub; logs are not.
-            Select-String -CaseSensitive -Path step.log -Pattern 'panicked at|^test .* FAILED$|^error|left:|right:|^failures:$|^    [a-z_:]+$' | Select-Object -First 20 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
+            Select-String -CaseSensitive -Path step.log -Pattern 'panicked at|^test .* FAILED$|^error|left:|right:' | Select-Object -First 20 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
             exit $code
           }
-      - run: cargo +stable build --release --locked --workspace
+      # From here on every step also runs after a failed test, so one run shows everything that is wrong.
+      - name: Build the release binaries
+        if: success() || failure()
+        run: cargo +stable build --release --locked --workspace
       - name: Package unsigned Windows binaries with checksums
+        if: success() || failure()
         run: |
           New-Item -ItemType Directory -Path release
           foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
@@ -112,6 +116,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Controlled activity against the live collectors
+        if: success() || failure()
         run: cargo +stable test --locked --test live_collectors -- --ignored --nocapture --test-threads=1
       - name: Install, encrypt, permissions, crash recovery, resource use and uninstall of the packaged service
         if: success() || failure()
